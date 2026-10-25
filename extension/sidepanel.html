@@ -1,0 +1,327 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, viewport-fit=cover">
+  <title>NIKKE 洗练优化助手 - 侧边栏</title>
+  <link rel="stylesheet" href="sidepanel.css">
+  <script src="shared/chroma.min.js"></script>
+  <script src="shared/core.js"></script>
+</head>
+<body>
+  <div class="sidepanel-container">
+
+    <!-- Top Sticky Header -->
+    <header class="sidepanel-header">
+      <!-- Title & Live Status Indicator -->
+      <div class="header-main-row">
+        <div class="app-branding">
+          <span class="app-icon">⚡</span>
+          <span class="app-title">NIKKE 洗练助手</span>
+          <span class="app-tag">MV3 侧边栏</span>
+        </div>
+        <div class="header-actions">
+          <button type="button" id="btn-reload-panel" class="btn-icon" title="刷新侧边栏 (重新加载最新扩展代码)">🔄</button>
+          <button type="button" id="btn-about" class="btn-icon" title="算法说明与免责声明">ℹ️</button>
+          <button type="button" id="btn-close-panel" class="btn-icon btn-close-embed" title="关闭工作台" style="display: none;">✕</button>
+        </div>
+      </div>
+
+      <!-- Collapsible Profile & Sync Card -->
+      <div id="profile-collapse-card" class="header-collapse-card profile-collapse-card">
+        <div class="header-card-top" id="profile-card-top" title="点击折叠/展开角色状态栏">
+          <div class="header-card-title">
+            <span class="icon">👤</span>
+            <span class="title-text">角色状态与同步</span>
+            <span id="profile-summary-badge" class="header-summary-badge">阿尼斯：超級巨星</span>
+          </div>
+          <button type="button" id="btn-collapse-profile" class="btn-collapse-toggle" title="折叠/展开角色栏">
+            <span class="collapse-icon">🔼</span>
+          </button>
+        </div>
+        <div class="header-card-body" id="profile-card-body">
+          <!-- Live Sync Status Banner -->
+          <div id="live-sync-banner" class="live-sync-banner unlinked">
+            <div class="sync-status-info">
+              <span id="sync-dot" class="sync-dot"></span>
+              <span id="sync-text" class="sync-text">等待 BlablaLink 角色页...</span>
+            </div>
+            <div class="sync-actions">
+              <button type="button" id="btn-manual-sync" class="btn-sync-trigger" title="从当前打开的 BlablaLink 网页直接读取并导入装备">
+                <span>🔄</span> 读取当前页
+              </button>
+              <button type="button" id="btn-clipboard-sync" class="btn-sync-trigger" title="手动粘贴或从剪贴板读取 JSON 导入">
+                <span>📋</span> 粘贴导入
+              </button>
+            </div>
+          </div>
+
+          <!-- Account & Character Management -->
+          <div class="profile-management-row">
+            <div class="profile-select-wrapper">
+              <span class="row-label">👤</span>
+              <select id="character-select" class="dropdown-select">
+                <!-- Populated dynamically -->
+              </select>
+              <button type="button" id="btn-new-character" class="btn-mini" title="新建角色配置">➕</button>
+              <button type="button" id="btn-delete-character" class="btn-mini btn-danger" title="删除当前角色配置">🗑️</button>
+            </div>
+
+            <div class="account-actions-wrapper">
+              <button type="button" id="btn-save-gear" class="btn-action-tool" title="保存当前修改">
+                <span>💾</span> 保存
+              </button>
+              <button type="button" id="btn-reset-gear" class="btn-action-tool" title="清空当前装备词条">
+                <span>🔄</span> 清空
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Collapsible Route & Strategy Card -->
+      <div id="route-collapse-card" class="header-collapse-card route-collapse-card">
+        <div class="header-card-top" id="route-card-top" title="点击折叠/展开路线选择框">
+          <div class="header-card-title">
+            <span class="icon">🧭</span>
+            <span class="title-text">洗练路线与模式</span>
+            <span id="route-summary-badge" class="header-summary-badge">👑 极限上限 · 🔑 优先钥匙</span>
+          </div>
+          <button type="button" id="btn-collapse-route" class="btn-collapse-toggle" title="折叠/展开路线栏">
+            <span class="collapse-icon">🔼</span>
+          </button>
+        </div>
+        <div class="header-card-body" id="route-card-body">
+          <div class="mode-toggles-row">
+            <div class="toggle-group" title="切换洗练策略路线">
+              <button type="button" id="btn-strat-speed" class="mode-pill active">
+                <span>🚀</span> 速成达标
+              </button>
+              <button type="button" id="btn-strat-ceiling" class="mode-pill">
+                <span>👑</span> 极限上限
+              </button>
+            </div>
+
+            <div class="toggle-group" title="锁定支付方式与洗词条策略">
+              <button type="button" id="btn-mode-key" class="mode-pill active" title="洗词条时优先使用钥匙锁定已有目标栏位，每抽消耗1模块+对应钥匙">
+                <span>🔑</span> 优先钥匙锁+洗
+              </button>
+              <button type="button" id="btn-mode-module" class="mode-pill" title="洗词条时优先使用超载模块锁定已有目标栏位，每抽消耗更多模块但免钥匙">
+                <span>🔷</span> 优先模块锁+洗
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </header>
+
+    <!-- Main Scrollable Content Area -->
+    <main class="sidepanel-main">
+
+      <!-- SECTION 1: Gear Workspace -->
+      <section class="section-container gear-section">
+        <div class="section-title-bar">
+          <div class="section-title">
+            <span class="icon">🛡️</span>
+            <span>超载装备录入 (4件)</span>
+          </div>
+          <div class="section-header-actions">
+            <span class="section-subhint">点击锁切换锁定状态</span>
+            <button type="button" id="btn-collapse-gear" class="btn-collapse-toggle" title="折叠/展开装备栏">
+              <span class="collapse-icon">🔼</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Gear Filter Tabs -->
+        <div class="gear-tabs" id="gear-tabs">
+          <button type="button" class="tab-btn active" data-tab="all">全览</button>
+          <button type="button" class="tab-btn" data-tab="head">头</button>
+          <button type="button" class="tab-btn" data-tab="torso">身</button>
+          <button type="button" class="tab-btn" data-tab="arms">手</button>
+          <button type="button" class="tab-btn" data-tab="legs">脚</button>
+        </div>
+
+        <!-- 4 Gear Cards -->
+        <div class="gear-cards-container" id="gear-cards-container">
+          <!-- Head -->
+          <div id="gear-card-head" class="gear-card">
+            <div class="gear-card-head">
+              <div class="gear-name-badge">
+                <span class="gear-icon">🧢</span>
+                <span class="gear-name">头部装备</span>
+                <span class="gear-type-tag">HEAD</span>
+              </div>
+              <span class="rec-focus-pill" style="display: none;">👉 推荐洗练</span>
+            </div>
+            <div class="gear-slots-container"></div>
+            <div class="gear-slots-compact" style="display: none;"></div>
+          </div>
+
+          <!-- Torso -->
+          <div id="gear-card-torso" class="gear-card">
+            <div class="gear-card-head">
+              <div class="gear-name-badge">
+                <span class="gear-icon">🦺</span>
+                <span class="gear-name">躯干装备</span>
+                <span class="gear-type-tag">TORSO</span>
+              </div>
+              <span class="rec-focus-pill" style="display: none;">👉 推荐洗练</span>
+            </div>
+            <div class="gear-slots-container"></div>
+            <div class="gear-slots-compact" style="display: none;"></div>
+          </div>
+
+          <!-- Arms -->
+          <div id="gear-card-arms" class="gear-card">
+            <div class="gear-card-head">
+              <div class="gear-name-badge">
+                <span class="gear-icon">🧤</span>
+                <span class="gear-name">手部装备</span>
+                <span class="gear-type-tag">ARMS</span>
+              </div>
+              <span class="rec-focus-pill" style="display: none;">👉 推荐洗练</span>
+            </div>
+            <div class="gear-slots-container"></div>
+            <div class="gear-slots-compact" style="display: none;"></div>
+          </div>
+
+          <!-- Legs -->
+          <div id="gear-card-legs" class="gear-card">
+            <div class="gear-card-head">
+              <div class="gear-name-badge">
+                <span class="gear-icon">👢</span>
+                <span class="gear-name">脚部装备</span>
+                <span class="gear-type-tag">LEGS</span>
+              </div>
+              <span class="rec-focus-pill" style="display: none;">👉 推荐洗练</span>
+            </div>
+            <div class="gear-slots-container"></div>
+            <div class="gear-slots-compact" style="display: none;"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- SECTION 2: Targets Workspace -->
+      <section class="section-container targets-section">
+        <div class="section-title-bar">
+          <div class="section-title">
+            <span class="icon">🎯</span>
+            <span>洗练目标组合</span>
+            <span id="primary-targets-quota-badge" class="badge-quota" style="font-size:11px; margin-left:6px; padding:2px 6px; border-radius:4px; background:rgba(94, 106, 210, 0.15); color:var(--accent-primary); border:1px solid rgba(94, 106, 210, 0.3);">主词条: 0/12</span>
+          </div>
+          <div class="section-header-actions">
+            <button type="button" id="btn-add-attr" class="btn-add-attr">
+              <span>➕</span> 添加属性
+            </button>
+            <button type="button" id="btn-collapse-targets" class="btn-collapse-toggle" title="折叠/展开目标栏">
+              <span class="collapse-icon">🔼</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Presets -->
+        <div class="template-pills-row" id="template-pills-container">
+          <!-- Populated by sidepanel.js -->
+        </div>
+
+        <!-- Custom Targets List -->
+        <div class="custom-targets-box" id="custom-targets-container">
+          <!-- Populated by sidepanel.js -->
+        </div>
+
+        <!-- Secondary Targets Container -->
+        <div id="secondary-targets-container" class="secondary-targets-card" style="margin-top: 10px; padding: 10px; background: var(--bg-card); border: 1px solid var(--border-color); border-radius: 8px;">
+          <div class="secondary-header" style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+            <div class="secondary-title" style="font-size:12px; font-weight:600; color:var(--text-primary); display:flex; align-items:center; gap:4px;">
+              <span>✨</span>
+              <span>额外副词条 (主词条&lt;12时免设条数)</span>
+            </div>
+            <span id="secondary-quota-badge" class="secondary-quota-badge" style="font-size:11px; color:var(--text-muted); font-family:var(--font-mono);">计算中...</span>
+          </div>
+          <div class="secondary-pills-row" id="secondary-pills-container" style="display:flex; flex-wrap:wrap; gap:6px;">
+            <!-- Populated by sidepanel.js -->
+          </div>
+        </div>
+
+
+        <!-- Progress Summary -->
+        <div class="progress-box">
+          <div class="progress-header">
+            <span class="progress-label">📊 总体达成进度:</span>
+            <span id="progress-total-badge" class="progress-badge">计算中...</span>
+          </div>
+          <div id="target-badges-container" class="target-badges-grid">
+            <!-- Badges -->
+          </div>
+        </div>
+      </section>
+
+      <!-- SECTION 3: Decision & Recommendation Panel -->
+      <section id="master-recommendation-panel" class="section-container decision-section">
+        <!-- Rendered by sidepanel.js -->
+      </section>
+
+    </main>
+
+    <!-- Floating Toast Message -->
+    <div id="toast-message" class="toast-message" style="display: none;"></div>
+
+    <!-- Manual Import Modal -->
+    <div id="import-modal" class="modal-backdrop" style="display: none;">
+      <div class="modal-card">
+        <div class="modal-card-header">
+          <span class="modal-card-title">📋 导入数据 / JSON</span>
+          <button type="button" id="btn-close-import-x" class="btn-close">✕</button>
+        </div>
+        <div class="modal-card-body">
+          <p class="modal-desc">
+            若自动同步未触发，您可在此粘贴导出的配置 JSON 或官方/书签提取数据：
+          </p>
+          <div class="modal-quick-actions">
+            <button type="button" id="btn-modal-paste" class="btn-modal-paste">
+              <span>📋</span> 从剪贴板一键读取
+            </button>
+          </div>
+          <textarea id="modal-json-input" class="modal-textarea" rows="4" placeholder="在此粘贴 JSON 内容..."></textarea>
+          <div id="import-status-msg" class="modal-msg" style="display: none;"></div>
+        </div>
+        <div class="modal-card-footer">
+          <button type="button" id="btn-close-import" class="btn-secondary">取消</button>
+          <button type="button" id="btn-confirm-import" class="btn-primary">解析并载入</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- About / Disclaimer Modal -->
+    <div id="about-modal" class="modal-backdrop" style="display: none;">
+      <div class="modal-card">
+        <div class="modal-card-header">
+          <span class="modal-card-title">ℹ️ 关于与免责声明</span>
+          <button type="button" id="btn-close-about-x" class="btn-close">✕</button>
+        </div>
+        <div class="modal-card-body">
+          <div class="disclaimer-alert">
+            <strong>⚠️ 免责声明：</strong>
+            本计算器根据游戏公开概率与马尔可夫动态规划模型估计词条数学期望并推荐洗练策略。游戏内洗词条具有强烈随机性，任何在游戏内实际造成的石头与钥匙消耗均由玩家本人自行决定与承担。
+          </div>
+          <div class="about-content">
+            <h4>🎯 策略路线与锁模式：</h4>
+            <p><strong>1. 🚀 速成达标：</strong>最大化边际回报 (ROI)。遵循“第1栏白字绝不锁定”，以最低成本快速达成条数与可用阶数。</p>
+            <p><strong>2. 👑 极限上限：</strong>面向终局高阶 (T12~T15)。第3栏核心词条重奖锁定，严格遵循优越(100) ≫ 攻击(60) > 装弹(35) 词条优先级。</p>
+            <p><strong>3. 🔑/🔷 锁模式：</strong>优先钥匙锁（每抽消耗1模块+对应钥匙）与优先模块锁（每抽消耗更多模块但免钥匙），系统将根据设定统一推演预期花费。</p>
+            <h4>✨ 2026.09 最新机制保护：</h4>
+            <p>完整支持“变更效果防同槽重复获得相同效果与数值”、“重新设置数值绝不出现先前相同数值”及“同装备属性去重”。</p>
+          </div>
+        </div>
+        <div class="modal-card-footer">
+          <button type="button" id="btn-close-about" class="btn-primary">我知道了</button>
+        </div>
+      </div>
+    </div>
+
+  </div>
+
+  <script src="sidepanel.js"></script>
+</body>
+</html>

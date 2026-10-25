@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Headless Chrome Test for NIKKE Optimizer Extension</title>
+  <script src="../extension/shared/core.js"></script>
+</head>
+<body>
+  <h1>Running In-Browser Chromium Tests...</h1>
+  <div id="test-results">RUNNING</div>
+  <pre id="test-log"></pre>
+
+  <script>
+    const logEl = document.getElementById("test-log");
+    const resultsEl = document.getElementById("test-results");
+    function log(msg) {
+      logEl.textContent += msg + "\n";
+    }
+
+    try {
+      log("[TEST 1] Testing NIKKE_CORE exists...");
+      if (!window.NIKKE_CORE) throw new Error("NIKKE_CORE not found on window");
+      log("  ✓ NIKKE_CORE loaded successfully");
+
+      log("[TEST 2] Testing parse_character_details_gear with real user Besti data...");
+      const rawUserSnippet = {
+        "nikke_id": 94,
+        "character_name": "CV：釘宮理惠",
+        "character_details": {
+          "name_code": 5148,
+          "head_equip_option1_id": 7000513,
+          "head_equip_option2_id": 7000807,
+          "head_equip_option3_id": 7000715,
+          "torso_equip_option1_id": 7000507,
+          "torso_equip_option2_id": 7000814,
+          "torso_equip_option3_id": 0,
+          "arm_equip_option1_id": 7001012,
+          "arm_equip_option2_id": 7000810,
+          "arm_equip_option3_id": 7000506,
+          "leg_equip_option1_id": 7001014,
+          "leg_equip_option2_id": 7000808,
+          "leg_equip_option3_id": 7000713
+        }
+      };
+
+      const parsedGear = NIKKE_CORE.parse_character_details_gear(rawUserSnippet.character_details);
+      if (!parsedGear) throw new Error("parse_character_details_gear returned null");
+
+      // Verify Head
+      const h0 = parsedGear.head.lines[0];
+      const h1 = parsedGear.head.lines[1];
+      const h2 = parsedGear.head.lines[2];
+      if (h0.attribute !== "elemental_damage" || h0.tier !== 13) throw new Error("Head slot 1 expected elemental_damage T13, got " + JSON.stringify(h0));
+      if (h1.attribute !== "atk" || h1.tier !== 7) throw new Error("Head slot 2 expected atk T7, got " + JSON.stringify(h1));
+      if (h2.attribute !== "max_ammo" || h2.tier !== 15) throw new Error("Head slot 3 expected max_ammo T15, got " + JSON.stringify(h2));
+      log("  ✓ Head equipment parsed 100% correctly (优越T13, 攻击T7, 满级装弹T15)");
+
+      // Verify Torso
+      const t0 = parsedGear.torso.lines[0];
+      const t1 = parsedGear.torso.lines[1];
+      const t2 = parsedGear.torso.lines[2];
+      if (t0.attribute !== "elemental_damage" || t0.tier !== 7) throw new Error("Torso slot 1 mismatch: " + JSON.stringify(t0));
+      if (t1.attribute !== "atk" || t1.tier !== 14) throw new Error("Torso slot 2 mismatch: " + JSON.stringify(t1));
+      if (t2.attribute !== null) throw new Error("Torso slot 3 should be empty");
+      log("  ✓ Torso equipment parsed 100% correctly (优越T7, 攻击T14, 空槽)");
+
+      // Verify Arms
+      const a0 = parsedGear.arms.lines[0];
+      const a1 = parsedGear.arms.lines[1];
+      const a2 = parsedGear.arms.lines[2];
+      if (a0.attribute !== "charge_speed" || a0.tier !== 12) throw new Error("Arms slot 1 mismatch: " + JSON.stringify(a0));
+      if (a1.attribute !== "atk" || a1.tier !== 10) throw new Error("Arms slot 2 mismatch: " + JSON.stringify(a1));
+      if (a2.attribute !== "elemental_damage" || a2.tier !== 6) throw new Error("Arms slot 3 mismatch: " + JSON.stringify(a2));
+      log("  ✓ Arms equipment parsed 100% correctly (蓄速T12, 攻击T10, 优越T6)");
+
+      // Verify Legs
+      const l0 = parsedGear.legs.lines[0];
+      const l1 = parsedGear.legs.lines[1];
+      const l2 = parsedGear.legs.lines[2];
+      if (l0.attribute !== "charge_speed" || l0.tier !== 14) throw new Error("Legs slot 1 mismatch: " + JSON.stringify(l0));
+      if (l1.attribute !== "atk" || l1.tier !== 8) throw new Error("Legs slot 2 mismatch: " + JSON.stringify(l1));
+      if (l2.attribute !== "max_ammo" || l2.tier !== 13) throw new Error("Legs slot 3 mismatch: " + JSON.stringify(l2));
+      log("  ✓ Legs equipment parsed 100% correctly (蓄速T14, 攻击T8, 装弹T13)");
+
+      log("[TEST 3] Running In-Browser OverloadOptimizer Dynamic Programming solver...");
+      const optimizer = new NIKKE_CORE.OverloadOptimizer(parsedGear, {
+        target_counts: { elemental_damage: 4, atk: 4, max_ammo: 2 },
+        min_tiers: { elemental_damage: 11, atk: 11, max_ammo: 11 },
+        strategy_mode: "speed",
+        lock_mode: "key"
+      });
+
+      const rec = optimizer.compute_next_best_action();
+      if (!rec || !rec.recommended_piece) throw new Error("Optimizer returned invalid recommendation: " + JSON.stringify(rec));
+      log("  ✓ OverloadOptimizer solved successfully!");
+      log("    Recommended Piece: " + rec.recommended_piece + " (" + rec.recommended_piece_name + ")");
+      log("    Recommended Action: " + rec.action_name);
+      log("    Cost per roll: " + rec.cost_per_roll);
+      log("    Expected modules: " + rec.expected_modules);
+
+      log("[TEST 4] Testing recommend_next_action alias...");
+      const rec2 = optimizer.recommend_next_action();
+      if (!rec2 || rec2.recommended_piece !== rec.recommended_piece) throw new Error("recommend_next_action alias mismatch");
+      log("  ✓ recommend_next_action alias works identically");
+
+      resultsEl.textContent = "SUCCESS: ALL IN-BROWSER ASSERTIONS PASSED";
+    } catch (err) {
+      log("FAILED: " + err.message + "\n" + err.stack);
+      resultsEl.textContent = "ERROR: " + err.message;
+    }
+  </script>
+</body>
+</html>

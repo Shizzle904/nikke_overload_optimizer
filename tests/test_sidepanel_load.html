@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Sidepanel DOM & Script Integration Test</title>
+</head>
+<body>
+  <h1>Testing sidepanel.html Load in Chromium...</h1>
+  <div id="sidepanel-test-status">INITIALIZING</div>
+  <iframe id="sidepanel-frame" src="../extension/sidepanel.html" style="width:400px; height:800px;"></iframe>
+
+  <script>
+    const frame = document.getElementById("sidepanel-frame");
+    const statusEl = document.getElementById("sidepanel-test-status");
+
+    frame.onload = () => {
+      try {
+        const frameDoc = frame.contentDocument || frame.contentWindow.document;
+        const frameWin = frame.contentWindow;
+
+        // Verify sidepanel elements exist
+        const gearCards = frameDoc.querySelectorAll(".gear-card");
+        if (gearCards.length !== 4) throw new Error("Expected 4 gear cards, found: " + gearCards.length);
+
+        const slotRows = frameDoc.querySelectorAll(".slot-row");
+        if (slotRows.length !== 12) throw new Error("Expected 12 slot rows, found: " + slotRows.length);
+
+        const recPanel = frameDoc.getElementById("master-recommendation-panel");
+        if (!recPanel || !recPanel.innerHTML.trim()) throw new Error("Recommendation panel not rendered");
+
+        const targetRows = frameDoc.querySelectorAll(".custom-target-row");
+        if (targetRows.length === 0) throw new Error("Custom target rows not rendered");
+
+        const stratSpeedBtn = frameDoc.getElementById("btn-strat-speed");
+        if (!stratSpeedBtn || !stratSpeedBtn.classList.contains("active")) throw new Error("Strategy speed button not active");
+
+        statusEl.textContent = "SUCCESS: SIDEPANEL FULLY RENDERED AND INITIALIZED";
+      } catch (e) {
+        statusEl.textContent = "ERROR: " + e.message;
+      }
+    };
+  </script>
+</body>
+</html>

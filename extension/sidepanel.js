@@ -1,0 +1,2082 @@
+/**
+ * NIKKE Overload Gear Optimizer - Chrome SidePanel Controller (sidepanel.js)
+ * 100% Manifest V3 CSP Compliant: No inline event handlers, pure dynamic listeners & event delegation.
+ * Real-time synchronization with blablalink.com, multi-character profiles, and exact DP calculations.
+ */
+
+(function () {
+  'use strict';
+
+  // Base fallback names (without redundant English suffixes)
+  const BASE_NIKKE_NAMES = {
+    15: "阿妮斯：閃耀夏日",
+    94: "貝斯蒂",
+    95: "銀華",
+    100: "拉普拉斯",
+    191: "愛麗絲",
+    194: "魯德米拉",
+    195: "愛麗絲：仙境兔女郎",
+    200: "露菲",
+    233: "桃樂絲",
+    234: "桃樂絲：機緣巧遇",
+    5004: "愛麗絲",
+    5041: "紅蓮",
+    5044: "神罰",
+    5061: "桃樂絲",
+    5065: "皇冠",
+    5097: "阿妮斯：閃耀夏日",
+    5101: "紅蓮：暗影",
+    5105: "小紅帽",
+    5124: "灰姑娘",
+    5145: "桃樂絲：機緣巧遇",
+    5148: "貝斯蒂"
+  };
+
+  const DEFAULT_CLEAN_GEAR = {
+    head: { lines: [{ attribute: null, tier: 11, value: 0, lock_type: "none" }, { attribute: null, tier: 11, value: 0, lock_type: "none" }, { attribute: null, tier: 11, value: 0, lock_type: "none" }] },
+    torso: { lines: [{ attribute: null, tier: 11, value: 0, lock_type: "none" }, { attribute: null, tier: 11, value: 0, lock_type: "none" }, { attribute: null, tier: 11, value: 0, lock_type: "none" }] },
+    arms: { lines: [{ attribute: null, tier: 11, value: 0, lock_type: "none" }, { attribute: null, tier: 11, value: 0, lock_type: "none" }, { attribute: null, tier: 11, value: 0, lock_type: "none" }] },
+    legs: { lines: [{ attribute: null, tier: 11, value: 0, lock_type: "none" }, { attribute: null, tier: 11, value: 0, lock_type: "none" }, { attribute: null, tier: 11, value: 0, lock_type: "none" }] }
+  };
+
+  // State Management
+  const state = {
+    pieces: ["head", "torso", "arms", "legs"],
+    pieceNames: (window.NIKKE_CORE && window.NIKKE_CORE.PIECE_NAMES_CN) || {
+      head: "头部",
+      torso: "躯干",
+      arms: "手部",
+      legs: "脚部"
+    },
+    attributes: (window.NIKKE_CORE && window.NIKKE_CORE.ATTRIBUTE_NAMES_CN) || {},
+    attributeShort: (window.NIKKE_CORE && window.NIKKE_CORE.ATTRIBUTE_SHORT_CN) || {},
+    tierValues: (window.NIKKE_CORE && window.NIKKE_CORE.TIER_VALUES) || {},
+    templates: (window.NIKKE_CORE && window.NIKKE_CORE.TARGET_TEMPLATES) || [],
+    activeTemplateId: "standard_dps",
+    strategyMode: "speed", // 'speed' or 'ceiling'
+    lockMode: "key",       // 'key' (优先钥匙锁+洗) or 'module' (优先模块锁+洗)
+    activeGearTab: "all",  // 'all', 'head', 'torso', 'arms', 'legs'
+
+    // Multi-character profiles
+    activeCharacterId: "char_1",
+    characters: {},
+
+    // Active Gear
+    gearSet: JSON.parse(JSON.stringify(DEFAULT_CLEAN_GEAR)),
+
+    // Active Targets
+    targetCounts: {
+      elemental_damage: 4,
+      atk: 4,
+      max_ammo: 2
+    },
+    minTiers: {
+      elemental_damage: 11,
+      atk: 11,
+      max_ammo: 11
+    },
+
+    // Secondary Attributes (Extra beneficial fillers when primary < 12)
+    secondaryAttrs: ["crit_damage", "crit_rate"],
+    secondaryMinTier: 11,
+
+    // Collapsible / Simplified module display states
+    collapseStates: {
+      gear: false,
+      targets: false,
+      decision: false,
+      profile: false,
+      route: false
+    },
+
+    inventory: {
+      modules: 50,
+      keys: 200
+    },
+
+    rollHistory: [],
+    optimizationResult: null,
+    isLinkedToPage: false,
+    lastSyncedNikkeName: ""
+  };
+  window.sidepanelState = state;
+
+  // LocalStorage Profile Manager
+  const StorageManager = {
+    KEY: "nikke_sidepanel_profiles_v2",
+
+    load() {
+      try {
+        const raw = localStorage.getItem(this.KEY);
+        if (raw) return JSON.parse(raw);
+      } catch (e) {}
+      return null;
+    },
+
+    save() {
+      try {
+        const data = {
+          activeCharacterId: state.activeCharacterId,
+          characters: state.characters,
+          strategyMode: state.strategyMode,
+          lockMode: state.lockMode,
+          inventory: state.inventory
+        };
+        localStorage.setItem(this.KEY, JSON.stringify(data));
+      } catch (e) {}
+    }
+  };
+
+  // Module Collapse & Simplification Manager
+  function toggleModuleCollapse(moduleName) {
+    state.collapseStates[moduleName] = !state.collapseStates[moduleName];
+    applyModuleCollapseStates();
+    saveModuleCollapseStates();
+  }
+
+  function updateHeaderSummaryBadges() {
+    const profileBadge = document.getElementById("profile-summary-badge");
+    if (profileBadge) {
+      const char = state.characters[state.activeCharacterId];
+      const charName = char ? char.name : (state.lastSyncedNikkeName || "阿尼斯：超級巨星");
+      const syncEl = document.getElementById("sync-text");
+      const isSynced = syncEl && syncEl.innerText.includes("已实时同步");
+      profileBadge.innerText = `${charName} · ${isSynced ? '已同步' : '本地'}`;
+    }
+
+    const routeBadge = document.getElementById("route-summary-badge");
+    if (routeBadge) {
+      const stratText = state.strategyMode === 'speed' ? '🚀 速成达标' : '👑 极限上限';
+      const lockText = state.lockMode === 'key' ? '🔑 优先钥匙' : '🔷 优先模块';
+      routeBadge.innerText = `${stratText} · ${lockText}`;
+    }
+  }
+
+  function applyModuleCollapseStates() {
+    // 1. Gear Section
+    const gearSection = document.querySelector(".gear-section");
+    const btnCollapseGear = document.getElementById("btn-collapse-gear");
+    if (gearSection) {
+      gearSection.classList.toggle("collapsed", !!state.collapseStates.gear);
+    }
+    if (btnCollapseGear) {
+      const icon = btnCollapseGear.querySelector(".collapse-icon");
+      if (icon) icon.innerText = state.collapseStates.gear ? "🔽" : "🔼";
+      btnCollapseGear.title = state.collapseStates.gear ? "展开装备栏" : "折叠装备栏";
+    }
+
+    // 2. Targets Section
+    const targetsSection = document.querySelector(".targets-section");
+    const btnCollapseTargets = document.getElementById("btn-collapse-targets");
+    if (targetsSection) {
+      targetsSection.classList.toggle("collapsed", !!state.collapseStates.targets);
+    }
+    if (btnCollapseTargets) {
+      const icon = btnCollapseTargets.querySelector(".collapse-icon");
+      if (icon) icon.innerText = state.collapseStates.targets ? "🔽" : "🔼";
+      btnCollapseTargets.title = state.collapseStates.targets ? "展开目标栏" : "折叠目标栏";
+    }
+
+    // 3. Decision Section
+    const decisionSection = document.getElementById("master-recommendation-panel");
+    if (decisionSection) {
+      decisionSection.classList.toggle("collapsed", !!state.collapseStates.decision);
+      const btnCollapseDecision = decisionSection.querySelector(".btn-collapse-decision");
+      if (btnCollapseDecision) {
+        const icon = btnCollapseDecision.querySelector(".collapse-icon");
+        if (icon) icon.innerText = state.collapseStates.decision ? "🔽" : "🔼";
+        btnCollapseDecision.title = state.collapseStates.decision ? "展开决策栏" : "折叠决策栏";
+      }
+    }
+
+    // 4. Profile Section
+    const profileCard = document.getElementById("profile-collapse-card");
+    const btnCollapseProfile = document.getElementById("btn-collapse-profile");
+    if (profileCard) {
+      profileCard.classList.toggle("collapsed", !!state.collapseStates.profile);
+    }
+    if (btnCollapseProfile) {
+      const icon = btnCollapseProfile.querySelector(".collapse-icon");
+      if (icon) icon.innerText = state.collapseStates.profile ? "🔽" : "🔼";
+      btnCollapseProfile.title = state.collapseStates.profile ? "展开角色栏" : "折叠角色栏";
+    }
+
+    // 5. Route Section
+    const routeCard = document.getElementById("route-collapse-card");
+    const btnCollapseRoute = document.getElementById("btn-collapse-route");
+    if (routeCard) {
+      routeCard.classList.toggle("collapsed", !!state.collapseStates.route);
+    }
+    if (btnCollapseRoute) {
+      const icon = btnCollapseRoute.querySelector(".collapse-icon");
+      if (icon) icon.innerText = state.collapseStates.route ? "🔽" : "🔼";
+      btnCollapseRoute.title = state.collapseStates.route ? "展开路线栏" : "折叠路线栏";
+    }
+
+    updateHeaderSummaryBadges();
+  }
+
+  function loadModuleCollapseStates() {
+    try {
+      const raw = localStorage.getItem("nikke_module_collapse_states_v1");
+      if (raw) {
+        state.collapseStates = Object.assign(state.collapseStates, JSON.parse(raw));
+      }
+    } catch (e) {}
+    applyModuleCollapseStates();
+  }
+
+  function saveModuleCollapseStates() {
+    try {
+      localStorage.setItem("nikke_module_collapse_states_v1", JSON.stringify(state.collapseStates));
+    } catch (e) {}
+  }
+
+  // Clean CV from character name and preserve actual captured name (e.g. 貝斯蒂：戰術升級)
+  function cleanCharacterName(rawName, nikkeId = null, nameCode = null) {
+    let name = (rawName || "").trim();
+    if (name.includes("CV") || name.includes("cv") || name.includes("釘宮")) {
+      name = name.replace(/CV[：:].*$/i, "").replace(/.*CV[：:]/i, "").trim();
+    }
+    if (name && name.length >= 2 && !name.includes("\n")) {
+      return name; // Keep the actual captured name directly!
+    }
+    if (nikkeId && BASE_NIKKE_NAMES[nikkeId]) return BASE_NIKKE_NAMES[nikkeId];
+    if (nameCode && BASE_NIKKE_NAMES[nameCode]) return BASE_NIKKE_NAMES[nameCode];
+    if (nikkeId) return `妮姬 #${nikkeId}`;
+    return "当前妮姬";
+  }
+
+  // =========================================================================
+  // Initialization & Event Binding (CSP Compliant)
+  // =========================================================================
+  function init() {
+    // 1. Load saved profiles from storage
+    const saved = StorageManager.load();
+    if (saved && saved.characters && Object.keys(saved.characters).length > 0) {
+      state.characters = saved.characters;
+      state.activeCharacterId = saved.activeCharacterId || Object.keys(saved.characters)[0];
+      state.strategyMode = saved.strategyMode || "speed";
+      state.lockMode = saved.lockMode || "key";
+      if (saved.inventory) state.inventory = saved.inventory;
+      loadCharacter(state.activeCharacterId, false);
+    } else {
+      // Create initial character
+      state.characters = {
+        char_1: {
+          id: "char_1",
+          name: "貝斯蒂：戰術升級",
+          template_id: "standard_dps",
+          target_counts: { elemental_damage: 4, atk: 4, max_ammo: 2 },
+          min_tiers: { elemental_damage: 11, atk: 11, max_ammo: 11 },
+          secondary_attrs: ["crit_damage", "crit_rate"],
+          secondary_min_tier: 11,
+          gear_set: JSON.parse(JSON.stringify(DEFAULT_CLEAN_GEAR))
+        }
+      };
+      state.activeCharacterId = "char_1";
+      loadCharacter("char_1", false);
+    }
+
+    // 2. Setup Mode UI states
+    updateModeButtons();
+    loadModuleCollapseStates();
+
+    // 3. Render initial views
+    renderCharacterSelect();
+    renderTemplates();
+    renderCustomTargetsList();
+    renderGearCards();
+    triggerOptimize();
+
+    // 4. Attach ALL Event Listeners (Zero Inline Handlers)
+    bindStaticEventListeners();
+    bindDelegatedEventListeners();
+
+    // 5. Setup Extension Messaging & Sync
+    setupExtensionListeners();
+
+    // 6. Setup Keyboard Shortcuts
+    setupKeyboardShortcuts();
+  }
+
+  // =========================================================================
+  // Static & Delegated Event Listeners (Manifest V3 Compliant)
+  // =========================================================================
+  function bindStaticEventListeners() {
+    // Header actions
+    const btnReloadPanel = document.getElementById("btn-reload-panel");
+    if (btnReloadPanel) btnReloadPanel.addEventListener("click", () => {
+      showToast("🔄 正在重新加载侧边栏...");
+      setTimeout(() => window.location.reload(), 200);
+    });
+
+    const btnAbout = document.getElementById("btn-about");
+    if (btnAbout) btnAbout.addEventListener("click", openAboutModal);
+
+    const btnClosePanel = document.getElementById("btn-close-panel");
+    if (btnClosePanel) {
+      if (window.self !== window.top || window.location.search.includes("embed=drawer")) {
+        btnClosePanel.style.display = "inline-flex";
+      }
+      btnClosePanel.addEventListener("click", () => {
+        window.parent.postMessage({ type: "NIKKE_CLOSE_DRAWER" }, "*");
+      });
+    }
+
+    const btnManualSync = document.getElementById("btn-manual-sync");
+    if (btnManualSync) btnManualSync.addEventListener("click", requestPageSync);
+
+    const btnClipboardSync = document.getElementById("btn-clipboard-sync");
+    if (btnClipboardSync) btnClipboardSync.addEventListener("click", openImportModal);
+
+    // Profile & Character management
+    const charSelect = document.getElementById("character-select");
+    if (charSelect) {
+      charSelect.addEventListener("change", (e) => {
+        onCharacterSelectChange(e.target.value);
+      });
+    }
+
+    const btnNewChar = document.getElementById("btn-new-character");
+    if (btnNewChar) btnNewChar.addEventListener("click", promptNewCharacter);
+
+    const btnDelChar = document.getElementById("btn-delete-character");
+    if (btnDelChar) btnDelChar.addEventListener("click", deleteCurrentCharacter);
+
+    const btnSaveGear = document.getElementById("btn-save-gear");
+    if (btnSaveGear) btnSaveGear.addEventListener("click", saveCurrentAccountData);
+
+    const btnResetGear = document.getElementById("btn-reset-gear");
+    if (btnResetGear) btnResetGear.addEventListener("click", resetCurrentGear);
+
+    // Strategy Mode Switchers
+    const btnStratSpeed = document.getElementById("btn-strat-speed");
+    if (btnStratSpeed) btnStratSpeed.addEventListener("click", () => setStrategyMode("speed"));
+
+    const btnStratCeiling = document.getElementById("btn-strat-ceiling");
+    if (btnStratCeiling) btnStratCeiling.addEventListener("click", () => setStrategyMode("ceiling"));
+
+    // Lock Mode Switchers (优先钥匙锁+洗 vs 优先模块锁+洗)
+    const btnModeKey = document.getElementById("btn-mode-key");
+    if (btnModeKey) btnModeKey.addEventListener("click", () => setLockMode("key"));
+
+    const btnModeMod = document.getElementById("btn-mode-module");
+    if (btnModeMod) btnModeMod.addEventListener("click", () => setLockMode("module"));
+
+    // Gear Tabs
+    const gearTabs = document.getElementById("gear-tabs");
+    if (gearTabs) {
+      gearTabs.addEventListener("click", (e) => {
+        const btn = e.target.closest(".tab-btn");
+        if (btn && btn.dataset.tab) {
+          setGearTab(btn.dataset.tab);
+        }
+      });
+    }
+
+    // Add target attribute button
+    const btnAddAttr = document.getElementById("btn-add-attr");
+    if (btnAddAttr) btnAddAttr.addEventListener("click", addNewCustomTargetRow);
+
+    // Module Collapse Toggles & Top Bar Clicks
+    const btnCollapseGear = document.getElementById("btn-collapse-gear");
+    if (btnCollapseGear) {
+      btnCollapseGear.addEventListener("click", (e) => {
+        e.stopPropagation();
+        toggleModuleCollapse("gear");
+      });
+    }
+    const gearTitleBar = document.querySelector(".gear-section .section-title-bar");
+    if (gearTitleBar) {
+      gearTitleBar.addEventListener("click", (e) => {
+        if (e.target.closest("button:not(.btn-collapse-toggle), select, input, a")) return;
+        toggleModuleCollapse("gear");
+      });
+    }
+
+    const btnCollapseTargets = document.getElementById("btn-collapse-targets");
+    if (btnCollapseTargets) {
+      btnCollapseTargets.addEventListener("click", (e) => {
+        e.stopPropagation();
+        toggleModuleCollapse("targets");
+      });
+    }
+    const targetsTitleBar = document.querySelector(".targets-section .section-title-bar");
+    if (targetsTitleBar) {
+      targetsTitleBar.addEventListener("click", (e) => {
+        if (e.target.closest("#btn-add-attr")) return;
+        if (e.target.closest("button:not(.btn-collapse-toggle), select, input, a")) return;
+        toggleModuleCollapse("targets");
+      });
+    }
+
+    const btnCollapseProfile = document.getElementById("btn-collapse-profile");
+    if (btnCollapseProfile) {
+      btnCollapseProfile.addEventListener("click", (e) => {
+        e.stopPropagation();
+        toggleModuleCollapse("profile");
+      });
+    }
+    const profileCardTop = document.getElementById("profile-card-top");
+    if (profileCardTop) {
+      profileCardTop.addEventListener("click", (e) => {
+        if (e.target.closest("button:not(.btn-collapse-toggle), select, input, a")) return;
+        toggleModuleCollapse("profile");
+      });
+    }
+
+    const btnCollapseRoute = document.getElementById("btn-collapse-route");
+    if (btnCollapseRoute) {
+      btnCollapseRoute.addEventListener("click", (e) => {
+        e.stopPropagation();
+        toggleModuleCollapse("route");
+      });
+    }
+    const routeCardTop = document.getElementById("route-card-top");
+    if (routeCardTop) {
+      routeCardTop.addEventListener("click", (e) => {
+        if (e.target.closest("button:not(.btn-collapse-toggle), select, input, a")) return;
+        toggleModuleCollapse("route");
+      });
+    }
+
+    // Modals buttons
+    const btnCloseImportX = document.getElementById("btn-close-import-x");
+    if (btnCloseImportX) btnCloseImportX.addEventListener("click", closeImportModal);
+
+    const btnCloseImport = document.getElementById("btn-close-import");
+    if (btnCloseImport) btnCloseImport.addEventListener("click", closeImportModal);
+
+    const btnModalPaste = document.getElementById("btn-modal-paste");
+    if (btnModalPaste) btnModalPaste.addEventListener("click", readFromClipboardAndImport);
+
+    const btnConfirmImport = document.getElementById("btn-confirm-import");
+    if (btnConfirmImport) btnConfirmImport.addEventListener("click", importFromModalJson);
+
+    const btnCloseAboutX = document.getElementById("btn-close-about-x");
+    if (btnCloseAboutX) btnCloseAboutX.addEventListener("click", closeAboutModal);
+
+    const btnCloseAbout = document.getElementById("btn-close-about");
+    if (btnCloseAbout) btnCloseAbout.addEventListener("click", closeAboutModal);
+  }
+
+  function bindDelegatedEventListeners() {
+    // 1. Gear Slots Container: Lock toggle & Dropdown changes
+    const gearCardsContainer = document.getElementById("gear-cards-container");
+    if (gearCardsContainer) {
+      // Slot Lock toggle
+      gearCardsContainer.addEventListener("click", (e) => {
+        const lockBtn = e.target.closest(".btn-lock");
+        if (lockBtn) {
+          const row = lockBtn.closest(".slot-row");
+          if (row && row.dataset.piece && row.dataset.slot !== undefined) {
+            toggleSlotLock(row.dataset.piece, parseInt(row.dataset.slot, 10));
+          }
+        }
+      });
+
+      // Slot attribute & tier change
+      gearCardsContainer.addEventListener("change", (e) => {
+        const row = e.target.closest(".slot-row");
+        if (!row) return;
+        const pieceKey = row.dataset.piece;
+        const slotIdx = parseInt(row.dataset.slot, 10);
+
+        if (e.target.classList.contains("slot-attr-select")) {
+          onSlotAttributeChange(pieceKey, slotIdx, e.target.value);
+        } else if (e.target.classList.contains("slot-tier-select")) {
+          onSlotTierChange(pieceKey, slotIdx, e.target.value);
+        }
+      });
+    }
+
+    // 2. Template Pills Container
+    const tplContainer = document.getElementById("template-pills-container");
+    if (tplContainer) {
+      tplContainer.addEventListener("click", (e) => {
+        const pill = e.target.closest(".template-pill");
+        if (pill && pill.dataset.tplId) {
+          applyTemplate(pill.dataset.tplId);
+        }
+      });
+    }
+
+    // 3. Custom Targets Container
+    const targetsContainer = document.getElementById("custom-targets-container");
+    if (targetsContainer) {
+      targetsContainer.addEventListener("click", (e) => {
+        const delBtn = e.target.closest(".btn-del-target");
+        if (delBtn) {
+          const row = delBtn.closest(".custom-target-row");
+          if (row && row.dataset.attr) {
+            removeCustomTargetRow(row.dataset.attr);
+          }
+        }
+      });
+
+      targetsContainer.addEventListener("change", (e) => {
+        const row = e.target.closest(".custom-target-row");
+        if (!row) return;
+        const attrKey = row.dataset.attr;
+
+        if (e.target.classList.contains("target-attr-select")) {
+          onCustomTargetAttrChange(attrKey, e.target.value);
+        } else if (e.target.classList.contains("target-count-select")) {
+          onCustomTargetCountChange(attrKey, e.target.value);
+        } else if (e.target.classList.contains("target-tier-select")) {
+          onCustomTargetTierChange(attrKey, e.target.value);
+        }
+      });
+    }
+
+    // 3.5. Secondary Targets Pills Container
+    const secPillsContainer = document.getElementById("secondary-pills-container");
+    if (secPillsContainer) {
+      secPillsContainer.addEventListener("click", (e) => {
+        const pill = e.target.closest(".sec-pill");
+        if (pill && pill.dataset.attr) {
+          toggleSecondaryAttr(pill.dataset.attr);
+        }
+      });
+    }
+
+    // 4. Recommendation Panel: Simulation Roll & Undo & Inventory inputs
+    const recPanel = document.getElementById("master-recommendation-panel");
+    if (recPanel) {
+      recPanel.addEventListener("click", (e) => {
+        if (e.target.closest(".btn-simulate-roll")) {
+          simulateRoll("auto");
+        } else if (e.target.closest(".btn-simulate-effects")) {
+          simulateRoll("change_effects");
+        } else if (e.target.closest(".btn-simulate-values")) {
+          simulateRoll("reset_attributes");
+        } else if (e.target.closest(".btn-undo-roll")) {
+          undoSimulateRoll();
+        } else if (e.target.closest(".btn-apply-rec-locks")) {
+          applyRecommendedLocks();
+        } else if (e.target.closest(".decision-header-row") || e.target.closest(".btn-collapse-decision")) {
+          toggleModuleCollapse("decision");
+        }
+      });
+
+      recPanel.addEventListener("change", (e) => {
+        if (e.target.classList.contains("calc-input-modules")) {
+          onInventoryInputChange("modules", e.target.value);
+        } else if (e.target.classList.contains("calc-input-keys")) {
+          onInventoryInputChange("keys", e.target.value);
+        }
+      });
+    }
+  }
+
+  // =========================================================================
+  // Chrome Extension Messaging & Auto-Sync
+  // =========================================================================
+  function setupExtensionListeners() {
+    if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.onMessage) {
+      chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+        if (message.type === "NIKKE_GEAR_UPDATE" && message.payload) {
+          handleIncomingLiveUpdate(message.payload);
+          sendResponse({ received: true });
+        }
+      });
+    }
+
+    if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) {
+      chrome.storage.local.get(["latest_nikke_gear", "last_sync_time"], (res) => {
+        if (res && res.latest_nikke_gear) {
+          const diff = Date.now() - (res.last_sync_time || 0);
+          if (diff < 3600000) {
+            handleIncomingLiveUpdate(res.latest_nikke_gear, true);
+          }
+        }
+      });
+    }
+
+    // Auto-detect tab switching and page navigation
+    if (typeof chrome !== "undefined" && chrome.tabs) {
+      if (chrome.tabs.onActivated) {
+        chrome.tabs.onActivated.addListener(() => {
+          checkActiveTab();
+        });
+      }
+      if (chrome.tabs.onUpdated) {
+        chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+          if (changeInfo.status === "complete" || (changeInfo.url && changeInfo.url.includes("blablalink.com"))) {
+            checkActiveTab();
+          }
+        });
+      }
+    }
+
+    checkActiveTab();
+  }
+
+  function checkActiveTab() {
+    if (typeof chrome === "undefined" || !chrome.tabs || !chrome.tabs.query) return;
+
+    chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+      if (tabs && tabs[0]) {
+        const url = tabs[0].url || "";
+        if (url.includes("blablalink.com")) {
+          updateSyncBanner(true, state.lastSyncedNikkeName ? `已连接: 【${state.lastSyncedNikkeName}】` : "已连接 BlablaLink 页面");
+        } else {
+          updateSyncBanner(false, "等待打开 BlablaLink 角色页...");
+        }
+      }
+    });
+  }
+
+  function updateSyncBanner(isLinked, text) {
+    const banner = document.getElementById("live-sync-banner");
+    const syncText = document.getElementById("sync-text");
+    if (!banner || !syncText) return;
+
+    state.isLinkedToPage = isLinked;
+    banner.className = isLinked ? "live-sync-banner linked" : "live-sync-banner unlinked";
+    syncText.innerText = text;
+  }
+
+  function handleIncomingLiveUpdate(payload, isInitial = false) {
+    if (!payload) return;
+
+    const nikkeId = payload.nikke_id || 0;
+    const nameCode = (payload.character_details && payload.character_details.name_code) || 0;
+    const cleanName = cleanCharacterName(payload.character_name, nikkeId, nameCode);
+
+    state.lastSyncedNikkeName = cleanName;
+    updateSyncBanner(true, `已实时同步: 【${cleanName}】`);
+
+    let parsedGear = null;
+    if (window.NIKKE_CORE && window.NIKKE_CORE.parse_character_details_gear) {
+      parsedGear = window.NIKKE_CORE.parse_character_details_gear(payload.character_details || payload.gear_set);
+    }
+
+    let charId = Object.keys(state.characters).find(k => state.characters[k].name === cleanName);
+    if (!charId) {
+      charId = "char_" + Date.now();
+      state.characters[charId] = {
+        id: charId,
+        name: cleanName,
+        template_id: state.activeTemplateId,
+        target_counts: JSON.parse(JSON.stringify(state.targetCounts)),
+        min_tiers: JSON.parse(JSON.stringify(state.minTiers)),
+        secondary_attrs: JSON.parse(JSON.stringify(state.secondaryAttrs)),
+        secondary_min_tier: state.secondaryMinTier,
+        gear_set: parsedGear || JSON.parse(JSON.stringify(DEFAULT_CLEAN_GEAR))
+      };
+    } else {
+      if (parsedGear) {
+        state.characters[charId].gear_set = parsedGear;
+      }
+      state.characters[charId].name = cleanName;
+    }
+
+    state.activeCharacterId = charId;
+    if (parsedGear) {
+      state.gearSet = JSON.parse(JSON.stringify(parsedGear));
+      updateSyncBanner(true, `已实时同步: 【${cleanName}】(4件超载装备)`);
+      showToast(`已${isInitial ? '恢复' : '自动同步'}【${cleanName}】4件超载装备！`);
+    } else {
+      state.gearSet = JSON.parse(JSON.stringify(state.characters[charId].gear_set || DEFAULT_CLEAN_GEAR));
+      updateSyncBanner(true, `已识别角色: 【${cleanName}】(未穿戴超载装备)`);
+      showToast(`已连接【${cleanName}】！该角色未穿戴超载装备(裸装/图鉴)，可手动配置词条或切换至主力角色。`);
+    }
+
+    renderCharacterSelect();
+    renderGearCards();
+    triggerOptimize();
+    StorageManager.save();
+  }
+
+  // Self-contained in-page extractor function for chrome.scripting.executeScript fallback
+  async function inPageSelfHealingExtract() {
+    const currentUrl = window.location.href;
+    const p = new URLSearchParams(window.location.search);
+    const rawNikkeId = parseInt(p.get("nikke") || "0", 10);
+    const op = p.get("openid") || p.get("uid") || "";
+
+    // 1. Resolve character name from DOM (clean, no CV, no English suffix)
+    let resolvedName = "";
+    const nameCandidates = Array.from(document.querySelectorAll(
+      ".charinfo-name, .nikke-detail-name, [class*='char-name'], [class*='character-name'], [class*='nikke-name'], h1, h2, [class*='title']"
+    ));
+    for (const el of nameCandidates) {
+      const t = (el.innerText || "").trim();
+      if (t && !t.includes("CV") && !t.includes("cv") && !t.includes("釘宮") && t.length > 1 && t.length < 35 && !t.includes("\n")) {
+        resolvedName = t;
+        break;
+      }
+    }
+    if (!resolvedName && document.title) {
+      const cleanDoc = document.title.split(/[-_|]/)[0].trim();
+      if (cleanDoc && !cleanDoc.includes("blablalink") && !cleanDoc.includes("Shifty") && !cleanDoc.includes("CV")) {
+        resolvedName = cleanDoc;
+      }
+    }
+    const BASE_NAMES = {
+      15: "阿妮斯：閃耀夏日", 94: "貝斯蒂", 95: "銀華", 100: "拉普拉斯", 191: "愛麗絲", 194: "魯德米拉",
+      195: "愛麗絲：仙境兔女郎", 200: "露菲", 233: "桃樂絲", 234: "桃樂絲：機緣巧遇",
+      5004: "愛麗絲", 5041: "紅蓮", 5044: "神罰", 5061: "桃樂絲", 5065: "皇冠",
+      5097: "阿妮斯：閃耀夏日", 5101: "紅蓮：暗影", 5105: "小紅帽", 5124: "灰姑娘",
+      5145: "桃樂絲：機緣巧遇", 5148: "貝斯蒂"
+    };
+    if (!resolvedName && rawNikkeId) {
+      resolvedName = BASE_NAMES[rawNikkeId] || `妮姬 #${rawNikkeId}`;
+    }
+
+    // 2. Try Official Game API Detection
+    let queryData = null;
+    let uid = "";
+    if (op) {
+      try {
+        const pad = op + "=".repeat((4 - op.length % 4) % 4);
+        const dec = atob(decodeURIComponent(pad));
+        uid = dec.includes("-") ? dec.split("-").pop() : dec;
+      } catch (e) {
+        uid = op;
+      }
+    }
+
+    if (uid && rawNikkeId) {
+      const areas = [81, 82, 83, 84, 85];
+      for (const area of areas) {
+        try {
+          const res = await fetch("https://api.blablalink.com/api/game/proxy/Game/GetUserCharacterDetails", {
+            method: "POST",
+            headers: { "Content-Type": "application/json;charset=UTF-8" },
+            body: JSON.stringify({ intl_open_id: uid, nikke_area_id: area, name_codes: [rawNikkeId] }),
+            credentials: "include"
+          });
+          const text = await res.text();
+          let json = null;
+          try { json = JSON.parse(text); } catch (je) {}
+          if (json && json.code === 0 && json.data && json.data.character_details && json.data.character_details.length > 0) {
+            queryData = json.data.character_details[0];
+            break;
+          }
+        } catch (apiErr) {}
+      }
+    }
+
+    // 3. Fallback: Robust DOM Scan (accurately identifying 4 pieces and 3 slots per piece)
+    let domGears = null;
+    try {
+      const toggleBtn = document.querySelector(".btn-toggle, [class*='btn-toggle']");
+      if (toggleBtn && !toggleBtn.classList.contains("expanded")) {
+        toggleBtn.click();
+        await new Promise((r) => setTimeout(r, 150));
+      }
+
+      const OFFICIAL_TIER_VALUES = {
+        elemental_damage: [9.54, 10.94, 12.34, 13.75, 15.15, 16.55, 17.95, 19.35, 20.75, 22.15, 23.56, 24.96, 26.36, 27.76, 29.16],
+        hit_rate: [4.77, 5.47, 6.18, 6.88, 7.59, 8.29, 9.00, 9.70, 10.40, 11.11, 11.81, 12.52, 13.22, 13.93, 14.63],
+        max_ammo: [27.84, 31.95, 36.06, 40.17, 44.28, 48.39, 52.50, 56.60, 60.71, 64.82, 68.93, 73.04, 77.15, 81.26, 85.37],
+        atk: [4.77, 5.47, 6.18, 6.88, 7.59, 8.29, 9.00, 9.70, 10.40, 11.11, 11.81, 12.52, 13.22, 13.93, 14.63],
+        charge_damage: [4.77, 5.47, 6.18, 6.88, 7.59, 8.29, 9.00, 9.70, 10.40, 11.11, 11.81, 12.52, 13.22, 13.93, 14.63],
+        charge_speed: [1.98, 2.28, 2.57, 2.86, 3.16, 3.45, 3.75, 4.04, 4.33, 4.63, 4.92, 5.21, 5.51, 5.80, 6.09],
+        crit_rate: [2.30, 2.64, 2.98, 3.32, 3.66, 4.00, 4.35, 4.69, 5.03, 5.37, 5.70, 6.05, 6.39, 6.73, 7.07],
+        crit_damage: [6.64, 7.62, 8.60, 9.58, 10.56, 11.54, 12.52, 13.50, 14.48, 15.46, 16.44, 17.42, 18.40, 19.38, 20.36],
+        def: [4.77, 5.47, 6.18, 6.88, 7.59, 8.29, 9.00, 9.70, 10.40, 11.11, 11.81, 12.52, 13.22, 13.93, 14.63]
+      };
+
+      const ATTR_DEFINITIONS = [
+        { key: "charge_damage", name: "蓄力伤害", kws: ["蓄力伤害", "蓄力傷害", "charge damage", "차댐"] },
+        { key: "charge_speed", name: "蓄力速度", kws: ["蓄力速度", "charge speed", "차속"] },
+        { key: "elemental_damage", name: "优越代码伤害", kws: ["优越", "優越", "elemental", "우월", "우코"] },
+        { key: "max_ammo", name: "最大装弹数", kws: ["装弹", "裝彈", "ammo", "ammunition", "装填", "장탄"] },
+        { key: "crit_rate", name: "暴击率", kws: ["暴击率", "暴擊率", "crit rate", "크확"] },
+        { key: "crit_damage", name: "暴击伤害", kws: ["暴击伤害", "暴擊傷害", "crit damage", "크뎀"] },
+        { key: "hit_rate", name: "命中率", kws: ["命中", "hit rate", "명중"] },
+        { key: "def", name: "防御力", kws: ["防御", "防禦", "def", "방어"] },
+        { key: "atk", name: "攻击力", kws: ["攻击", "攻擊", "atk", "공격", "공증"] }
+      ];
+
+      function calcClosestTier(attr, val) {
+        if (!attr || !OFFICIAL_TIER_VALUES[attr] || val == null) return 11;
+        const list = OFFICIAL_TIER_VALUES[attr];
+        const absV = Math.abs(val);
+        let bestT = 1;
+        let minDiff = Math.abs(absV - list[0]);
+        for (let idx = 0; idx < list.length; idx++) {
+          const diff = Math.abs(absV - list[idx]);
+          if (diff < minDiff) {
+            minDiff = diff;
+            bestT = idx + 1;
+          }
+        }
+        return bestT;
+      }
+
+      // 1. Locate the 4 '改造裝備效果' heading nodes
+      const headings = Array.from(document.querySelectorAll('*')).filter(el => {
+        const t = (el.innerText || '').trim();
+        return (t === '改造裝備效果' || t === '改造装备效果') && el.children.length === 0;
+      });
+
+      if (headings.length >= 4) {
+        const pieces = ['head', 'torso', 'arms', 'legs'];
+        domGears = {};
+
+        for (let i = 0; i < 4; i++) {
+          const h = headings[i];
+          const card = h.parentElement.parentElement || h.parentElement;
+          const slots = [];
+
+          // Primary: rows with data-cname='equip-effect'
+          let rows = Array.from(card.querySelectorAll('[data-cname="equip-effect"]'));
+          if (rows.length !== 3) {
+            rows = Array.from(card.querySelectorAll('div, p, tr, li')).filter(el => {
+              const t = (el.innerText || '').trim();
+              const hasKw = ATTR_DEFINITIONS.some(d => d.kws.some(kw => t.toLowerCase().includes(kw)));
+              const hasVal = t.includes('%') || t.includes('未獲得效果') || t.includes('未获得效果');
+              if (!hasVal) return false;
+              if (t.includes('未獲得效果') || t.includes('未获得效果')) return true;
+              return hasKw;
+            }).filter(el => {
+              return !Array.from(el.children).some(c => {
+                const ct = (c.innerText || '').trim();
+                const cKw = ATTR_DEFINITIONS.some(d => d.kws.some(kw => ct.toLowerCase().includes(kw)));
+                const cVal = ct.includes('%') || ct.includes('未獲得效果') || ct.includes('未获得效果');
+                return (cKw && cVal) || ct.includes('未獲得效果') || ct.includes('未获得效果');
+              });
+            });
+          }
+
+          if (rows.length >= 3) {
+            for (let sIdx = 0; sIdx < 3; sIdx++) {
+              const row = rows[sIdx];
+              const txt = (row.innerText || '').trim();
+              if (txt.includes('未獲得效果') || txt.includes('未获得效果') || txt.includes('未生效')) {
+                slots.push({ attribute: null, tier: 11, value: 0, lock_type: 'none', is_locked: false });
+                continue;
+              }
+
+              let foundKey = null;
+              for (const def of ATTR_DEFINITIONS) {
+                if (def.kws.some(kw => txt.toLowerCase().includes(kw))) {
+                  foundKey = def.key;
+                  break;
+                }
+              }
+
+              const m = txt.match(/(\d+(?:\.\d+)?)\s*%/);
+              const val = m ? parseFloat(m[1]) : 0;
+              const tier = calcClosestTier(foundKey, val);
+              const isLocked = !!row.querySelector("[class*='lock'], svg") || !!row.closest("[class*='lock']");
+              slots.push({ attribute: foundKey, value: val, tier: tier, lock_type: isLocked ? 'module' : 'none', is_locked: isLocked });
+            }
+          } else {
+            // Line text fallback
+            const lines = (card.innerText || '').split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+            for (let lIdx = 0; lIdx < lines.length && slots.length < 3; lIdx++) {
+              const line = lines[lIdx];
+              if (line.includes('改造裝備效果') || line.includes('改造装备效果') || line.includes('進入戰鬥時生效') || line.includes('进入战斗时生效') || line.includes('裝備能力值')) continue;
+              if (line.includes('未獲得效果') || line.includes('未获得效果') || line.includes('未生效')) {
+                slots.push({ attribute: null, tier: 11, value: 0, lock_type: 'none', is_locked: false });
+                continue;
+              }
+              let fKey = null;
+              for (const def of ATTR_DEFINITIONS) {
+                if (def.kws.some(kw => line.toLowerCase().includes(kw))) { fKey = def.key; break; }
+              }
+              if (fKey) {
+                const m = line.match(/(\d+(?:\.\d+)?)\s*%/);
+                const val = m ? parseFloat(m[1]) : 0;
+                slots.push({ attribute: fKey, value: val, tier: calcClosestTier(fKey, val), lock_type: 'none', is_locked: false });
+              }
+            }
+          }
+
+          while (slots.length < 3) {
+            slots.push({ attribute: null, tier: 11, value: 0, lock_type: 'none', is_locked: false });
+          }
+
+          domGears[pieces[i]] = { lines: slots.slice(0, 3) };
+        }
+      }
+    } catch (domErr) {
+      console.warn("[NIKKE Optimizer] In-page DOM equip scan error:", domErr);
+    }
+
+    return {
+      source: "chrome_direct_injected",
+      url: currentUrl,
+      nikke_id: rawNikkeId,
+      character_name: resolvedName,
+      character_details: queryData || null,
+      gear_set: domGears || null,
+      timestamp: Date.now()
+    };
+  }
+
+  function requestPageSync() {
+    if (typeof chrome === "undefined" || !chrome.tabs || !chrome.tabs.query) {
+      showToast("未检测到 Chrome 扩展 API");
+      return;
+    }
+
+    chrome.tabs.query({ active: true, currentWindow: true }, async (tabs) => {
+      const activeTab = tabs && tabs[0];
+      if (!activeTab || !activeTab.id) {
+        showToast("无法获取当前活动标签页");
+        return;
+      }
+
+      const url = activeTab.url || "";
+      if (!url.includes("blablalink.com")) {
+        updateSyncBanner(false, "等待打开 BlablaLink 角色页...");
+        showToast("请先在当前标签页打开 blablalink.com 角色详情页");
+        return;
+      }
+
+      // Keep connected status, NEVER falsely show unlinked!
+      updateSyncBanner(true, "正在读取当前页装备数据...");
+      showToast("正在读取当前页装备数据...");
+
+      let syncSuccess = false;
+
+      // Pathway 1: Message communication with content script
+      try {
+        const response = await new Promise((resolve) => {
+          chrome.tabs.sendMessage(activeTab.id, { type: "FORCE_EXTRACT" }, (res) => {
+            if (chrome.runtime.lastError || !res) {
+              resolve(null);
+            } else {
+              resolve(res);
+            }
+          });
+        });
+
+        if (response && response.success && response.payload) {
+          handleIncomingLiveUpdate(response.payload);
+          syncSuccess = true;
+          return;
+        }
+      } catch (e) {}
+
+      // Pathway 2: Self-healing direct injection via chrome.scripting.executeScript
+      // Resilient against orphaned ports after extension reload/update
+      if (chrome.scripting && chrome.scripting.executeScript) {
+        try {
+          const results = await chrome.scripting.executeScript({
+            target: { tabId: activeTab.id },
+            func: inPageSelfHealingExtract
+          });
+
+          if (results && results[0] && results[0].result) {
+            const payload = results[0].result;
+            if (payload && (payload.character_details || payload.gear_set || payload.character_name)) {
+              handleIncomingLiveUpdate(payload);
+              syncSuccess = true;
+
+              // Restore content.js in background for ongoing SPA navigation
+              try {
+                chrome.scripting.executeScript({
+                  target: { tabId: activeTab.id },
+                  files: ["content.js"]
+                });
+              } catch (reinjectErr) {}
+
+              return;
+            }
+          }
+        } catch (scriptErr) {
+          console.warn("[NIKKE Optimizer] In-page script execution fallback notice:", scriptErr);
+        }
+      }
+
+      // If user is on blablalink.com but not yet in character card
+      if (!syncSuccess) {
+        updateSyncBanner(true, "已连接 BlablaLink 页面");
+        showToast("⚠️ 未在当前页面检测到角色信息，请确认已进入角色详情页");
+      }
+    });
+  }
+
+  // =========================================================================
+  // Character & Profile Management
+  // =========================================================================
+  function renderCharacterSelect() {
+    const sel = document.getElementById("character-select");
+    if (!sel) return;
+
+    sel.innerHTML = Object.values(state.characters).map(c => {
+      const isSel = c.id === state.activeCharacterId;
+      return `<option value="${c.id}" ${isSel ? 'selected' : ''}>${c.name}</option>`;
+    }).join("");
+  }
+
+  function onCharacterSelectChange(charId) {
+    if (!state.characters[charId]) return;
+    saveCurrentCharacterData();
+    state.activeCharacterId = charId;
+    loadCharacter(charId, true);
+    StorageManager.save();
+    showToast(`👤 已切换至角色【${state.characters[charId].name}】！`);
+  }
+
+  function loadCharacter(charId, shouldOptimize = true) {
+    const c = state.characters[charId];
+    if (!c) return;
+
+    state.gearSet = JSON.parse(JSON.stringify(c.gear_set || DEFAULT_CLEAN_GEAR));
+    state.activeTemplateId = c.template_id || "standard_dps";
+    state.targetCounts = JSON.parse(JSON.stringify(c.target_counts || { elemental_damage: 4, atk: 4, max_ammo: 2 }));
+    state.minTiers = JSON.parse(JSON.stringify(c.min_tiers || { elemental_damage: 11, atk: 11, max_ammo: 11 }));
+    state.secondaryAttrs = JSON.parse(JSON.stringify(c.secondary_attrs || ["crit_damage", "crit_rate"]));
+    state.secondaryMinTier = c.secondary_min_tier || 11;
+
+    renderTemplates();
+    renderCustomTargetsList();
+    renderGearCards();
+    if (shouldOptimize) triggerOptimize();
+  }
+
+  function saveCurrentCharacterData() {
+    const c = state.characters[state.activeCharacterId];
+    if (!c) return;
+    c.gear_set = JSON.parse(JSON.stringify(state.gearSet));
+    c.template_id = state.activeTemplateId;
+    c.target_counts = JSON.parse(JSON.stringify(state.targetCounts));
+    c.min_tiers = JSON.parse(JSON.stringify(state.minTiers));
+    c.secondary_attrs = JSON.parse(JSON.stringify(state.secondaryAttrs));
+    c.secondary_min_tier = state.secondaryMinTier;
+  }
+
+  function saveCurrentAccountData() {
+    saveCurrentCharacterData();
+    StorageManager.save();
+    showToast("💾 当前角色装备及配置已成功保存！");
+  }
+
+  function promptNewCharacter() {
+    const name = prompt("请输入新妮姬角色名称 (如：貝斯蒂：戰術升級、愛麗絲)：");
+    if (!name || !name.trim()) return;
+
+    const clean = name.trim();
+    const newId = "char_" + Date.now();
+    state.characters[newId] = {
+      id: newId,
+      name: clean,
+      template_id: "standard_dps",
+      target_counts: { elemental_damage: 4, atk: 4, max_ammo: 2 },
+      min_tiers: { elemental_damage: 11, atk: 11, max_ammo: 11 },
+      secondary_attrs: ["crit_damage", "crit_rate"],
+      secondary_min_tier: 11,
+      gear_set: JSON.parse(JSON.stringify(DEFAULT_CLEAN_GEAR))
+    };
+
+    saveCurrentCharacterData();
+    state.activeCharacterId = newId;
+    loadCharacter(newId, true);
+    renderCharacterSelect();
+    StorageManager.save();
+    showToast(`➕ 成功新建角色【${clean}】！`);
+  }
+
+  function deleteCurrentCharacter() {
+    const keys = Object.keys(state.characters);
+    if (keys.length <= 1) {
+      alert("当前仅剩 1 个角色，不可删除。如需清空装备请点击【清空】。");
+      return;
+    }
+
+    const currentName = state.characters[state.activeCharacterId]?.name || "当前角色";
+    if (!confirm(`确定要彻底删除角色【${currentName}】的全部装备与目标配置吗？`)) return;
+
+    delete state.characters[state.activeCharacterId];
+    const nextId = Object.keys(state.characters)[0];
+    state.activeCharacterId = nextId;
+    loadCharacter(nextId, true);
+    renderCharacterSelect();
+    StorageManager.save();
+    showToast(`🗑️ 已删除角色【${currentName}】！`);
+  }
+
+  function resetCurrentGear() {
+    if (!confirm("确定要一键清空当前角色全部 4 件装备的词条吗？")) return;
+    state.gearSet = JSON.parse(JSON.stringify(DEFAULT_CLEAN_GEAR));
+    renderGearCards();
+    triggerOptimize();
+    saveCurrentCharacterData();
+    StorageManager.save();
+    showToast("🔄 装备已清空重置为初始状态");
+  }
+
+  // =========================================================================
+  // Strategy & Lock Mode Toggles
+  // =========================================================================
+  function setStrategyMode(mode) {
+    if (state.strategyMode === mode) return;
+    state.strategyMode = mode;
+    updateModeButtons();
+    triggerOptimize();
+    StorageManager.save();
+    showToast(mode === 'speed' ? "🚀 已切换为：速成达标路线" : "👑 已切换为：极限上限路线");
+  }
+
+  function setLockMode(mode) {
+    if (state.lockMode === mode) return;
+    state.lockMode = mode;
+    updateModeButtons();
+    triggerOptimize();
+    StorageManager.save();
+    showToast(mode === 'key' ? "🔑 已切换为：优先钥匙锁+洗词条" : "🔷 已切换为：优先模块锁+洗词条");
+  }
+
+  function updateModeButtons() {
+    const btnSpeed = document.getElementById("btn-strat-speed");
+    const btnCeiling = document.getElementById("btn-strat-ceiling");
+    if (btnSpeed && btnCeiling) {
+      btnSpeed.classList.toggle("active", state.strategyMode === "speed");
+      btnCeiling.classList.toggle("active", state.strategyMode === "ceiling");
+    }
+
+    const btnKey = document.getElementById("btn-mode-key");
+    const btnMod = document.getElementById("btn-mode-module");
+    if (btnKey && btnMod) {
+      btnKey.classList.toggle("active", state.lockMode === "key");
+      btnMod.classList.toggle("active", state.lockMode === "module");
+    }
+    updateHeaderSummaryBadges();
+  }
+
+  // =========================================================================
+  // Gear Cards & Tabs Rendering
+  // =========================================================================
+  function setGearTab(tab) {
+    state.activeGearTab = tab;
+    const tabBtns = document.querySelectorAll("#gear-tabs .tab-btn");
+    tabBtns.forEach(btn => {
+      btn.classList.toggle("active", btn.dataset.tab === tab);
+    });
+
+    const container = document.getElementById("gear-cards-container");
+    if (container) {
+      container.classList.toggle("single-tab-active", tab !== "all");
+    }
+
+    state.pieces.forEach(p => {
+      const card = document.getElementById(`gear-card-${p}`);
+      if (!card) return;
+      card.style.display = (tab === "all" || tab === p) ? "" : "none";
+    });
+  }
+
+  function renderGearCards() {
+    state.pieces.forEach(pieceKey => {
+      renderGearCard(pieceKey);
+    });
+    highlightRecommendedPiece();
+  }
+
+  function renderGearCard(pieceKey) {
+    const card = document.getElementById(`gear-card-${pieceKey}`);
+    if (!card) return;
+
+    const slotsContainer = card.querySelector(".gear-slots-container");
+    if (!slotsContainer) return;
+
+    const gear = state.gearSet[pieceKey] || { lines: [] };
+
+    slotsContainer.innerHTML = [0, 1, 2].map(slotIdx => {
+      const line = gear.lines[slotIdx] || { attribute: null, tier: 11, value: 0, lock_type: "none" };
+      const isLocked = line.lock_type && line.lock_type !== "none";
+
+      let attrOptions = `<option value="">-- 空词条 --</option>`;
+      for (const [attrKey, attrName] of Object.entries(state.attributes)) {
+        attrOptions += `<option value="${attrKey}" ${line.attribute === attrKey ? 'selected' : ''}>${attrName}</option>`;
+      }
+
+      let tierOptions = "";
+      for (let t = 15; t >= 1; t--) {
+        let valStr = "";
+        if (line.attribute && state.tierValues[line.attribute]) {
+          const v = state.tierValues[line.attribute][t - 1];
+          if (v !== undefined) valStr = ` (${v}%)`;
+        }
+        let tag = `T${t}`;
+        let optClass = "";
+        if (t === 15) {
+          tag = `⭐ T15 极值`;
+          optClass = "opt-tier-15";
+        } else if (t >= 12) {
+          tag = `💎 T${t} 蓝字`;
+          optClass = "opt-tier-blue";
+        }
+        tierOptions += `<option value="${t}" class="${optClass}" ${line.tier === t ? 'selected' : ''}>${tag}${valStr}</option>`;
+      }
+
+      let tierStyleClass = "";
+      if (line.tier === 15) tierStyleClass = "tier-t15";
+      else if (line.tier >= 12) tierStyleClass = "tier-blue";
+
+      return `
+        <div class="slot-row" data-piece="${pieceKey}" data-slot="${slotIdx}">
+          <span class="slot-index slot-${slotIdx + 1}">#${slotIdx + 1}</span>
+          <select class="slot-select slot-attr-select">
+            ${attrOptions}
+          </select>
+          <select class="slot-select slot-tier-select ${tierStyleClass}" ${!line.attribute ? 'disabled style="opacity:0.4;"' : ''}>
+            ${tierOptions}
+          </select>
+          <button type="button" class="btn-lock ${isLocked ? 'locked' : 'unlocked'}" title="${isLocked ? '已锁定 (点击解锁)' : '未锁定 (点击锁定)'}">
+            ${isLocked ? '🔒' : '🔓'}
+          </button>
+        </div>
+      `;
+    }).join("");
+
+    const compactContainer = card.querySelector(".gear-slots-compact");
+    if (compactContainer) {
+      compactContainer.innerHTML = [0, 1, 2].map(slotIdx => {
+        const line = gear.lines[slotIdx] || { attribute: null, tier: 11, value: 0, lock_type: "none" };
+        const isLocked = line.lock_type && line.lock_type !== "none";
+        if (!line.attribute) {
+          return `
+            <div class="compact-slot-badge">
+              <span class="badge-attr" style="color:var(--text-muted); opacity:0.5;">#${slotIdx + 1} — 空 —</span>
+            </div>
+          `;
+        }
+        const shortName = state.attributeShort[line.attribute] || state.attributes[line.attribute] || line.attribute;
+        const isTarget = !!state.targetCounts[line.attribute];
+        const valStr = line.value ? `${line.value.toFixed(2)}%` : `T${line.tier}`;
+        let tierValClass = "";
+        if (line.tier === 15) tierValClass = "val-tier-15";
+        else if (line.tier >= 12) tierValClass = "val-tier-blue";
+        return `
+          <div class="compact-slot-badge ${isTarget ? 'has-target' : ''}">
+            <span class="badge-attr">#${slotIdx + 1} ${shortName}</span>
+            <span class="badge-val ${tierValClass}">${valStr} (T${line.tier})</span>
+            ${isLocked ? '<span class="badge-lock">🔒</span>' : ''}
+          </div>
+        `;
+      }).join("");
+    }
+  }
+
+  function onSlotAttributeChange(pieceKey, slotIdx, newAttr) {
+    const gear = state.gearSet[pieceKey];
+    if (!gear || !gear.lines[slotIdx]) return;
+
+    gear.lines[slotIdx].attribute = newAttr ? newAttr : null;
+    if (!newAttr) {
+      gear.lines[slotIdx].lock_type = "none";
+      gear.lines[slotIdx].value = 0;
+    } else {
+      const curT = gear.lines[slotIdx].tier || 11;
+      if (state.tierValues[newAttr]) {
+        gear.lines[slotIdx].value = state.tierValues[newAttr][curT - 1] || 0;
+      }
+    }
+
+    renderGearCard(pieceKey);
+    triggerOptimize();
+    saveCurrentCharacterData();
+  }
+
+  function onSlotTierChange(pieceKey, slotIdx, tierVal) {
+    const gear = state.gearSet[pieceKey];
+    if (!gear || !gear.lines[slotIdx]) return;
+
+    const t = parseInt(tierVal, 10) || 11;
+    gear.lines[slotIdx].tier = t;
+    const attr = gear.lines[slotIdx].attribute;
+    if (attr && state.tierValues[attr]) {
+      gear.lines[slotIdx].value = state.tierValues[attr][t - 1] || 0;
+    }
+
+    renderGearCard(pieceKey);
+    triggerOptimize();
+    saveCurrentCharacterData();
+  }
+
+  function toggleSlotLock(pieceKey, slotIdx) {
+    const gear = state.gearSet[pieceKey];
+    if (!gear || !gear.lines[slotIdx]) return;
+
+    const line = gear.lines[slotIdx];
+    if (!line.attribute) {
+      showToast("⚠️ 该栏位为空，无法锁定！");
+      return;
+    }
+
+    const currentLock = line.lock_type || "none";
+    if (currentLock === "none" && !line.is_locked) {
+      const lockedCount = gear.lines.filter(l => l.lock_type && l.lock_type !== "none").length;
+      if (lockedCount >= 2) {
+        showToast("⚠️ 单件装备最多只能锁定 2 个栏位！");
+        return;
+      }
+      line.lock_type = state.lockMode || "key";
+      line.is_locked = true;
+      showToast(`🔒 已锁定第 #${slotIdx + 1} 栏 (${line.lock_type === 'key' ? '钥匙锁' : '模块锁'})`);
+    } else {
+      line.lock_type = "none";
+      line.is_locked = false;
+      showToast(`🔓 已解锁第 #${slotIdx + 1} 栏`);
+    }
+
+    renderGearCard(pieceKey);
+    triggerOptimize();
+    saveCurrentCharacterData();
+  }
+
+  function applyRecommendedLocks() {
+    if (!state.optimizationResult) return;
+    const res = state.optimizationResult;
+    const piece = res.recommended_piece;
+    if (!piece || !state.gearSet[piece]) return;
+
+    const gear = state.gearSet[piece];
+    const recLocks = res.locks || [];
+
+    gear.lines.forEach((line, idx) => {
+      if (recLocks.includes(idx) && line.attribute) {
+        line.lock_type = state.lockMode || "key";
+        line.is_locked = true;
+      } else {
+        line.lock_type = "none";
+        line.is_locked = false;
+      }
+    });
+
+    renderGearCard(piece);
+    triggerOptimize();
+    saveCurrentCharacterData();
+    showToast(`🔒 已对【${state.pieceNames[piece]}】应用推荐锁定！`);
+  }
+
+  function highlightRecommendedPiece() {
+    state.pieces.forEach(p => {
+      const card = document.getElementById(`gear-card-${p}`);
+      if (!card) return;
+
+      const isRec = state.optimizationResult && state.optimizationResult.recommended_piece === p;
+      card.classList.toggle("recommended-focus", !!isRec);
+
+      const pill = card.querySelector(".rec-focus-pill");
+      if (pill) {
+        pill.style.display = isRec ? "inline-block" : "none";
+      }
+    });
+  }
+
+  // =========================================================================
+  // Target Presets & Custom Builder
+  // =========================================================================
+  function renderTemplates() {
+    const container = document.getElementById("template-pills-container");
+    if (!container) return;
+
+    container.innerHTML = state.templates.map(tpl => {
+      const isSel = tpl.id === state.activeTemplateId;
+      return `
+        <button type="button" class="template-pill ${isSel ? 'active' : ''}" data-tpl-id="${tpl.id}" title="${tpl.desc}">
+          ${tpl.name}
+        </button>
+      `;
+    }).join("");
+  }
+
+  function applyTemplate(tplId) {
+    const tpl = state.templates.find(t => t.id === tplId);
+    if (!tpl) return;
+
+    state.activeTemplateId = tplId;
+    state.targetCounts = {};
+    let sumT = 0;
+    for (const [k, v] of Object.entries(tpl.targets)) {
+      const allow = Math.min(v, Math.max(0, 12 - sumT));
+      if (allow > 0) {
+        state.targetCounts[k] = allow;
+        sumT += allow;
+      }
+    }
+    state.minTiers = JSON.parse(JSON.stringify(tpl.min_tiers || {}));
+
+    renderTemplates();
+    renderCustomTargetsList();
+    triggerOptimize();
+    saveCurrentCharacterData();
+    showToast(`🎯 已应用预设目标【${tpl.name}】！`);
+  }
+
+  function updatePrimaryTargetsQuotaBadge() {
+    const badge = document.getElementById("primary-targets-quota-badge");
+    if (!badge) return;
+    const totalPrimary = Object.values(state.targetCounts).reduce((a, b) => a + b, 0);
+    badge.innerText = `主词条: ${totalPrimary}/12`;
+    if (totalPrimary >= 12) {
+      badge.className = "badge-quota quota-full";
+      badge.title = "已达到4件装备12槽位物理上限";
+    } else {
+      badge.className = "badge-quota quota-normal";
+      badge.title = `还可以配置 ${12 - totalPrimary} 条主词条或启用副词条补足`;
+    }
+  }
+
+  function renderSecondaryTargetsUI() {
+    const container = document.getElementById("secondary-targets-container");
+    const pillsContainer = document.getElementById("secondary-pills-container");
+    const quotaBadge = document.getElementById("secondary-quota-badge");
+    if (!container || !pillsContainer) return;
+
+    const totalPrimary = Object.values(state.targetCounts).reduce((a, b) => a + b, 0);
+    const remainingSlots = Math.max(0, 12 - totalPrimary);
+
+    if (totalPrimary >= 12) {
+      if (quotaBadge) {
+        quotaBadge.innerText = "已满 12 主词条 (无需副词条)";
+        quotaBadge.style.color = "var(--text-muted)";
+      }
+      pillsContainer.innerHTML = `<span style="font-size:11px; color:var(--text-muted); line-height:1.5;">主词条已达 12 槽物理上限，算法将全力冲刺主词条。</span>`;
+      return;
+    }
+
+    if (quotaBadge) {
+      quotaBadge.innerText = `剩余 ${remainingSlots} 槽空间待补足`;
+      quotaBadge.style.color = "var(--accent-primary)";
+    }
+
+    const candidates = (window.NIKKE_CORE && window.NIKKE_CORE.SECONDARY_CANDIDATE_ATTRIBUTES) || [
+      "crit_damage", "crit_rate", "charge_damage", "charge_speed", "hit_rate", "def"
+    ];
+
+    const filteredCandidates = candidates.filter(attr => !(attr in state.targetCounts));
+    if (filteredCandidates.length === 0) {
+      pillsContainer.innerHTML = `<span style="font-size:11px; color:var(--text-muted);">所有候选副词条均已被选为主词条。</span>`;
+      return;
+    }
+
+    pillsContainer.innerHTML = filteredCandidates.map(attr => {
+      const isActive = state.secondaryAttrs.includes(attr);
+      const name = state.attributes[attr] || attr;
+      return `
+        <button type="button" class="sec-pill ${isActive ? 'active' : ''}" data-attr="${attr}" title="${isActive ? '点击取消此副词条' : '点击启用此副词条'}">
+          ${isActive ? '✓ ' : '+ '}${name}
+        </button>
+      `;
+    }).join("");
+  }
+
+  function toggleSecondaryAttr(attr) {
+    if (state.secondaryAttrs.includes(attr)) {
+      state.secondaryAttrs = state.secondaryAttrs.filter(a => a !== attr);
+      showToast(`已取消副词条【${state.attributes[attr] || attr}】`);
+    } else {
+      state.secondaryAttrs.push(attr);
+      showToast(`已启用副词条【${state.attributes[attr] || attr}】`);
+    }
+    renderSecondaryTargetsUI();
+    triggerOptimize();
+    saveCurrentCharacterData();
+    StorageManager.save();
+  }
+
+  function renderCustomTargetsList() {
+    updatePrimaryTargetsQuotaBadge();
+    renderSecondaryTargetsUI();
+
+    const container = document.getElementById("custom-targets-container");
+    if (!container) return;
+
+    const entries = Object.entries(state.targetCounts);
+    if (entries.length === 0) {
+      container.innerHTML = `<div style="font-size:11px; color:var(--text-muted); text-align:center; padding:8px 0;">当前未设置目标，请选择上方预设或点击添加属性。</div>`;
+      return;
+    }
+
+    container.innerHTML = entries.map(([attrKey, count]) => {
+      const minTier = state.minTiers[attrKey] || 11;
+
+      let attrOptions = "";
+      for (const [k, name] of Object.entries(state.attributes)) {
+        attrOptions += `<option value="${k}" ${k === attrKey ? 'selected' : ''}>${name}</option>`;
+      }
+
+      let tierOptions = "";
+      for (let t = 15; t >= 1; t--) {
+        const singleVal = (state.tierValues[attrKey] && state.tierValues[attrKey][t - 1]) || 0;
+        const sumVal = (singleVal * count).toFixed(2);
+        let tag = `T${t}`;
+        let optClass = "";
+        if (t === 15) {
+          tag = `⭐ T15 极值`;
+          optClass = "opt-tier-15";
+        } else if (t >= 12) {
+          tag = `💎 T${t} 蓝字`;
+          optClass = "opt-tier-blue";
+        }
+        const displayLabel = `${tag} | ${sumVal}%`;
+        tierOptions += `<option value="${t}" class="${optClass}" ${t === minTier ? 'selected' : ''} title="单条 T${t}: ${singleVal}% (总和目标: ${sumVal}%)">${displayLabel}</option>`;
+      }
+
+      let curTierClass = "";
+      if (minTier === 15) curTierClass = "tier-t15";
+      else if (minTier >= 12) curTierClass = "tier-blue";
+
+      return `
+        <div class="custom-target-row" data-attr="${attrKey}">
+          <select class="target-select target-attr-select">
+            ${attrOptions}
+          </select>
+          <select class="target-select target-count-select">
+            <option value="1" ${count === 1 ? 'selected' : ''}>*1</option>
+            <option value="2" ${count === 2 ? 'selected' : ''}>*2</option>
+            <option value="3" ${count === 3 ? 'selected' : ''}>*3</option>
+            <option value="4" ${count === 4 ? 'selected' : ''}>*4</option>
+          </select>
+          <span class="target-gte-symbol">≥</span>
+          <select class="target-select target-tier-select ${curTierClass}">
+            ${tierOptions}
+          </select>
+          <button type="button" class="btn-del-target" title="移除此属性目标">✕</button>
+        </div>
+      `;
+    }).join("");
+  }
+
+  function onCustomTargetAttrChange(oldAttr, newAttr) {
+    if (oldAttr === newAttr) return;
+    const cnt = state.targetCounts[oldAttr] || 4;
+    const tier = state.minTiers[oldAttr] || 11;
+
+    delete state.targetCounts[oldAttr];
+    delete state.minTiers[oldAttr];
+
+    state.targetCounts[newAttr] = cnt;
+    state.minTiers[newAttr] = tier;
+    state.activeTemplateId = "custom";
+
+    renderTemplates();
+    renderCustomTargetsList();
+    triggerOptimize();
+    saveCurrentCharacterData();
+  }
+
+  function onCustomTargetCountChange(attrKey, countVal) {
+    const desired = parseInt(countVal, 10) || 1;
+    let otherTotal = 0;
+    for (const [k, v] of Object.entries(state.targetCounts)) {
+      if (k !== attrKey) otherTotal += v;
+    }
+
+    if (otherTotal + desired > 12) {
+      const clamped = Math.max(1, 12 - otherTotal);
+      state.targetCounts[attrKey] = clamped;
+      showToast(`⚠️ 主词条总数上限为 12 条，已自动调整为 *${clamped}！`);
+    } else {
+      state.targetCounts[attrKey] = desired;
+    }
+
+    state.activeTemplateId = "custom";
+    renderTemplates();
+    renderCustomTargetsList();
+    triggerOptimize();
+    saveCurrentCharacterData();
+  }
+
+  function onCustomTargetTierChange(attrKey, tierVal) {
+    state.minTiers[attrKey] = parseInt(tierVal, 10) || 11;
+    state.activeTemplateId = "custom";
+    renderTemplates();
+    renderCustomTargetsList();
+    triggerOptimize();
+    saveCurrentCharacterData();
+  }
+
+  function addNewCustomTargetRow() {
+    const existing = Object.keys(state.targetCounts);
+    const currentTotal = Object.values(state.targetCounts).reduce((a, b) => a + b, 0);
+    if (currentTotal >= 12) {
+      showToast("⚠️ 主词条总数已达 12 条物理上限，无法再添加！");
+      return;
+    }
+
+    const unused = Object.keys(state.attributes).find(a => !existing.includes(a));
+    if (!unused) {
+      showToast("所有属性均已在目标列表中！");
+      return;
+    }
+
+    const addCount = Math.min(4, Math.max(1, 12 - currentTotal));
+    state.targetCounts[unused] = addCount;
+    state.minTiers[unused] = 11;
+    state.activeTemplateId = "custom";
+
+    renderTemplates();
+    renderCustomTargetsList();
+    triggerOptimize();
+    saveCurrentCharacterData();
+  }
+
+  function removeCustomTargetRow(attrKey) {
+    delete state.targetCounts[attrKey];
+    delete state.minTiers[attrKey];
+    state.activeTemplateId = "custom";
+
+    renderTemplates();
+    renderCustomTargetsList();
+    triggerOptimize();
+    saveCurrentCharacterData();
+  }
+
+  // =========================================================================
+  // Target Progress Summary (Cumulative Math Aligned with Desktop Engine)
+  // =========================================================================
+  function renderTargetSummary() {
+    const totalBadge = document.getElementById("progress-total-badge");
+    const chipsContainer = document.getElementById("target-badges-container");
+    if (!totalBadge || !chipsContainer) return;
+
+    const targetSums = {};
+    const totalSums = {};
+    const currentCounts = {};
+
+    for (const [attr, cnt] of Object.entries(state.targetCounts)) {
+      const minT = state.minTiers[attr] || 11;
+      const tVal = (state.tierValues[attr] || [])[minT - 1] || 0.0;
+      targetSums[attr] = Math.round(cnt * tVal * 100) / 100;
+      totalSums[attr] = 0;
+      currentCounts[attr] = 0;
+    }
+
+    state.pieces.forEach(p => {
+      const gear = state.gearSet[p] || { lines: [] };
+      gear.lines.forEach(line => {
+        if (!line.attribute || !(line.attribute in state.targetCounts)) return;
+        totalSums[line.attribute] = (totalSums[line.attribute] || 0) + (line.value || 0);
+        const minT = state.minTiers[line.attribute] || 1;
+        if (line.tier >= minT) {
+          currentCounts[line.attribute] = (currentCounts[line.attribute] || 0) + 1;
+        }
+      });
+    });
+
+    let satisfiedGoals = 0;
+    const totalGoals = Object.keys(state.targetCounts).length;
+
+    const badgesHtml = Object.entries(state.targetCounts).map(([attrKey, targetNum]) => {
+      const currCnt = currentCounts[attrKey] || 0;
+      const totalSum = totalSums[attrKey] || 0;
+      const reqSum = targetSums[attrKey] || 0;
+      const isDone = (totalSum >= reqSum - 0.001) || (currCnt >= targetNum);
+      if (isDone) satisfiedGoals++;
+
+      const attrName = state.attributes[attrKey] || attrKey;
+      return `
+        <div class="target-badge ${isDone ? 'badge-done' : ''}">
+          <span class="badge-title">${attrName}</span>
+          <span class="badge-ratio">${totalSum.toFixed(2)}% / ${reqSum.toFixed(2)}%</span>
+          <span class="badge-sum">(${currCnt} / ${targetNum}条)</span>
+          ${isDone ? '<span class="badge-check">✓ 达标</span>' : ''}
+        </div>
+      `;
+    }).join("");
+
+    chipsContainer.innerHTML = badgesHtml;
+
+    if (totalGoals === 0) {
+      totalBadge.className = "progress-badge in-progress";
+      totalBadge.innerText = "未设定目标";
+    } else {
+      const isAllDone = (satisfiedGoals >= totalGoals);
+      totalBadge.className = `progress-badge ${isAllDone ? 'completed' : 'in-progress'}`;
+      totalBadge.innerText = isAllDone
+        ? `🎉 总体已全部达成 (${satisfiedGoals}/${totalGoals}项)`
+        : `总体达标: ${satisfiedGoals} / ${totalGoals} 项 (综合数值)`;
+    }
+  }
+
+  // =========================================================================
+  // Optimization Algorithm & Decision Rendering
+  // =========================================================================
+  function triggerOptimize() {
+    renderTargetSummary();
+
+    if (!window.NIKKE_CORE || !window.NIKKE_CORE.OverloadOptimizer) {
+      console.warn("NIKKE_CORE not available yet");
+      return;
+    }
+
+    try {
+      const optimizer = new window.NIKKE_CORE.OverloadOptimizer(state.gearSet, {
+        target_counts: state.targetCounts,
+        min_tiers: state.minTiers,
+        lock_mode: state.lockMode,
+        strategy_mode: state.strategyMode,
+        secondary_attrs: state.secondaryAttrs,
+        secondary_min_tier: state.secondaryMinTier
+      });
+
+      const res = optimizer.compute_next_best_action ? optimizer.compute_next_best_action() : optimizer.recommend_next_action();
+      state.optimizationResult = res;
+
+      renderRecommendation(res);
+      highlightRecommendedPiece();
+    } catch (e) {
+      console.error("Optimization failed:", e);
+    }
+  }
+
+  function renderRecommendation(res) {
+    const panel = document.getElementById("master-recommendation-panel");
+    if (!panel || !res) return;
+
+    if (res.status === "completed") {
+      panel.innerHTML = `
+        <div class="decision-card">
+          <div class="decision-header-row">
+            <div class="decision-heading">
+              <span class="icon">🎉</span>
+              <span class="title">目标组合已全部达成！</span>
+            </div>
+          </div>
+          <div class="rationale-box" style="border-color: rgba(16, 185, 129, 0.4); background: rgba(16, 185, 129, 0.08);">
+            <p style="color: var(--accent-green); font-weight: 600;">${res.rationale || "4件装备已完全满足您设定的目标词条与阶级要求，无需继续消耗资源！"}</p>
+          </div>
+        </div>
+      `;
+      return;
+    }
+
+    const pieceName = res.recommended_piece_name || "头部";
+    const actionName = res.action_name || "变更效果";
+    const locks = res.locks || [];
+    const costPerRoll = res.cost_per_roll || 1;
+    const keyCostPerRoll = res.key_cost_per_roll || 0;
+    const expectedMods = res.expected_modules || 10;
+    const expectedKeys = res.expected_keys || 0;
+
+    let locksBadge = locks.length === 0 
+      ? "0 锁裸洗 (最省)" 
+      : `锁第 ${locks.map(i => `#${i + 1}`).join(", ")} 栏 <button type="button" class="btn-apply-rec-locks" title="一键对推荐栏位上锁">🔒 应用</button>`;
+
+    const treeHtml = (res.decision_tree || []).map(node => {
+      let typeClass = "tree-pivot";
+      if (node.type === "success") typeClass = "tree-success";
+      else if (node.type === "retry") typeClass = "tree-retry";
+
+      return `
+        <div class="tree-item ${typeClass}">
+          <span class="tree-cond">${node.condition}</span>
+          <span class="tree-arrow">➔</span>
+          <span class="tree-action">${node.action}</span>
+        </div>
+      `;
+    }).join("");
+
+    const rationaleFormatted = (res.rationale || "")
+      .replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>')
+      .split("\n\n")
+      .map(p => `<p class="rationale-para">${p}</p>`)
+      .join("");
+
+    const currentMods = state.inventory.modules || 50;
+    const currentKeys = state.inventory.keys || 200;
+    let modRatio = expectedMods > 0 ? (currentMods / expectedMods) : 10.0;
+    let probMod = 1.0 - Math.exp(-modRatio * 1.15);
+    probMod = Math.max(0.01, Math.min(0.999, probMod));
+
+    let overallProb = probMod;
+    if (state.lockMode === "key" && expectedKeys > 0) {
+      let keyRatio = currentKeys / expectedKeys;
+      let probKey = 1.0 - Math.exp(-keyRatio * 1.15);
+      overallProb = Math.min(probMod, Math.max(0.01, Math.min(0.999, probKey)));
+    }
+    const probPercent = (overallProb * 100).toFixed(1);
+
+    const recSimLabel = (res.action_type === 'reset_attributes') ? '🎯 推荐洗数值' : '🎲 推荐洗词条';
+
+    panel.classList.toggle("collapsed", !!state.collapseStates.decision);
+
+    panel.innerHTML = `
+      <div class="decision-card">
+        <div class="decision-header-row" title="点击折叠/展开决策栏">
+          <div class="decision-heading">
+            <div class="decision-heading-left">
+              <span class="icon">💡</span>
+              <span class="title">下一步最优洗练决策</span>
+              <span class="subtitle">${state.strategyMode === 'speed' ? '🚀 速成' : '👑 极限'}</span>
+            </div>
+            <button type="button" class="btn-collapse-toggle btn-collapse-decision" title="${state.collapseStates.decision ? '展开决策栏' : '折叠决策栏'}">
+              <span class="collapse-icon">${state.collapseStates.decision ? '🔽' : '🔼'}</span>
+            </button>
+          </div>
+          <div class="decision-actions">
+            <button type="button" class="btn-undo-roll" title="撤回上一抽 (Ctrl+Z)">↩️ 撤回</button>
+            <button type="button" class="btn-simulate-effects" title="强制模拟变更效果 (洗词条)">🎲 洗词条</button>
+            <button type="button" class="btn-simulate-values" title="强制模拟重新设置数值 (洗数值)">🎯 洗数值</button>
+            <button type="button" class="btn-simulate-roll" title="按推荐最优操作模拟一次 (空格键)">${recSimLabel}</button>
+          </div>
+        </div>
+
+        <div class="action-highlight-grid">
+          <div class="highlight-card">
+            <span class="highlight-label">推荐部位</span>
+            <span class="highlight-value piece">${pieceName}</span>
+          </div>
+          <div class="highlight-card">
+            <span class="highlight-label">推荐操作</span>
+            <span class="highlight-value action">${actionName}</span>
+          </div>
+          <div class="highlight-card">
+            <span class="highlight-label">锁定建议</span>
+            <span class="highlight-value" style="font-size:11px;">${locksBadge}</span>
+          </div>
+        </div>
+
+        <div class="cost-card">
+          <div class="cost-row">
+            <span class="cost-label">单次洗练消耗:</span>
+            <span class="cost-val">${costPerRoll} 模块${state.lockMode === 'key' && keyCostPerRoll > 0 ? ` + ${keyCostPerRoll} 钥匙` : ''}</span>
+          </div>
+          <div class="cost-row">
+            <span class="cost-label">该件达成平均期望:</span>
+            <span class="cost-val gold">~${expectedMods} 模块${state.lockMode === 'key' && expectedKeys > 0 ? ` + ${expectedKeys} 钥匙` : ''}</span>
+          </div>
+        </div>
+
+        <div class="calc-box">
+          <div class="calc-title">🎒 背包资源达成概率评估 (${state.lockMode === 'key' ? '优先钥匙锁+洗' : '优先模块锁+洗'}):</div>
+          <div class="calc-inputs-row">
+            <div class="calc-input-group">
+              <span style="font-size:10px; color:var(--text-muted);">石头:</span>
+              <input type="number" class="calc-input calc-input-modules" min="0" value="${currentMods}" />
+            </div>
+            <div class="calc-input-group">
+              <span style="font-size:10px; color:var(--text-muted);">钥匙:</span>
+              <input type="number" class="calc-input calc-input-keys" min="0" value="${currentKeys}" />
+            </div>
+          </div>
+          <div class="calc-chance-bar">
+            <div class="calc-chance-fill" style="width: ${probPercent}%;"></div>
+          </div>
+          <div class="calc-results-text">
+            <span>资源达成率: <strong style="color:var(--accent-cyan);">${probPercent}%</strong></span>
+            <span>石头差额: <strong>${(currentMods - expectedMods) >= 0 ? `+${(currentMods - expectedMods).toFixed(0)}` : `${(currentMods - expectedMods).toFixed(0)}`}</strong></span>
+          </div>
+        </div>
+
+        <div class="decision-tree-box">
+          <div class="tree-title">
+            <span>🌲</span> If-Then 分支应对决策树:
+          </div>
+          <div class="tree-list">
+            ${treeHtml}
+          </div>
+        </div>
+
+        <div class="rationale-box">
+          <div class="rationale-title">🧠 算法推演理由:</div>
+          ${rationaleFormatted}
+        </div>
+      </div>
+    `;
+  }
+
+  function onInventoryInputChange(type, val) {
+    state.inventory[type] = Math.max(0, parseInt(val, 10) || 0);
+    StorageManager.save();
+    triggerOptimize();
+  }
+
+  // =========================================================================
+  // Roll Simulation & Undo
+  // =========================================================================
+  function simulateRoll(actionType = "auto") {
+    if (!state.optimizationResult) return;
+    const res = state.optimizationResult;
+    let piece = res.recommended_piece;
+    if (state.activeGearTab && state.activeGearTab !== "all" && state.gearSet[state.activeGearTab]) {
+      piece = state.activeGearTab;
+    }
+    if (!piece || !state.gearSet[piece]) return;
+
+    const gear = state.gearSet[piece];
+
+    // Determine target action: 'change_effects' or 'reset_attributes'
+    let targetAction = actionType;
+    if (targetAction === "auto") {
+      targetAction = (piece === res.recommended_piece && res.action_type === "reset_attributes")
+        ? "reset_attributes"
+        : "change_effects";
+    }
+
+    if (targetAction === "reset_attributes") {
+      const hasAttributes = gear.lines.some(l => l.attribute);
+      if (!hasAttributes) {
+        showToast("⚠️ 当前部位暂无任何词条，无法重设数值，请先【洗词条】！");
+        return;
+      }
+      const unlockedAttrs = gear.lines.filter(l => l.attribute && (!l.lock_type || l.lock_type === "none"));
+      if (unlockedAttrs.length === 0) {
+        showToast("⚠️ 所有词条均已被锁定，无法重新设置数值！");
+        return;
+      }
+    }
+
+    state.rollHistory.push({
+      pieceKey: piece,
+      gearSnapshot: JSON.parse(JSON.stringify(gear))
+    });
+    if (state.rollHistory.length > 30) state.rollHistory.shift();
+
+    let rolledState = null;
+    if (targetAction === "reset_attributes") {
+      if (window.NIKKE_CORE && window.NIKKE_CORE.roll_reset_attributes) {
+        rolledState = window.NIKKE_CORE.roll_reset_attributes(gear);
+      }
+    } else {
+      if (window.NIKKE_CORE && window.NIKKE_CORE.roll_change_effects) {
+        rolledState = window.NIKKE_CORE.roll_change_effects(gear);
+      }
+    }
+
+    if (rolledState) {
+      const rolledDict = (typeof rolledState.to_dict === "function") ? rolledState.to_dict() : rolledState;
+      rolledDict.lines.forEach(l => {
+        l.is_locked = Boolean(l.lock_type && l.lock_type !== "none");
+        if (l.attribute && state.tierValues[l.attribute] && l.tier) {
+          l.value = state.tierValues[l.attribute][l.tier - 1] || 0;
+        }
+      });
+      state.gearSet[piece] = rolledDict;
+    }
+
+    renderGearCard(piece);
+    triggerOptimize();
+    saveCurrentCharacterData();
+
+    if (targetAction === "reset_attributes") {
+      showToast(`🎯 已模拟重设数值【${state.pieceNames[piece]}】！`);
+    } else {
+      showToast(`🎲 已模拟变更效果【${state.pieceNames[piece]}】！`);
+    }
+  }
+
+  function undoSimulateRoll() {
+    if (state.rollHistory.length === 0) {
+      showToast("无可撤回的模拟记录");
+      return;
+    }
+
+    const last = state.rollHistory.pop();
+    state.gearSet[last.pieceKey] = last.gearSnapshot;
+
+    renderGearCard(last.pieceKey);
+    triggerOptimize();
+    saveCurrentCharacterData();
+    showToast("↩️ 已撤回上一步模拟洗练！");
+  }
+
+  function setupKeyboardShortcuts() {
+    window.addEventListener("keydown", (e) => {
+      const activeTag = document.activeElement ? document.activeElement.tagName.toLowerCase() : "";
+      if (activeTag === "input" || activeTag === "textarea" || activeTag === "select") return;
+
+      if (e.code === "Space") {
+        e.preventDefault();
+        simulateRoll();
+      } else if (e.ctrlKey && e.code === "KeyZ") {
+        e.preventDefault();
+        undoSimulateRoll();
+      }
+    });
+  }
+
+  // =========================================================================
+  // Modals & Toast
+  // =========================================================================
+  function showToast(msg) {
+    const toast = document.getElementById("toast-message");
+    if (!toast) return;
+
+    toast.innerText = msg;
+    toast.style.display = "block";
+    clearTimeout(toast._timer);
+    toast._timer = setTimeout(() => {
+      toast.style.display = "none";
+    }, 2400);
+  }
+
+  function openImportModal() {
+    const modal = document.getElementById("import-modal");
+    if (modal) modal.style.display = "flex";
+  }
+
+  function closeImportModal() {
+    const modal = document.getElementById("import-modal");
+    if (modal) modal.style.display = "none";
+  }
+
+  function openAboutModal() {
+    const modal = document.getElementById("about-modal");
+    if (modal) modal.style.display = "flex";
+  }
+
+  function closeAboutModal() {
+    const modal = document.getElementById("about-modal");
+    if (modal) modal.style.display = "none";
+  }
+
+  async function readFromClipboardAndImport() {
+    try {
+      const text = await navigator.clipboard.readText();
+      if (!text || !text.trim()) {
+        showToast("剪贴板内容为空");
+        return;
+      }
+      const input = document.getElementById("modal-json-input");
+      if (input) input.value = text;
+      importFromModalJson();
+    } catch (e) {
+      showToast("剪贴板读取失败，请手动按 Ctrl+V 粘贴");
+    }
+  }
+
+  function importFromModalJson() {
+    const input = document.getElementById("modal-json-input");
+    if (!input || !input.value.trim()) return;
+
+    const raw = input.value.trim();
+    let json = null;
+    try {
+      json = JSON.parse(raw);
+    } catch (e) {
+      alert("JSON 格式错误，请确认粘贴的是合法的 JSON 数据！");
+      return;
+    }
+
+    // Auto-normalize various formats
+    let payload = json;
+    if (Array.isArray(json)) {
+      payload = { equips: json };
+    } else if (json.data && json.data.character_details && json.data.character_details.length > 0) {
+      payload = { character_details: json.data.character_details[0] };
+    } else if (json.data && (json.data.equips || json.data.head_equip_option1_id)) {
+      payload = { character_details: json.data };
+    } else if (json.head_equip_option1_id || json.head_equip_option1) {
+      payload = { character_details: json };
+    }
+
+    if (payload.source || payload.character_details || payload.gear_set || payload.equips || payload.head) {
+      handleIncomingLiveUpdate(payload);
+      closeImportModal();
+      input.value = "";
+    } else {
+      alert("未能识别出包含角色超载装备的数据结构，请确认复制的是包含 4 件装备的 JSON 数据！");
+    }
+  }
+
+  // Run initial setup
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", init);
+  } else {
+    init();
+  }
+})();
