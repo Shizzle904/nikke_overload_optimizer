@@ -774,6 +774,177 @@ class TestV3Algorithms(unittest.TestCase):
             if os.path.exists(probe_path):
                 os.remove(probe_path)
 
+    def test_rouge_unmet_module_lock_unlocked_in_reset_attributes(self):
+        """
+        Regression test for user-reported 露：疾速兔女郎 screenshot:
+        When a slot was permanently module-locked during Stage 1 (change_effects) with an unmet tier
+        (e.g. arms #2 ele T4 < T8, head #2 atk T2 < T8) and the piece transitions into Stage 2 (reset_attributes):
+        1. Solver must NOT keep unmet module-locked lines in reset_attributes (avoiding fake 0.0 expected_modules & infinite ROI).
+        2. Arms must lock [0, 2] (#1 atk T12 + #3 crit_damage T15) and leave #2 ele T4 unlocked for value resetting.
+        3. Head must be recommended first (locking [2] max_ammo T5, unlocking [1] atk T2 to wash #1+#2 together).
+        4. Sidepanel UI renders '解🔷' badge and clicking '⚡ 同步' unlocks unmet module lock #2 while keeping met module lock #3.
+        """
+        gear_set = {
+            "head": GearState([
+                LineState("elemental_damage", 6, "none"),
+                LineState("atk", 2, "module"),
+                LineState("max_ammo", 5, "module"),
+            ]),
+            "torso": GearState([
+                LineState("elemental_damage", 8, "none"),
+                LineState(None, 11, "none"),
+                LineState(None, 11, "none"),
+            ]),
+            "arms": GearState([
+                LineState("atk", 12, "none"),
+                LineState("elemental_damage", 4, "module"),
+                LineState("crit_damage", 15, "module"),
+            ]),
+            "legs": GearState([
+                LineState("max_ammo", 1, "none"),
+                LineState("crit_damage", 5, "none"),
+                LineState("elemental_damage", 5, "module"),
+            ]),
+        }
+        opt = OverloadOptimizer(
+            gear_set=gear_set,
+            target_counts={"elemental_damage": 4, "atk": 4, "max_ammo": 1},
+            min_tiers={"elemental_damage": 8, "atk": 8, "max_ammo": 7},
+            secondary_attrs=["crit_damage"],
+            secondary_min_tier=11,
+            strategy_mode="ceiling",
+            lock_mode="smart",
+        )
+        res = opt.compute_next_best_action()
+        self.assertEqual(res["status"], "ready")
+        self.assertEqual(res["recommended_piece"], "head")
+        self.assertEqual(res["action_type"], "reset_attributes")
+        self.assertEqual(res["locks"], [2])
+        self.assertEqual(res["unlocks"], [1])
+        self.assertGreater(res["expected_modules"], 10.0)
+        self.assertIn("需先解除未达标模块锁", res["rationale"])
+
+        arms_plan = res["pieces_analysis"]["arms"]["plan"]
+        self.assertEqual(arms_plan["recommended_action"], "reset_attributes")
+        self.assertEqual(arms_plan["lock_indices"], [0, 2])
+        self.assertGreater(arms_plan["expected_modules"], 10.0)
+
+        if not os.path.exists(CHROME_PATH):
+            self.skipTest("Chrome executable not found")
+
+        html_path = os.path.join(PROJECT_ROOT, "extension", "sidepanel.html")
+        probe_path = os.path.join(PROJECT_ROOT, "extension", "_tmp_v3_rouge_test.html")
+        try:
+            with open(html_path, "r", encoding="utf-8") as f:
+                src_html = f.read()
+
+            rouge_backup = {
+                "schema": "nikke_overload_backup_v1",
+                "activeCharacterId": "char_rouge",
+                "strategyMode": "ceiling",
+                "lockMode": "smart",
+                "characters": {
+                    "char_rouge": {
+                        "id": "char_rouge",
+                        "name": "露：疾速兔女郎",
+                        "template_id": "custom",
+                        "target_counts": {"elemental_damage": 4, "atk": 4, "max_ammo": 1},
+                        "min_tiers": {"elemental_damage": 8, "atk": 8, "max_ammo": 7},
+                        "secondary_attrs": ["crit_damage"],
+                        "secondary_min_tier": 11,
+                        "gear_set": {
+                            "head": {
+                                "lines": [
+                                    {"attribute": "elemental_damage", "tier": 6, "value": 16.55, "lock_type": "none", "is_locked": False},
+                                    {"attribute": "atk", "tier": 2, "value": 5.47, "lock_type": "module", "is_locked": True},
+                                    {"attribute": "max_ammo", "tier": 5, "value": 44.28, "lock_type": "module", "is_locked": True},
+                                ]
+                            },
+                            "torso": {
+                                "lines": [
+                                    {"attribute": "elemental_damage", "tier": 8, "value": 19.35, "lock_type": "none", "is_locked": False},
+                                    {"attribute": None, "tier": 11, "value": 0, "lock_type": "none", "is_locked": False},
+                                    {"attribute": None, "tier": 11, "value": 0, "lock_type": "none", "is_locked": False},
+                                ]
+                            },
+                            "arms": {
+                                "lines": [
+                                    {"attribute": "atk", "tier": 12, "value": 12.52, "lock_type": "none", "is_locked": False},
+                                    {"attribute": "elemental_damage", "tier": 4, "value": 13.75, "lock_type": "module", "is_locked": True},
+                                    {"attribute": "crit_damage", "tier": 15, "value": 19.81, "lock_type": "module", "is_locked": True},
+                                ]
+                            },
+                            "legs": {
+                                "lines": [
+                                    {"attribute": "max_ammo", "tier": 1, "value": 27.84, "lock_type": "none", "is_locked": False},
+                                    {"attribute": "crit_damage", "tier": 5, "value": 10.56, "lock_type": "none", "is_locked": False},
+                                    {"attribute": "elemental_damage", "tier": 5, "value": 15.15, "lock_type": "module", "is_locked": True},
+                                ]
+                            },
+                        },
+                    }
+                },
+            }
+            payload_json = json.dumps(rouge_backup, ensure_ascii=False)
+
+            probe_script = f"""
+            <script>
+              window.addEventListener('load', () => {{
+                setTimeout(() => {{
+                  const out = {{}};
+                  try {{
+                    const input = document.getElementById('modal-json-input');
+                    const confirmBtn = document.getElementById('btn-confirm-import');
+                    input.value = {json.dumps(payload_json)};
+                    confirmBtn.click();
+
+                    const pieceEl = document.querySelector('.highlight-value.piece');
+                    out.recPieceName = pieceEl ? pieceEl.textContent.trim() : '';
+                    const headCard = document.getElementById('gear-card-head');
+                    const badgesBefore = headCard ? Array.from(headCard.querySelectorAll('.slot-rec-badge')).map(b => b.textContent.trim()) : [];
+                    out.badgesBefore = badgesBefore;
+                    out.unsyncedBefore = Boolean(document.querySelector('.dt-unsynced-warn'));
+
+                    const syncBtn = document.querySelector('.btn-apply-rec-locks');
+                    if (syncBtn) syncBtn.click();
+
+                    const badgesAfter = headCard ? Array.from(headCard.querySelectorAll('.slot-rec-badge')).map(b => b.textContent.trim()) : [];
+                    out.badgesAfter = badgesAfter;
+                    out.unsyncedAfter = Boolean(document.querySelector('.dt-unsynced-warn'));
+                  }} catch (err) {{
+                    out.error = String(err);
+                  }}
+                  const resDiv = document.createElement('div');
+                  resDiv.id = 'rouge-test-result';
+                  resDiv.textContent = JSON.stringify(out);
+                  document.body.appendChild(resDiv);
+                }}, 250);
+              }});
+            </script>
+            """
+            with open(probe_path, "w", encoding="utf-8") as f:
+                f.write(src_html.replace("</body>", probe_script + "</body>"))
+
+            probe_url = "file:///" + probe_path.replace("\\", "/")
+            proc = subprocess.run(
+                [CHROME_PATH, "--headless=new", "--disable-gpu", "--window-size=600,900", "--virtual-time-budget=2000", "--dump-dom", probe_url],
+                capture_output=True, text=True, timeout=20,
+            )
+            marker_s = '<div id="rouge-test-result">'
+            s_idx = proc.stdout.find(marker_s)
+            self.assertNotEqual(s_idx, -1, "Missing #rouge-test-result in headless DOM")
+            e_idx = proc.stdout.find("</div>", s_idx)
+            out = json.loads(proc.stdout[s_idx + len(marker_s):e_idx])
+            self.assertNotIn("error", out)
+            self.assertEqual(out["recPieceName"], "头部")
+            self.assertEqual(out["badgesBefore"], ["待洗值", "解🔷", "荐🔷锁"])
+            self.assertTrue(out["unsyncedBefore"])
+            self.assertEqual(out["badgesAfter"], ["待洗值", "待洗值", "荐🔷锁"])
+            self.assertFalse(out["unsyncedAfter"])
+        finally:
+            if os.path.exists(probe_path):
+                os.remove(probe_path)
+
 
 if __name__ == "__main__":
     unittest.main()

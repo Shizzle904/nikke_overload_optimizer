@@ -240,7 +240,7 @@ class SingleGearDPSolver:
             for idx in range(3)
         )
 
-        scored_candidates: List[Tuple[Tuple[int, int, float, int], int]] = []
+        scored_candidates: List[Tuple[Tuple[Any, ...], int]] = []
         for idx, line in enumerate(gear.lines):
             is_perm = 1 if line.lock_type == "module" else 0
             attr = line.attribute
@@ -250,17 +250,20 @@ class SingleGearDPSolver:
 
             if action_type == "reset_attributes":
                 keep = False
-                if is_perm:
+                if is_pri:
+                    if line.tier >= self.target_attrs[attr]:
+                        if is_perm or attr not in self.floor_safe_attrs or line.tier >= 12:
+                            keep = True
+                elif is_sec and self.secondary_needed > 0:
+                    if line.tier >= self.secondary_min_tier:
+                        if is_perm or self.secondary_min_tier > 1 or line.tier >= 12:
+                            keep = True
+                elif is_perm and line.tier >= 12:
                     keep = True
-                elif is_pri and line.tier >= self.target_attrs[attr]:
-                    if attr not in self.floor_safe_attrs or line.tier >= 12:
-                        keep = True
-                elif is_sec and self.secondary_needed > 0 and line.tier >= self.secondary_min_tier:
-                    if self.secondary_min_tier > 1 or line.tier >= 12:
-                        keep = True
                 if keep:
+                    is_target_line = 1 if (is_pri or (is_sec and self.secondary_needed > 0)) else 0
                     scored_candidates.append(
-                        ((is_perm, is_pri, pot["score"], idx), idx)
+                        ((is_target_line, is_perm, is_pri, pot["score"], idx), idx)
                     )
             else:
                 # change_effects keeper rules

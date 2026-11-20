@@ -929,7 +929,9 @@ class OverloadOptimizer:
                 if plan["recommended_action"] == "change_effects"
                 else plan["stage2_modules"],
             )
-            if self.strategy_mode == "ceiling" and piece_weighted_val_gain > 0:
+            if plan["recommended_action"] == "reset_attributes" and eff_cost <= 0.0:
+                roi = 0.0
+            elif self.strategy_mode == "ceiling" and piece_weighted_val_gain > 0:
                 roi = piece_weighted_val_gain / max(0.5, eff_cost)
             elif needed_gain > 0:
                 roi = needed_gain / max(0.5, eff_cost)
@@ -966,7 +968,14 @@ class OverloadOptimizer:
 
         for p in PIECES:
             analysis = pieces_analysis[p]
-            if analysis["needed_gain"] == 0 or analysis["plan"]["recommended_action"] == "none":
+            if (
+                analysis["needed_gain"] == 0
+                or analysis["plan"]["recommended_action"] == "none"
+                or (
+                    analysis["plan"]["recommended_action"] == "reset_attributes"
+                    and analysis["plan"]["expected_modules"] <= 0.0
+                )
+            ):
                 continue
 
             plan = analysis["plan"]
@@ -1115,30 +1124,35 @@ class OverloadOptimizer:
         lock_types_raw = dict(best_plan.get("lock_types", {}))
         lock_details_raw = dict(best_plan.get("lock_details", {}))
 
-        # Safeguard: ensure any permanently module-locked slot stays recommended as 'module'
-        for idx, line in enumerate(chosen_gear.lines):
-            if line.lock_type == "module":
-                if idx not in recommended_locks:
-                    recommended_locks.append(idx)
-                lock_types_raw[idx] = "module"
-                if idx not in lock_details_raw:
-                    lock_details_raw[idx] = {
-                        "lock_type": "module",
-                        "existing_perm": True,
-                        "lock_pos": len(recommended_locks),
-                        "perm_module_fee": 0,
-                        "key_per_roll": 0,
-                        "n_hold": 0.0,
-                        "reason": "已有🔷永久锁 (0新增成本)",
-                    }
+        # Safeguard: in change_effects, keep existing permanent module locks as 'module';
+        # in reset_attributes, unmet permanent module locks must be unlocked so their tiers can be rerolled.
+        if best_plan["recommended_action"] == "change_effects":
+            for idx, line in enumerate(chosen_gear.lines):
+                if line.lock_type == "module":
+                    if idx not in recommended_locks:
+                        recommended_locks.append(idx)
+                    lock_types_raw[idx] = "module"
+                    if idx not in lock_details_raw:
+                        lock_details_raw[idx] = {
+                            "lock_type": "module",
+                            "existing_perm": True,
+                            "lock_pos": len(recommended_locks),
+                            "perm_module_fee": 0,
+                            "key_per_roll": 0,
+                            "n_hold": 0.0,
+                            "reason": "已有🔷永久锁 (0新增成本)",
+                        }
         recommended_locks.sort()
 
         recommended_unlocks = [
             idx
             for idx, line in enumerate(chosen_gear.lines)
             if idx not in recommended_locks
-            and line.is_locked
-            and line.lock_type != "module"
+            and line.lock_type in ("key", "module", "locked")
+            and (
+                line.lock_type != "module"
+                or best_plan["recommended_action"] == "reset_attributes"
+            )
         ]
 
         # Build clean serializable lock map & lock details list for UI
@@ -1190,6 +1204,19 @@ class OverloadOptimizer:
             rationale_lines.append(
                 "🎯 **直接洗数值**：该件目标词条已齐，重设数值不重阶且无洗掉词条风险。"
             )
+            mod_unlocks = [
+                u for u in recommended_unlocks if chosen_gear.lines[u].lock_type == "module"
+            ]
+            if mod_unlocks:
+                unlock_descs = [
+                    f"{u+1}槽 {ATTRIBUTE_SHORT_CN.get(chosen_gear.lines[u].attribute, chosen_gear.lines[u].attribute or '')}T{chosen_gear.lines[u].tier}"
+                    for u in mod_unlocks
+                ]
+                rationale_lines.append(
+                    "🔓 **需先解除未达标模块锁**："
+                    + "、".join(unlock_descs)
+                    + " 尚未达标，请先解除锁定后再重设数值。"
+                )
             if recommended_lock_details:
                 lock_descs = []
                 for ld in recommended_lock_details:

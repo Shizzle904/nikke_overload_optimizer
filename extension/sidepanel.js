@@ -1378,12 +1378,16 @@
       }).join("");
 
       const lockDetailsList = res.recommended_lock_details || [];
+      const recUnlocks = res.unlocks || [];
       let lockSummaryText = "推荐 0 锁直接洗 (1石/抽)";
       if (lockDetailsList.length > 0) {
         lockSummaryText = "推荐锁: " + lockDetailsList.map(ld => {
           const ic = ld.lock_type === "module" ? "🔷" : "🔑";
           return `#${ld.slot + 1}${ic}`;
         }).join(" ");
+      }
+      if (recUnlocks.length > 0) {
+        lockSummaryText += ` · 先解 ${recUnlocks.map(i => `#${i + 1}`).join(" ")}`;
       }
 
       recStrip.style.display = "";
@@ -1394,7 +1398,7 @@
         </div>
         <div class="rec-strip-actions">
           <span class="rec-strip-lock-summary">${lockSummaryText}</span>
-          <button type="button" class="btn-sync-rec-locks" data-piece="${pieceKey}" title="将右侧当前用户锁态一键同步对齐左侧系统推荐锁位（已有的🔷永久锁保留不动）">⚡ 同步至当前态</button>
+          <button type="button" class="btn-sync-rec-locks" data-piece="${pieceKey}" title="将右侧当前用户锁态一键同步对齐系统推荐方案（已达标的🔷永久锁保留，需洗数值的未达标锁自动解除）">⚡ 同步至当前态</button>
         </div>
       `;
     } else {
@@ -1452,6 +1456,8 @@
           recBadgeHtml = `<span class="slot-rec-badge rec-mod" title="系统推荐模块永久锁: ${reasonTip}">荐🔷锁</span>`;
         } else if (rType === "key") {
           recBadgeHtml = `<span class="slot-rec-badge rec-key" title="系统推荐钥匙临时锁: ${reasonTip}">荐🔑锁</span>`;
+        } else if (ltype === "module" && (res.unlocks || []).includes(slotIdx)) {
+          recBadgeHtml = `<span class="slot-rec-badge rec-unlock" title="该词条尚未达标，需先解除模块永久锁才能洗数值">解🔷</span>`;
         } else if (ltype === "key") {
           recBadgeHtml = `<span class="slot-rec-badge rec-unlock" title="系统建议解锁此栏位">解🔑</span>`;
         } else {
@@ -1606,10 +1612,11 @@
     const gear = state.gearSet[piece];
     const recMap = res.recommended_lock_map || {};
     const recLocks = res.locks || [];
+    const recUnlockSet = new Set(res.unlocks || []);
 
     gear.lines.forEach((line, idx) => {
-      // Never auto-downgrade user's existing permanent module lock
-      if (line.lock_type === "module") {
+      // Preserve existing permanent module lock UNLESS explicitly marked for unlock (e.g. unmet line in reset_attributes)
+      if (line.lock_type === "module" && !recUnlockSet.has(idx)) {
         line.is_locked = true;
         return;
       }
@@ -2188,6 +2195,7 @@
     const pieceName = res.recommended_piece_name || "头部";
     const actionName = res.action_name || "变更效果";
     const locks = res.locks || [];
+    const unlocks = res.unlocks || [];
     const lockDetails = res.recommended_lock_details || [];
     const costPerRoll = res.cost_per_roll || 1;
     const keyCostPerRoll = res.key_cost_per_roll || 0;
@@ -2197,6 +2205,7 @@
     const totalRemMods = res.total_remaining_modules !== undefined ? res.total_remaining_modules : expectedMods;
     const totalRemKeys = res.total_remaining_keys !== undefined ? res.total_remaining_keys : expectedKeys;
 
+    const unlockChips = unlocks.map(u => `<span class="slot-rec-badge rec-unlock" title="该栏位尚未达标，需先解除锁定">解#${u + 1}</span>`).join(" ");
     let locksBadge = "0 锁直接洗 (1石/抽)";
     if (lockDetails.length > 0) {
       const lockChips = lockDetails.map(ld => {
@@ -2205,9 +2214,11 @@
         const icon = isMod ? "🔷" : "🔑";
         return `<span class="${cls}" title="${ld.reason || ''}">#${ld.slot + 1}${icon}</span>`;
       }).join(" ");
-      locksBadge = `${lockChips} <button type="button" class="btn-apply-rec-locks" title="将右侧手标锁态对齐推荐方案">⚡ 同步</button>`;
+      locksBadge = `${lockChips}${unlockChips ? ` ${unlockChips}` : ''} <button type="button" class="btn-apply-rec-locks" title="将右侧手标锁态对齐推荐方案">⚡ 同步</button>`;
     } else if (locks.length > 0) {
-      locksBadge = `锁 #${locks.map(i => i + 1).join(", ")} <button type="button" class="btn-apply-rec-locks" title="将右侧手标锁态对齐推荐方案">⚡ 同步</button>`;
+      locksBadge = `锁 #${locks.map(i => i + 1).join(", ")}${unlockChips ? ` ${unlockChips}` : ''} <button type="button" class="btn-apply-rec-locks" title="将右侧手标锁态对齐推荐方案">⚡ 同步</button>`;
+    } else if (unlocks.length > 0) {
+      locksBadge = `${unlockChips} <button type="button" class="btn-apply-rec-locks" title="将右侧手标锁态对齐推荐方案">⚡ 同步</button>`;
     }
 
     const recTargets = res.recommended_targets || [];

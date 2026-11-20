@@ -840,13 +840,21 @@
 
         if (action_type === "reset_attributes") {
           let keep = false;
-          if (is_perm) keep = true;
-          else if (is_pri && line.tier >= this.target_attrs[attr]) {
-            if (!this.floor_safe_attrs.has(attr) || line.tier >= 12) keep = true;
-          } else if (is_sec && this.secondary_needed > 0 && line.tier >= this.secondary_min_tier) {
-            if (this.secondary_min_tier > 1 || line.tier >= 12) keep = true;
+          if (is_pri) {
+            if (line.tier >= this.target_attrs[attr]) {
+              if (is_perm || !this.floor_safe_attrs.has(attr) || line.tier >= 12) keep = true;
+            }
+          } else if (is_sec && this.secondary_needed > 0) {
+            if (line.tier >= this.secondary_min_tier) {
+              if (is_perm || this.secondary_min_tier > 1 || line.tier >= 12) keep = true;
+            }
+          } else if (is_perm && line.tier >= 12) {
+            keep = true;
           }
-          if (keep) scored.push({ tuple: [is_perm, is_pri, pot.score, idx], idx });
+          if (keep) {
+            const is_target_line = (is_pri || (is_sec && this.secondary_needed > 0)) ? 1 : 0;
+            scored.push({ tuple: [is_target_line, is_perm, is_pri, pot.score, idx], idx });
+          }
         } else {
           let keep = false;
           if (is_perm) keep = true;
@@ -872,7 +880,8 @@
         (b.tuple[0] - a.tuple[0]) ||
         (b.tuple[1] - a.tuple[1]) ||
         (b.tuple[2] - a.tuple[2]) ||
-        (b.tuple[3] - a.tuple[3])
+        (b.tuple[3] - a.tuple[3]) ||
+        ((b.tuple[4] || 0) - (a.tuple[4] || 0))
       ));
       return scored.slice(0, 2).map(x => x.idx);
     }
@@ -2427,7 +2436,9 @@
           : (plan.recommended_action === "change_effects" ? plan.stage1_modules : plan.stage2_modules);
 
         let roi = 0.0;
-        if (this.strategy_mode === "ceiling" && piece_weighted_val_gain > 0) {
+        if (plan.recommended_action === "reset_attributes" && eff_cost <= 0.0) {
+          roi = 0.0;
+        } else if (this.strategy_mode === "ceiling" && piece_weighted_val_gain > 0) {
           roi = piece_weighted_val_gain / Math.max(0.5, eff_cost);
         } else if (needed_gain > 0) {
           roi = needed_gain / Math.max(0.5, eff_cost);
@@ -2462,7 +2473,11 @@
 
       for (const p of PIECES) {
         const analysis = pieces_analysis[p];
-        if (analysis.needed_gain === 0 || analysis.plan.recommended_action === "none") continue;
+        if (
+          analysis.needed_gain === 0 ||
+          analysis.plan.recommended_action === "none" ||
+          (analysis.plan.recommended_action === "reset_attributes" && analysis.plan.expected_modules <= 0.0)
+        ) continue;
 
         const plan = analysis.plan;
         const gear = this.gear_set[p];
@@ -2568,28 +2583,35 @@
       const lock_types_raw = Object.assign({}, best_plan.lock_types || {});
       const lock_details_raw = Object.assign({}, best_plan.lock_details || {});
 
-      chosen_gear.lines.forEach((line, idx) => {
-        if (line.lock_type === "module") {
-          if (!recommended_locks.includes(idx)) recommended_locks.push(idx);
-          lock_types_raw[idx] = "module";
-          if (!(idx in lock_details_raw)) {
-            lock_details_raw[idx] = {
-              lock_type: "module",
-              existing_perm: true,
-              lock_pos: recommended_locks.length,
-              perm_module_fee: 0,
-              key_per_roll: 0,
-              n_hold: 0.0,
-              reason: "已有🔷永久锁 (0新增成本)"
-            };
+      if (best_plan.recommended_action === "change_effects") {
+        chosen_gear.lines.forEach((line, idx) => {
+          if (line.lock_type === "module") {
+            if (!recommended_locks.includes(idx)) recommended_locks.push(idx);
+            lock_types_raw[idx] = "module";
+            if (!(idx in lock_details_raw)) {
+              lock_details_raw[idx] = {
+                lock_type: "module",
+                existing_perm: true,
+                lock_pos: recommended_locks.length,
+                perm_module_fee: 0,
+                key_per_roll: 0,
+                n_hold: 0.0,
+                reason: "已有🔷永久锁 (0新增成本)"
+              };
+            }
           }
-        }
-      });
+        });
+      }
       recommended_locks.sort((a, b) => a - b);
 
       const recommended_unlocks = [];
       chosen_gear.lines.forEach((line, idx) => {
-        if (!recommended_locks.includes(idx) && line.is_locked && line.lock_type !== "module") {
+        const isLocked = Boolean(line.is_locked || (line.lock_type && line.lock_type !== "none"));
+        if (
+          !recommended_locks.includes(idx) &&
+          isLocked &&
+          (line.lock_type !== "module" || best_plan.recommended_action === "reset_attributes")
+        ) {
           recommended_unlocks.push(idx);
         }
       });
@@ -2634,6 +2656,14 @@
 
       if (best_plan.recommended_action === "reset_attributes") {
         rationale_lines.push("🎯 **直接洗数值**：该件目标词条已齐，重设数值不重阶且无洗掉词条风险。");
+        const modUnlocks = recommended_unlocks.filter(u => chosen_gear.lines[u] && chosen_gear.lines[u].lock_type === "module");
+        if (modUnlocks.length > 0) {
+          const uDescs = modUnlocks.map(u => {
+            const l = chosen_gear.lines[u];
+            return `${u + 1}槽 ${ATTRIBUTE_SHORT_CN[l.attribute] || l.attribute || ""}T${l.tier}`;
+          });
+          rationale_lines.push(`🔓 **需先解除未达标模块锁**：${uDescs.join("、")} 尚未达标，请先解除锁定后再重设数值。`);
+        }
         if (recommended_lock_details.length > 0) {
           const descs = recommended_lock_details.map(ld => `${ld.slot + 1}槽 ${ld.attr_short}T${ld.tier} ➔ ${ld.lock_type === "module" ? "🔷模块锁" : "🔑钥匙锁"} (${ld.reason})`);
           rationale_lines.push(`🔒 **EV 混锁建议**：${descs.join("；")}。`);
