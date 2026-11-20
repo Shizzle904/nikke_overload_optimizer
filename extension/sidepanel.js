@@ -54,7 +54,14 @@
     templates: (window.NIKKE_CORE && window.NIKKE_CORE.TARGET_TEMPLATES) || [],
     activeTemplateId: "standard_dps",
     strategyMode: "speed", // 'speed' or 'ceiling'
-    lockMode: "key",       // 'key' (优先钥匙锁+洗) or 'module' (优先模块锁+洗)
+    lockMode: "smart",     // 'smart' (EV智能混锁), 'key' (纯钥匙), or 'module' (纯模块)
+    calcScope: "piece",    // 'piece' (当前件) or 'global' (全身4件)
+    rationaleOpen: false,
+    simStats: {
+      rolls: 0,
+      modules: 0,
+      keys: 0
+    },
     activeGearTab: "all",  // 'all', 'head', 'torso', 'arms', 'legs'
 
     // Multi-character profiles
@@ -120,6 +127,8 @@
           characters: state.characters,
           strategyMode: state.strategyMode,
           lockMode: state.lockMode,
+          calcScope: state.calcScope,
+          rationaleOpen: state.rationaleOpen,
           inventory: state.inventory
         };
         localStorage.setItem(this.KEY, JSON.stringify(data));
@@ -147,7 +156,9 @@
     const routeBadge = document.getElementById("route-summary-badge");
     if (routeBadge) {
       const stratText = state.strategyMode === 'speed' ? '🚀 速成达标' : '👑 极限上限';
-      const lockText = state.lockMode === 'key' ? '🔑 优先钥匙' : '🔷 优先模块';
+      const lockText = state.lockMode === 'smart'
+        ? '⚡ 智能混锁'
+        : (state.lockMode === 'module' ? '🔷 纯模块' : '🔑 纯钥匙');
       routeBadge.innerText = `${stratText} · ${lockText}`;
     }
   }
@@ -257,7 +268,9 @@
       state.characters = saved.characters;
       state.activeCharacterId = saved.activeCharacterId || Object.keys(saved.characters)[0];
       state.strategyMode = saved.strategyMode || "speed";
-      state.lockMode = saved.lockMode || "key";
+      state.lockMode = saved.lockMode || "smart";
+      state.calcScope = saved.calcScope === "global" ? "global" : "piece";
+      state.rationaleOpen = Boolean(saved.rationaleOpen);
       if (saved.inventory) state.inventory = saved.inventory;
       loadCharacter(state.activeCharacterId, false);
     } else {
@@ -281,6 +294,8 @@
     // 2. Setup Mode UI states
     updateModeButtons();
     loadModuleCollapseStates();
+    const secTierSel = document.getElementById("secondary-min-tier-select");
+    if (secTierSel) secTierSel.value = String(state.secondaryMinTier || 11);
 
     // 3. Render initial views
     renderCharacterSelect();
@@ -347,6 +362,9 @@
     const btnSaveGear = document.getElementById("btn-save-gear");
     if (btnSaveGear) btnSaveGear.addEventListener("click", saveCurrentAccountData);
 
+    const btnExportBackup = document.getElementById("btn-export-backup");
+    if (btnExportBackup) btnExportBackup.addEventListener("click", exportAccountBackupJson);
+
     const btnResetGear = document.getElementById("btn-reset-gear");
     if (btnResetGear) btnResetGear.addEventListener("click", resetCurrentGear);
 
@@ -357,12 +375,23 @@
     const btnStratCeiling = document.getElementById("btn-strat-ceiling");
     if (btnStratCeiling) btnStratCeiling.addEventListener("click", () => setStrategyMode("ceiling"));
 
-    // Lock Mode Switchers (优先钥匙锁+洗 vs 优先模块锁+洗)
+    // Lock Mode Switchers (EV智能混锁 / 纯钥匙 / 纯模块)
+    const btnModeSmart = document.getElementById("btn-mode-smart");
+    if (btnModeSmart) btnModeSmart.addEventListener("click", () => setLockMode("smart"));
+
     const btnModeKey = document.getElementById("btn-mode-key");
     if (btnModeKey) btnModeKey.addEventListener("click", () => setLockMode("key"));
 
     const btnModeMod = document.getElementById("btn-mode-module");
     if (btnModeMod) btnModeMod.addEventListener("click", () => setLockMode("module"));
+
+    // Secondary min tier selector
+    const secMinTierSel = document.getElementById("secondary-min-tier-select");
+    if (secMinTierSel) {
+      secMinTierSel.addEventListener("change", (e) => {
+        onSecondaryMinTierChange(e.target.value);
+      });
+    }
 
     // Gear Tabs
     const gearTabs = document.getElementById("gear-tabs");
@@ -465,8 +494,13 @@
     // 1. Gear Slots Container: Lock toggle & Dropdown changes
     const gearCardsContainer = document.getElementById("gear-cards-container");
     if (gearCardsContainer) {
-      // Slot Lock toggle
+      // Slot Lock toggle & One-click Sync Recommended Locks
       gearCardsContainer.addEventListener("click", (e) => {
+        const syncBtn = e.target.closest(".btn-sync-rec-locks");
+        if (syncBtn) {
+          applyRecommendedLocks(syncBtn.dataset.piece);
+          return;
+        }
         const lockBtn = e.target.closest(".btn-lock");
         if (lockBtn) {
           const row = lockBtn.closest(".slot-row");
@@ -541,21 +575,42 @@
       });
     }
 
-    // 4. Recommendation Panel: Simulation Roll & Undo & Inventory inputs
+    // 4. Recommendation Panel: Simulation Roll & Undo & Scope & Rationale & Inventory inputs
     const recPanel = document.getElementById("master-recommendation-panel");
     if (recPanel) {
       recPanel.addEventListener("click", (e) => {
         if (e.target.closest(".btn-simulate-roll")) {
           simulateRoll("auto");
+        } else if (e.target.closest(".btn-simulate-alt")) {
+          const altType = (state.optimizationResult && state.optimizationResult.action_type === "reset_attributes")
+            ? "change_effects"
+            : "reset_attributes";
+          simulateRoll(altType);
         } else if (e.target.closest(".btn-simulate-effects")) {
           simulateRoll("change_effects");
         } else if (e.target.closest(".btn-simulate-values")) {
           simulateRoll("reset_attributes");
         } else if (e.target.closest(".btn-undo-roll")) {
           undoSimulateRoll();
+        } else if (e.target.closest(".sim-counter-pill")) {
+          state.simStats = { rolls: 0, modules: 0, keys: 0 };
+          renderRecommendation(state.optimizationResult);
+          showToast("🧹 已清零本次模拟统计");
         } else if (e.target.closest(".btn-apply-rec-locks")) {
           applyRecommendedLocks();
-        } else if (e.target.closest(".decision-header-row") || e.target.closest(".btn-collapse-decision")) {
+        } else if (e.target.closest(".btn-calc-scope")) {
+          const btnScope = e.target.closest(".btn-calc-scope");
+          const newScope = btnScope.dataset.scope;
+          if (newScope && newScope !== state.calcScope) {
+            state.calcScope = newScope;
+            StorageManager.save();
+            renderRecommendation(state.optimizationResult);
+          }
+        } else if (e.target.closest(".btn-toggle-rationale")) {
+          state.rationaleOpen = !state.rationaleOpen;
+          StorageManager.save();
+          renderRecommendation(state.optimizationResult);
+        } else if (e.target.closest(".btn-collapse-decision") || (e.target.closest(".decision-header-row") && !e.target.closest(".decision-actions, button, input, select"))) {
           toggleModuleCollapse("decision");
         }
       });
@@ -668,12 +723,40 @@
       };
     } else {
       if (parsedGear) {
+        // Preserve user manual lock_type ('key'/'module') on same-character re-sync when slot attr+tier match
+        const prevGearSet = state.characters[charId].gear_set || {};
+        state.pieces.forEach(p => {
+          const prevLines = (prevGearSet[p] && prevGearSet[p].lines) || [];
+          const newLines = (parsedGear[p] && parsedGear[p].lines) || [];
+          newLines.forEach((nl, sIdx) => {
+            const pl = prevLines[sIdx];
+            if (
+              pl &&
+              (pl.lock_type === "key" || pl.lock_type === "module") &&
+              pl.attribute &&
+              nl.attribute === pl.attribute &&
+              nl.tier === pl.tier
+            ) {
+              nl.lock_type = pl.lock_type;
+              nl.is_locked = true;
+            } else {
+              nl.lock_type = "none";
+              nl.is_locked = false;
+            }
+          });
+        });
         state.characters[charId].gear_set = parsedGear;
       }
       state.characters[charId].name = cleanName;
     }
 
     state.activeCharacterId = charId;
+    const activeChar = state.characters[charId];
+    if (activeChar) {
+      state.secondaryMinTier = activeChar.secondary_min_tier || 11;
+      const secTierSel = document.getElementById("secondary-min-tier-select");
+      if (secTierSel) secTierSel.value = String(state.secondaryMinTier);
+    }
     if (parsedGear) {
       state.gearSet = JSON.parse(JSON.stringify(parsedGear));
       updateSyncBanner(true, `已实时同步: 【${cleanName}】(4件超载装备)`);
@@ -864,8 +947,8 @@
               const m = txt.match(/(\d+(?:\.\d+)?)\s*%/);
               const val = m ? parseFloat(m[1]) : 0;
               const tier = calcClosestTier(foundKey, val);
-              const isLocked = !!row.querySelector("[class*='lock'], svg") || !!row.closest("[class*='lock']");
-              slots.push({ attribute: foundKey, value: val, tier: tier, lock_type: isLocked ? 'module' : 'none', is_locked: isLocked });
+              // BlablaLink does not expose in-game lock state; default to 'none' cleanly
+              slots.push({ attribute: foundKey, value: val, tier: tier, lock_type: 'none', is_locked: false });
             }
           } else {
             // Line text fallback
@@ -1027,6 +1110,8 @@
     state.minTiers = JSON.parse(JSON.stringify(c.min_tiers || { elemental_damage: 11, atk: 11, max_ammo: 11 }));
     state.secondaryAttrs = JSON.parse(JSON.stringify(c.secondary_attrs || ["crit_damage", "crit_rate"]));
     state.secondaryMinTier = c.secondary_min_tier || 11;
+    const secTierSel = document.getElementById("secondary-min-tier-select");
+    if (secTierSel) secTierSel.value = String(state.secondaryMinTier);
 
     renderTemplates();
     renderCustomTargetsList();
@@ -1049,6 +1134,29 @@
     saveCurrentCharacterData();
     StorageManager.save();
     showToast("💾 当前角色装备及配置已成功保存！");
+  }
+
+  function exportAccountBackupJson() {
+    saveCurrentCharacterData();
+    const payload = {
+      exported_at: new Date().toISOString(),
+      version: "1.1.0",
+      activeCharacterId: state.activeCharacterId,
+      strategyMode: state.strategyMode,
+      lockMode: state.lockMode,
+      inventory: state.inventory,
+      characters: state.characters
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `nikke_overload_backup_${new Date().toISOString().slice(0, 10)}.json`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+    showToast("📤 已导出全角色配置 JSON 备份！");
   }
 
   function promptNewCharacter() {
@@ -1123,7 +1231,12 @@
     updateModeButtons();
     triggerOptimize();
     StorageManager.save();
-    showToast(mode === 'key' ? "🔑 已切换为：优先钥匙锁+洗词条" : "🔷 已切换为：优先模块锁+洗词条");
+    const msgMap = {
+      smart: "⚡ 已切换为：EV 智能混锁（默认推荐）",
+      key: "🔑 已切换为：纯钥匙临时锁模式",
+      module: "🔷 已切换为：纯模块永久锁模式"
+    };
+    showToast(msgMap[mode] || "已切换锁定模式");
   }
 
   function updateModeButtons() {
@@ -1134,12 +1247,12 @@
       btnCeiling.classList.toggle("active", state.strategyMode === "ceiling");
     }
 
+    const btnSmart = document.getElementById("btn-mode-smart");
     const btnKey = document.getElementById("btn-mode-key");
     const btnMod = document.getElementById("btn-mode-module");
-    if (btnKey && btnMod) {
-      btnKey.classList.toggle("active", state.lockMode === "key");
-      btnMod.classList.toggle("active", state.lockMode === "module");
-    }
+    if (btnSmart) btnSmart.classList.toggle("active", state.lockMode === "smart");
+    if (btnKey) btnKey.classList.toggle("active", state.lockMode === "key");
+    if (btnMod) btnMod.classList.toggle("active", state.lockMode === "module");
     updateHeaderSummaryBadges();
   }
 
@@ -1172,6 +1285,28 @@
     highlightRecommendedPiece();
   }
 
+  function _formatTargetChipText(td) {
+    const reqPart = td.is_reduced_by_sum
+      ? `≥${Number(td.min_value).toFixed(1)}%(T${td.min_tier}+)`
+      : `T${td.min_tier}+`;
+    if (td.status === "satisfied") {
+      return {
+        cls: "chip-satisfied",
+        text: `✓ ${td.attr_short} T${td.current_tier || td.min_tier}`
+      };
+    }
+    if (td.status === "upgrade") {
+      return {
+        cls: "chip-upgrade",
+        text: `↑ ${td.attr_short} ${reqPart}`
+      };
+    }
+    return {
+      cls: "chip-missing",
+      text: td.is_reduced_by_sum ? `+ ${td.attr_short} ${reqPart}` : `+ ${td.attr_short}`
+    };
+  }
+
   function renderGearCard(pieceKey) {
     const card = document.getElementById(`gear-card-${pieceKey}`);
     if (!card) return;
@@ -1180,14 +1315,105 @@
     if (!slotsContainer) return;
 
     const gear = state.gearSet[pieceKey] || { lines: [] };
+    const res = state.optimizationResult;
+    const isRec = Boolean(res && res.status === "ready" && res.recommended_piece === pieceKey);
+    const recLockMap = isRec ? (res.recommended_lock_map || {}) : {};
+    const recLockDetailsMap = {};
+    if (isRec && Array.isArray(res.recommended_lock_details)) {
+      res.recommended_lock_details.forEach(ld => {
+        recLockDetailsMap[ld.slot] = ld;
+      });
+    }
 
+    // 1. Update Card Header: Per-Piece Potential Score Badge (expanded only) + Rec Focus Pill
+    const cardHead = card.querySelector(".gear-card-head");
+    if (cardHead) {
+      let headRight = cardHead.querySelector(".gear-head-right");
+      if (!headRight) {
+        const existingPill = cardHead.querySelector(".rec-focus-pill");
+        headRight = document.createElement("div");
+        headRight.className = "gear-head-right";
+        const potSpan = document.createElement("span");
+        potSpan.className = "piece-potential-badge grade-c";
+        potSpan.innerText = "潜分 --";
+        headRight.appendChild(potSpan);
+        if (existingPill) headRight.appendChild(existingPill);
+        cardHead.appendChild(headRight);
+      }
+
+      const pot = res && res.piece_potentials && res.piece_potentials[pieceKey];
+      const potEl = headRight.querySelector(".piece-potential-badge");
+      if (potEl) {
+        if (pot) {
+          potEl.className = `piece-potential-badge grade-${pot.grade_class}`;
+          potEl.innerText = `潜分 ${pot.score} · ${pot.grade}`;
+          const linesTip = (pot.slots || []).map(s => s.text).join("\n");
+          const bonusTip = pot.rear_bonus > 0 ? `\n✨ 后置2+3黄金协同: +${pot.rear_bonus}分` : "";
+          potEl.title = `${pot.piece_name}潜在分数拆解:\n${linesTip}${bonusTip}`;
+        } else {
+          potEl.className = "piece-potential-badge grade-c";
+          potEl.innerText = "潜分 --";
+          potEl.title = "";
+        }
+      }
+    }
+
+    // 2. Recommended Piece Info Strip (Targets + EV Lock Summary + One-Click Sync)
+    let recStrip = card.querySelector(".gear-rec-strip");
+    if (!recStrip) {
+      recStrip = document.createElement("div");
+      recStrip.className = "gear-rec-strip";
+      card.insertBefore(recStrip, slotsContainer);
+    }
+
+    if (isRec) {
+      const recTargets = res.recommended_targets || [];
+      const chipsHtml = recTargets.map(td => {
+        const info = _formatTargetChipText(td);
+        return `<span class="rec-target-chip ${info.cls}">${info.text}</span>`;
+      }).join("");
+
+      const lockDetailsList = res.recommended_lock_details || [];
+      let lockSummaryText = "推荐 0 锁直接洗 (1石/抽)";
+      if (lockDetailsList.length > 0) {
+        lockSummaryText = "推荐锁: " + lockDetailsList.map(ld => {
+          const ic = ld.lock_type === "module" ? "🔷" : "🔑";
+          return `#${ld.slot + 1}${ic}`;
+        }).join(" ");
+      }
+
+      recStrip.style.display = "";
+      recStrip.innerHTML = `
+        <div class="rec-strip-targets">
+          <span class="rec-strip-label">目标:</span>
+          ${chipsHtml || '<span class="rec-target-chip chip-missing">待配置目标</span>'}
+        </div>
+        <div class="rec-strip-actions">
+          <span class="rec-strip-lock-summary">${lockSummaryText}</span>
+          <button type="button" class="btn-sync-rec-locks" data-piece="${pieceKey}" title="将右侧当前用户锁态一键同步对齐左侧系统推荐锁位（已有的🔷永久锁保留不动）">⚡ 同步至当前态</button>
+        </div>
+      `;
+    } else {
+      recStrip.style.display = "none";
+      recStrip.innerHTML = "";
+    }
+
+    // 3. Render Expanded Slots (with Drop Chances, Left Rec Badges, Right 3-State User Lock Button, & Deduped Selects)
+    const slotChances = ["100%", "50%", "30%"];
     slotsContainer.innerHTML = [0, 1, 2].map(slotIdx => {
       const line = gear.lines[slotIdx] || { attribute: null, tier: 11, value: 0, lock_type: "none" };
-      const isLocked = line.lock_type && line.lock_type !== "none";
+      const ltype = (line.lock_type === "locked" ? "key" : line.lock_type) || "none";
+      const otherAttrs = new Set(
+        [0, 1, 2]
+          .filter(i => i !== slotIdx && gear.lines[i] && gear.lines[i].attribute)
+          .map(i => gear.lines[i].attribute)
+      );
 
       let attrOptions = `<option value="">-- 空词条 --</option>`;
       for (const [attrKey, attrName] of Object.entries(state.attributes)) {
-        attrOptions += `<option value="${attrKey}" ${line.attribute === attrKey ? 'selected' : ''}>${attrName}</option>`;
+        const usedElsewhere = otherAttrs.has(attrKey) && line.attribute !== attrKey;
+        const label = usedElsewhere ? `${attrName} (本件已选)` : attrName;
+        attrOptions += `<option value="${attrKey}" ${line.attribute === attrKey ? 'selected' : ''} ${usedElsewhere ? 'disabled' : ''}>${label}</option>`;
       }
 
       let tierOptions = "";
@@ -1213,27 +1439,61 @@
       if (line.tier === 15) tierStyleClass = "tier-t15";
       else if (line.tier >= 12) tierStyleClass = "tier-blue";
 
+      let recBadgeHtml = "";
+      if (isRec) {
+        const rType = recLockMap[String(slotIdx)];
+        const ld = recLockDetailsMap[slotIdx];
+        const reasonTip = ld && ld.reason ? ld.reason : "";
+        if (rType === "module") {
+          recBadgeHtml = `<span class="slot-rec-badge rec-mod" title="系统推荐模块永久锁: ${reasonTip}">荐🔷锁</span>`;
+        } else if (rType === "key") {
+          recBadgeHtml = `<span class="slot-rec-badge rec-key" title="系统推荐钥匙临时锁: ${reasonTip}">荐🔑锁</span>`;
+        } else if (ltype === "key") {
+          recBadgeHtml = `<span class="slot-rec-badge rec-unlock" title="系统建议解锁此栏位">解🔑</span>`;
+        } else {
+          recBadgeHtml = `<span class="slot-rec-badge rec-roll" title="保留开放以继续洗练">${res.action_type === "reset_attributes" ? "待洗值" : "待洗"}</span>`;
+        }
+      }
+
+      let lockBtnClass = "unlocked";
+      let lockIcon = "🔓";
+      let lockTitle = "当前未锁（点击依次切换: 🔓未锁 → 🔑钥匙锁 → 🔷模块永久锁）";
+      if (ltype === "key") {
+        lockBtnClass = "locked-key";
+        lockIcon = "🔑";
+        lockTitle = "当前实际锁态: 钥匙临时锁（点击切换为🔷模块永久锁）";
+      } else if (ltype === "module") {
+        lockBtnClass = "locked-module";
+        lockIcon = "🔷";
+        lockTitle = "当前实际锁态: 模块永久锁（点击解锁）";
+      }
+
       return `
-        <div class="slot-row" data-piece="${pieceKey}" data-slot="${slotIdx}">
-          <span class="slot-index slot-${slotIdx + 1}">#${slotIdx + 1}</span>
+        <div class="slot-row ${isRec ? 'has-rec-badge' : ''}" data-piece="${pieceKey}" data-slot="${slotIdx}">
+          <div class="slot-pos-col">
+            <span class="slot-index slot-${slotIdx + 1}">#${slotIdx + 1}</span>
+            <span class="slot-chance-tag">${slotChances[slotIdx]}</span>
+          </div>
+          ${recBadgeHtml}
           <select class="slot-select slot-attr-select">
             ${attrOptions}
           </select>
           <select class="slot-select slot-tier-select ${tierStyleClass}" ${!line.attribute ? 'disabled style="opacity:0.4;"' : ''}>
             ${tierOptions}
           </select>
-          <button type="button" class="btn-lock ${isLocked ? 'locked' : 'unlocked'}" title="${isLocked ? '已锁定 (点击解锁)' : '未锁定 (点击锁定)'}">
-            ${isLocked ? '🔒' : '🔓'}
+          <button type="button" class="btn-lock ${lockBtnClass}" title="${lockTitle}">
+            ${lockIcon}
           </button>
         </div>
       `;
     }).join("");
 
+    // 4. Compact Collapsed View (strictly NO drop chances or potential score)
     const compactContainer = card.querySelector(".gear-slots-compact");
     if (compactContainer) {
       compactContainer.innerHTML = [0, 1, 2].map(slotIdx => {
         const line = gear.lines[slotIdx] || { attribute: null, tier: 11, value: 0, lock_type: "none" };
-        const isLocked = line.lock_type && line.lock_type !== "none";
+        const ltype = (line.lock_type === "locked" ? "key" : line.lock_type) || "none";
         if (!line.attribute) {
           return `
             <div class="compact-slot-badge">
@@ -1247,11 +1507,14 @@
         let tierValClass = "";
         if (line.tier === 15) tierValClass = "val-tier-15";
         else if (line.tier >= 12) tierValClass = "val-tier-blue";
+        const lockSpan = ltype === "module"
+          ? '<span class="badge-lock mod">🔷</span>'
+          : (ltype === "key" ? '<span class="badge-lock key">🔑</span>' : '');
         return `
           <div class="compact-slot-badge ${isTarget ? 'has-target' : ''}">
             <span class="badge-attr">#${slotIdx + 1} ${shortName}</span>
             <span class="badge-val ${tierValClass}">${valStr} (T${line.tier})</span>
-            ${isLocked ? '<span class="badge-lock">🔒</span>' : ''}
+            ${lockSpan}
           </div>
         `;
       }).join("");
@@ -1265,6 +1528,7 @@
     gear.lines[slotIdx].attribute = newAttr ? newAttr : null;
     if (!newAttr) {
       gear.lines[slotIdx].lock_type = "none";
+      gear.lines[slotIdx].is_locked = false;
       gear.lines[slotIdx].value = 0;
     } else {
       const curT = gear.lines[slotIdx].tier || 11;
@@ -1304,16 +1568,20 @@
       return;
     }
 
-    const currentLock = line.lock_type || "none";
-    if (currentLock === "none" && !line.is_locked) {
+    const currentLock = (line.lock_type === "locked" ? "key" : line.lock_type) || "none";
+    if (currentLock === "none") {
       const lockedCount = gear.lines.filter(l => l.lock_type && l.lock_type !== "none").length;
       if (lockedCount >= 2) {
         showToast("⚠️ 单件装备最多只能锁定 2 个栏位！");
         return;
       }
-      line.lock_type = state.lockMode || "key";
+      line.lock_type = "key";
       line.is_locked = true;
-      showToast(`🔒 已锁定第 #${slotIdx + 1} 栏 (${line.lock_type === 'key' ? '钥匙锁' : '模块锁'})`);
+      showToast(`🔑 第 #${slotIdx + 1} 栏标为：钥匙临时锁`);
+    } else if (currentLock === "key") {
+      line.lock_type = "module";
+      line.is_locked = true;
+      showToast(`🔷 第 #${slotIdx + 1} 栏标为：模块永久锁`);
     } else {
       line.lock_type = "none";
       line.is_locked = false;
@@ -1325,18 +1593,25 @@
     saveCurrentCharacterData();
   }
 
-  function applyRecommendedLocks() {
+  function applyRecommendedLocks(targetPieceOpt = null) {
     if (!state.optimizationResult) return;
     const res = state.optimizationResult;
-    const piece = res.recommended_piece;
+    const piece = targetPieceOpt || res.recommended_piece;
     if (!piece || !state.gearSet[piece]) return;
 
     const gear = state.gearSet[piece];
+    const recMap = res.recommended_lock_map || {};
     const recLocks = res.locks || [];
 
     gear.lines.forEach((line, idx) => {
-      if (recLocks.includes(idx) && line.attribute) {
-        line.lock_type = state.lockMode || "key";
+      // Never auto-downgrade user's existing permanent module lock
+      if (line.lock_type === "module") {
+        line.is_locked = true;
+        return;
+      }
+      const targetLock = recMap[String(idx)] || (recLocks.includes(idx) ? (state.lockMode === "module" ? "module" : "key") : null);
+      if (targetLock && line.attribute) {
+        line.lock_type = targetLock;
         line.is_locked = true;
       } else {
         line.lock_type = "none";
@@ -1347,15 +1622,34 @@
     renderGearCard(piece);
     triggerOptimize();
     saveCurrentCharacterData();
-    showToast(`🔒 已对【${state.pieceNames[piece]}】应用推荐锁定！`);
+    showToast(`⚡ 已将【${state.pieceNames[piece]}】锁态同步对齐系统推荐方案！`);
   }
 
   function highlightRecommendedPiece() {
+    const recPiece = state.optimizationResult && state.optimizationResult.status === "ready"
+      ? state.optimizationResult.recommended_piece
+      : null;
+
+    // Update #gear-tabs cyan glowing indicator dot
+    const tabBtns = document.querySelectorAll("#gear-tabs .tab-btn[data-tab]");
+    tabBtns.forEach(btn => {
+      const tabKey = btn.dataset.tab;
+      const existingDot = btn.querySelector(".tab-rec-dot");
+      if (existingDot) existingDot.remove();
+      btn.classList.toggle("is-rec-tab", tabKey === recPiece);
+      if (tabKey && tabKey !== "all" && tabKey === recPiece) {
+        const dot = document.createElement("span");
+        dot.className = "tab-rec-dot";
+        dot.title = "当前算法推荐优先洗练该部位";
+        btn.appendChild(dot);
+      }
+    });
+
     state.pieces.forEach(p => {
       const card = document.getElementById(`gear-card-${p}`);
       if (!card) return;
 
-      const isRec = state.optimizationResult && state.optimizationResult.recommended_piece === p;
+      const isRec = recPiece === p;
       card.classList.toggle("recommended-focus", !!isRec);
 
       const pill = card.querySelector(".rec-focus-pill");
@@ -1475,6 +1769,15 @@
     triggerOptimize();
     saveCurrentCharacterData();
     StorageManager.save();
+  }
+
+  function onSecondaryMinTierChange(tierVal) {
+    state.secondaryMinTier = Math.max(1, Math.min(15, parseInt(tierVal, 10) || 11));
+    renderSecondaryTargetsUI();
+    triggerOptimize();
+    saveCurrentCharacterData();
+    StorageManager.save();
+    showToast(`✨ 副词条最低达标门槛已设为 T${state.secondaryMinTier}+`);
   }
 
   function renderCustomTargetsList() {
@@ -1626,45 +1929,51 @@
   }
 
   // =========================================================================
-  // Target Progress Summary (Cumulative Math Aligned with Desktop Engine)
+  // Target Progress Summary (Unified from global_stats)
   // =========================================================================
-  function renderTargetSummary() {
+  function renderTargetSummary(optRes = null) {
     const totalBadge = document.getElementById("progress-total-badge");
     const chipsContainer = document.getElementById("target-badges-container");
     if (!totalBadge || !chipsContainer) return;
 
-    const targetSums = {};
-    const totalSums = {};
-    const currentCounts = {};
+    const gStats = optRes && optRes.global_stats;
+    const targetSums = (gStats && gStats.target_sums) || {};
+    const totalSums = (gStats && gStats.total_sums) || {};
+    const currentCounts = (gStats && gStats.current_counts) || {};
+    const satisfiedBySum = (gStats && gStats.satisfied_by_sum) || {};
 
-    for (const [attr, cnt] of Object.entries(state.targetCounts)) {
-      const minT = state.minTiers[attr] || 11;
-      const tVal = (state.tierValues[attr] || [])[minT - 1] || 0.0;
-      targetSums[attr] = Math.round(cnt * tVal * 100) / 100;
-      totalSums[attr] = 0;
-      currentCounts[attr] = 0;
+    if (!gStats) {
+      for (const [attr, cnt] of Object.entries(state.targetCounts)) {
+        const minT = state.minTiers[attr] || 11;
+        const tVal = (state.tierValues[attr] || [])[minT - 1] || 0.0;
+        targetSums[attr] = Math.round(cnt * tVal * 100) / 100;
+        totalSums[attr] = 0;
+        currentCounts[attr] = 0;
+      }
+      state.pieces.forEach(p => {
+        const gear = state.gearSet[p] || { lines: [] };
+        gear.lines.forEach(line => {
+          if (!line.attribute || !(line.attribute in state.targetCounts)) return;
+          totalSums[line.attribute] = (totalSums[line.attribute] || 0) + (line.value || 0);
+          const minT = state.minTiers[line.attribute] || 11;
+          if (line.tier >= minT) {
+            currentCounts[line.attribute] = (currentCounts[line.attribute] || 0) + 1;
+          }
+        });
+      });
     }
 
-    state.pieces.forEach(p => {
-      const gear = state.gearSet[p] || { lines: [] };
-      gear.lines.forEach(line => {
-        if (!line.attribute || !(line.attribute in state.targetCounts)) return;
-        totalSums[line.attribute] = (totalSums[line.attribute] || 0) + (line.value || 0);
-        const minT = state.minTiers[line.attribute] || 1;
-        if (line.tier >= minT) {
-          currentCounts[line.attribute] = (currentCounts[line.attribute] || 0) + 1;
-        }
-      });
-    });
-
     let satisfiedGoals = 0;
-    const totalGoals = Object.keys(state.targetCounts).length;
+    const entries = Object.entries(state.targetCounts).filter(([, cnt]) => cnt > 0);
+    const totalGoals = entries.length;
 
-    const badgesHtml = Object.entries(state.targetCounts).map(([attrKey, targetNum]) => {
+    let badgesHtml = entries.map(([attrKey, targetNum]) => {
       const currCnt = currentCounts[attrKey] || 0;
       const totalSum = totalSums[attrKey] || 0;
       const reqSum = targetSums[attrKey] || 0;
-      const isDone = (totalSum >= reqSum - 0.001) || (currCnt >= targetNum);
+      const isDone = (attrKey in satisfiedBySum)
+        ? Boolean(satisfiedBySum[attrKey])
+        : (totalSum >= reqSum - 0.001);
       if (isDone) satisfiedGoals++;
 
       const attrName = state.attributes[attrKey] || attrKey;
@@ -1672,23 +1981,37 @@
         <div class="target-badge ${isDone ? 'badge-done' : ''}">
           <span class="badge-title">${attrName}</span>
           <span class="badge-ratio">${totalSum.toFixed(2)}% / ${reqSum.toFixed(2)}%</span>
-          <span class="badge-sum">(${currCnt} / ${targetNum}条)</span>
+          <span class="badge-sum">(${currCnt}/${targetNum}条)</span>
           ${isDone ? '<span class="badge-check">✓ 达标</span>' : ''}
         </div>
       `;
     }).join("");
 
+    if (gStats && gStats.is_secondary_enabled) {
+      const secCur = gStats.total_secondary_count || 0;
+      const secCap = gStats.secondary_capacity || 0;
+      const secDone = Boolean(gStats.secondary_satisfied);
+      badgesHtml += `
+        <div class="target-badge target-badge-sec ${secDone ? 'badge-done' : ''}">
+          <span class="badge-title">✨ 副词条池</span>
+          <span class="badge-ratio">${secCur}/${secCap}条</span>
+          <span class="badge-sum">(≥T${gStats.secondary_min_tier || state.secondaryMinTier})</span>
+          ${secDone ? '<span class="badge-check">✓ 满配</span>' : ''}
+        </div>
+      `;
+    }
+
     chipsContainer.innerHTML = badgesHtml;
 
     if (totalGoals === 0) {
       totalBadge.className = "progress-badge in-progress";
-      totalBadge.innerText = "未设定目标";
+      totalBadge.innerText = "请先添加主目标词条";
     } else {
-      const isAllDone = (satisfiedGoals >= totalGoals);
+      const isAllDone = gStats ? Boolean(gStats.is_all_satisfied) : (satisfiedGoals >= totalGoals);
       totalBadge.className = `progress-badge ${isAllDone ? 'completed' : 'in-progress'}`;
       totalBadge.innerText = isAllDone
         ? `🎉 总体已全部达成 (${satisfiedGoals}/${totalGoals}项)`
-        : `总体达标: ${satisfiedGoals} / ${totalGoals} 项 (综合数值)`;
+        : `主词条达标: ${satisfiedGoals} / ${totalGoals} 项 (综合数值)`;
     }
   }
 
@@ -1696,9 +2019,8 @@
   // Optimization Algorithm & Decision Rendering
   // =========================================================================
   function triggerOptimize() {
-    renderTargetSummary();
-
     if (!window.NIKKE_CORE || !window.NIKKE_CORE.OverloadOptimizer) {
+      renderTargetSummary(null);
       console.warn("NIKKE_CORE not available yet");
       return;
     }
@@ -1710,33 +2032,71 @@
         lock_mode: state.lockMode,
         strategy_mode: state.strategyMode,
         secondary_attrs: state.secondaryAttrs,
-        secondary_min_tier: state.secondaryMinTier
+        secondary_min_tier: state.secondaryMinTier,
+        inventory: state.inventory
       });
 
-      const res = optimizer.compute_next_best_action ? optimizer.compute_next_best_action() : optimizer.recommend_next_action();
+      const res = optimizer.compute_next_best_action();
       state.optimizationResult = res;
 
+      renderTargetSummary(res);
+      renderGearCards();
       renderRecommendation(res);
-      highlightRecommendedPiece();
     } catch (e) {
       console.error("Optimization failed:", e);
+      renderTargetSummary(null);
     }
+  }
+
+  function _areLocksSyncedWithRec(res) {
+    if (!res || !res.recommended_piece || !state.gearSet[res.recommended_piece]) return true;
+    const gear = state.gearSet[res.recommended_piece];
+    const recMap = res.recommended_lock_map || {};
+    for (let idx = 0; idx < 3; idx++) {
+      const curLock = (gear.lines[idx] && gear.lines[idx].lock_type === "locked" ? "key" : (gear.lines[idx] && gear.lines[idx].lock_type)) || "none";
+      const recLock = recMap[String(idx)] || "none";
+      if (curLock !== recLock) return false;
+    }
+    return true;
   }
 
   function renderRecommendation(res) {
     const panel = document.getElementById("master-recommendation-panel");
     if (!panel || !res) return;
 
+    panel.classList.toggle("collapsed", !!state.collapseStates.decision);
+
+    if (res.status === "no_targets") {
+      panel.innerHTML = `
+        <div class="decision-card">
+          <div class="decision-header-row">
+            <div class="decision-heading">
+              <div class="decision-heading-left">
+                <span class="icon">🧭</span>
+                <span class="title">等待设定洗练目标</span>
+              </div>
+            </div>
+          </div>
+          <div class="rationale-box" style="border-color: rgba(56, 189, 248, 0.35); background: rgba(56, 189, 248, 0.08);">
+            <p style="color: #7dd3fc;">${res.rationale}</p>
+          </div>
+        </div>
+      `;
+      return;
+    }
+
     if (res.status === "completed") {
       panel.innerHTML = `
         <div class="decision-card">
           <div class="decision-header-row">
             <div class="decision-heading">
-              <span class="icon">🎉</span>
-              <span class="title">目标组合已全部达成！</span>
+              <div class="decision-heading-left">
+                <span class="icon">🎉</span>
+                <span class="title">目标组合已全部达成！</span>
+              </div>
             </div>
           </div>
-          <div class="rationale-box" style="border-color: rgba(16, 185, 129, 0.4); background: rgba(16, 185, 129, 0.08);">
+          <div class="rationale-box" style="border-color: rgba(39, 197, 124, 0.4); background: rgba(39, 197, 124, 0.08);">
             <p style="color: var(--accent-green); font-weight: 600;">${res.rationale || "4件装备已完全满足您设定的目标词条与阶级要求，无需继续消耗资源！"}</p>
           </div>
         </div>
@@ -1747,22 +2107,47 @@
     const pieceName = res.recommended_piece_name || "头部";
     const actionName = res.action_name || "变更效果";
     const locks = res.locks || [];
+    const lockDetails = res.recommended_lock_details || [];
     const costPerRoll = res.cost_per_roll || 1;
     const keyCostPerRoll = res.key_cost_per_roll || 0;
-    const expectedMods = res.expected_modules || 10;
+    const permFee = res.perm_module_lock_cost || 0;
+    const expectedMods = res.expected_modules || 0;
     const expectedKeys = res.expected_keys || 0;
+    const totalRemMods = res.total_remaining_modules !== undefined ? res.total_remaining_modules : expectedMods;
+    const totalRemKeys = res.total_remaining_keys !== undefined ? res.total_remaining_keys : expectedKeys;
 
-    let locksBadge = locks.length === 0 
-      ? "0 锁裸洗 (最省)" 
-      : `锁第 ${locks.map(i => `#${i + 1}`).join(", ")} 栏 <button type="button" class="btn-apply-rec-locks" title="一键对推荐栏位上锁">🔒 应用</button>`;
+    let locksBadge = "0 锁直接洗 (1石/抽)";
+    if (lockDetails.length > 0) {
+      const lockChips = lockDetails.map(ld => {
+        const isMod = ld.lock_type === "module";
+        const cls = isMod ? "hl-lock-mod" : "hl-lock-key";
+        const icon = isMod ? "🔷" : "🔑";
+        return `<span class="${cls}" title="${ld.reason || ''}">#${ld.slot + 1}${icon}</span>`;
+      }).join(" ");
+      locksBadge = `${lockChips} <button type="button" class="btn-apply-rec-locks" title="将右侧手标锁态对齐推荐方案">⚡ 同步</button>`;
+    } else if (locks.length > 0) {
+      locksBadge = `锁 #${locks.map(i => i + 1).join(", ")} <button type="button" class="btn-apply-rec-locks" title="将右侧手标锁态对齐推荐方案">⚡ 同步</button>`;
+    }
+
+    const recTargets = res.recommended_targets || [];
+    const targetChipsHtml = recTargets.map(td => {
+      const info = _formatTargetChipText(td);
+      const tip = td.is_reduced_by_sum
+        ? `全局总和已由其他部位垫高，本件仅需 ${td.attr_short} ≥${td.min_value.toFixed(2)}% (T${td.min_tier}+) 即可达标`
+        : `${td.attr_name}: 目标 T${td.min_tier}+ (${td.min_value.toFixed(2)}%)`;
+      return `<span class="rec-target-chip ${info.cls}" title="${tip}">${info.text}</span>`;
+    }).join("");
+    const lockSynced = _areLocksSyncedWithRec(res);
 
     const treeHtml = (res.decision_tree || []).map(node => {
       let typeClass = "tree-pivot";
       if (node.type === "success") typeClass = "tree-success";
       else if (node.type === "retry") typeClass = "tree-retry";
+      const tag = node.tag || (node.type === "success" ? "命中" : (node.type === "retry" ? "未中" : "分支"));
 
       return `
         <div class="tree-item ${typeClass}">
+          <span class="tree-tag">${tag}</span>
           <span class="tree-cond">${node.condition}</span>
           <span class="tree-arrow">➔</span>
           <span class="tree-action">${node.action}</span>
@@ -1776,27 +2161,54 @@
       .map(p => `<p class="rationale-para">${p}</p>`)
       .join("");
 
-    const currentMods = state.inventory.modules || 50;
-    const currentKeys = state.inventory.keys || 200;
-    let modRatio = expectedMods > 0 ? (currentMods / expectedMods) : 10.0;
-    let probMod = 1.0 - Math.exp(-modRatio * 1.15);
-    probMod = Math.max(0.01, Math.min(0.999, probMod));
+    const currentMods = state.inventory.modules !== undefined ? state.inventory.modules : 50;
+    const currentKeys = state.inventory.keys !== undefined ? state.inventory.keys : 200;
+    const isGlobalScope = state.calcScope === "global";
+    const scopeMods = isGlobalScope ? totalRemMods : expectedMods;
+    const scopeKeys = isGlobalScope ? totalRemKeys : expectedKeys;
+    const gStats = res.global_stats || {};
+    const shapeK = isGlobalScope
+      ? Math.max(2, Object.values(gStats.deficits || {}).reduce((a, b) => a + b, 0) || 2)
+      : Math.max(1, recTargets.filter(t => t.status !== "satisfied").length || 1);
 
-    let overallProb = probMod;
-    if (state.lockMode === "key" && expectedKeys > 0) {
-      let keyRatio = currentKeys / expectedKeys;
-      let probKey = 1.0 - Math.exp(-keyRatio * 1.15);
-      overallProb = Math.min(probMod, Math.max(0.01, Math.min(0.999, probKey)));
+    let probMod = 1.0;
+    let overallProb = 1.0;
+    if (window.NIKKE_CORE && window.NIKKE_CORE.compute_erlang_cdf) {
+      probMod = window.NIKKE_CORE.compute_erlang_cdf(currentMods, scopeMods, shapeK);
+      overallProb = probMod;
+      if (scopeKeys > 0) {
+        const probKey = window.NIKKE_CORE.compute_erlang_cdf(currentKeys, scopeKeys, shapeK);
+        overallProb = Math.min(probMod, probKey);
+      }
+    } else {
+      const modRatio = scopeMods > 0 ? (currentMods / scopeMods) : 10.0;
+      probMod = Math.max(0.01, Math.min(0.999, 1.0 - Math.exp(-modRatio * 1.15)));
+      overallProb = probMod;
+      if (scopeKeys > 0) {
+        const keyRatio = currentKeys / scopeKeys;
+        overallProb = Math.min(probMod, Math.max(0.01, Math.min(0.999, 1.0 - Math.exp(-keyRatio * 1.15))));
+      }
     }
     const probPercent = (overallProb * 100).toFixed(1);
+    const modDiff = currentMods - scopeMods;
+    const keyDiff = currentKeys - scopeKeys;
 
-    const recSimLabel = (res.action_type === 'reset_attributes') ? '🎯 推荐洗数值' : '🎲 推荐洗词条';
-
-    panel.classList.toggle("collapsed", !!state.collapseStates.decision);
+    const isReset = res.action_type === "reset_attributes";
+    const recSimLabel = isReset ? "🎯 按推荐洗数值" : "🎲 按推荐洗词条";
+    const altSimLabel = isReset ? "🎲 改洗词条" : "🎯 改洗数值";
+    const undoCount = state.rollHistory.length;
+    const undoLabel = undoCount > 0 ? `↩️ 撤回(${undoCount})` : "↩️ 撤回";
+    const hasSimStats = state.simStats && state.simStats.rolls > 0;
+    const simPillText = hasSimStats
+      ? `🧪 ${state.simStats.rolls}抽·${state.simStats.modules}石/${state.simStats.keys}钥 ↺`
+      : "";
+    const lockModeLabel = state.lockMode === "smart"
+      ? "EV智能混锁"
+      : (state.lockMode === "module" ? "纯模块锁" : "纯钥匙锁");
 
     panel.innerHTML = `
       <div class="decision-card">
-        <div class="decision-header-row" title="点击折叠/展开决策栏">
+        <div class="decision-header-row" title="点击折叠/展开决策详情">
           <div class="decision-heading">
             <div class="decision-heading-left">
               <span class="icon">💡</span>
@@ -1808,10 +2220,10 @@
             </button>
           </div>
           <div class="decision-actions">
-            <button type="button" class="btn-undo-roll" title="撤回上一抽 (Ctrl+Z)">↩️ 撤回</button>
-            <button type="button" class="btn-simulate-effects" title="强制模拟变更效果 (洗词条)">🎲 洗词条</button>
-            <button type="button" class="btn-simulate-values" title="强制模拟重新设置数值 (洗数值)">🎯 洗数值</button>
             <button type="button" class="btn-simulate-roll" title="按推荐最优操作模拟一次 (空格键)">${recSimLabel}</button>
+            <button type="button" class="btn-simulate-alt" title="手动改洗另一项操作">${altSimLabel}</button>
+            ${hasSimStats ? `<button type="button" class="sim-counter-pill" title="点击清零本次模拟统计">${simPillText}</button>` : ''}
+            <button type="button" class="btn-undo-roll" title="撤回上一抽 (Ctrl+Z)">${undoLabel}</button>
           </div>
         </div>
 
@@ -1822,27 +2234,43 @@
           </div>
           <div class="highlight-card">
             <span class="highlight-label">推荐操作</span>
-            <span class="highlight-value action">${actionName}</span>
+            <span class="highlight-value action">${isReset ? '🎯 重设数值' : '🎲 变更效果'}</span>
           </div>
           <div class="highlight-card">
             <span class="highlight-label">锁定建议</span>
-            <span class="highlight-value" style="font-size:11px;">${locksBadge}</span>
+            <span class="highlight-value locks-cell">${locksBadge}</span>
           </div>
+        </div>
+
+        <div class="decision-targets-bar">
+          <span class="dt-label">🎯 目标词条:</span>
+          <div class="dt-chips">${targetChipsHtml || '<span class="rec-target-chip chip-missing">暂无分配目标</span>'}</div>
+          ${!lockSynced ? '<span class="dt-unsynced-warn" title="当前用户实际锁态与推荐方案不一致，可点击同步对齐">⚠️ 锁未对齐</span>' : ''}
         </div>
 
         <div class="cost-card">
           <div class="cost-row">
             <span class="cost-label">单次洗练消耗:</span>
-            <span class="cost-val">${costPerRoll} 模块${state.lockMode === 'key' && keyCostPerRoll > 0 ? ` + ${keyCostPerRoll} 钥匙` : ''}</span>
+            <span class="cost-val">${costPerRoll} 模块${keyCostPerRoll > 0 ? ` + ${keyCostPerRoll} 钥匙` : ''}${permFee > 0 ? ` <em class="perm-fee-tag">(新🔷首付${permFee}石)</em>` : ''}</span>
           </div>
           <div class="cost-row">
-            <span class="cost-label">该件达成平均期望:</span>
-            <span class="cost-val gold">~${expectedMods} 模块${state.lockMode === 'key' && expectedKeys > 0 ? ` + ${expectedKeys} 钥匙` : ''}</span>
+            <span class="cost-label">当前件期望 <small>(${res.stage1_modules}+${res.stage2_modules})</small>:</span>
+            <span class="cost-val gold">~${expectedMods} 石${expectedKeys > 0 ? ` + ${expectedKeys} 钥` : ''}</span>
+          </div>
+          <div class="cost-row">
+            <span class="cost-label">全身 4 件剩余总期望:</span>
+            <span class="cost-val cyan">~${totalRemMods} 石${totalRemKeys > 0 ? ` + ${totalRemKeys} 钥` : ''}</span>
           </div>
         </div>
 
         <div class="calc-box">
-          <div class="calc-title">🎒 背包资源达成概率评估 (${state.lockMode === 'key' ? '优先钥匙锁+洗' : '优先模块锁+洗'}):</div>
+          <div class="calc-head-row">
+            <div class="calc-title">🎒 背包达成率 (${lockModeLabel} · Erlang):</div>
+            <div class="calc-scope-group">
+              <button type="button" class="btn-calc-scope ${!isGlobalScope ? 'active' : ''}" data-scope="piece">当前件</button>
+              <button type="button" class="btn-calc-scope ${isGlobalScope ? 'active' : ''}" data-scope="global">全身4件</button>
+            </div>
+          </div>
           <div class="calc-inputs-row">
             <div class="calc-input-group">
               <span style="font-size:10px; color:var(--text-muted);">石头:</span>
@@ -1857,23 +2285,29 @@
             <div class="calc-chance-fill" style="width: ${probPercent}%;"></div>
           </div>
           <div class="calc-results-text">
-            <span>资源达成率: <strong style="color:var(--accent-cyan);">${probPercent}%</strong></span>
-            <span>石头差额: <strong>${(currentMods - expectedMods) >= 0 ? `+${(currentMods - expectedMods).toFixed(0)}` : `${(currentMods - expectedMods).toFixed(0)}`}</strong></span>
+            <span>达成概率: <strong style="color:var(--accent-cyan);">${probPercent}%</strong></span>
+            <span>石差: <strong style="color:${modDiff >= 0 ? 'var(--accent-green)' : 'var(--accent-gold)'};">${modDiff >= 0 ? `+${modDiff.toFixed(0)}` : modDiff.toFixed(0)}</strong></span>
+            <span>钥差: <strong style="color:${keyDiff >= 0 ? 'var(--accent-green)' : 'var(--accent-gold)'};">${keyDiff >= 0 ? `+${keyDiff}` : keyDiff}</strong></span>
           </div>
         </div>
 
         <div class="decision-tree-box">
           <div class="tree-title">
-            <span>🌲</span> If-Then 分支应对决策树:
+            <span>🌲</span> If-Then 现场应对速查:
           </div>
           <div class="tree-list">
             ${treeHtml}
           </div>
         </div>
 
-        <div class="rationale-box">
-          <div class="rationale-title">🧠 算法推演理由:</div>
-          ${rationaleFormatted}
+        <div class="rationale-box rationale-accordion ${state.rationaleOpen ? 'open' : ''}">
+          <button type="button" class="btn-toggle-rationale" title="展开/收起详细数学推演依据">
+            <span class="rationale-title">🧠 算法推演依据</span>
+            <span class="accordion-arrow">${state.rationaleOpen ? '▲ 收起' : '▼ 展开明细'}</span>
+          </button>
+          <div class="rationale-body" style="${state.rationaleOpen ? '' : 'display:none;'}">
+            ${rationaleFormatted}
+          </div>
         </div>
       </div>
     `;
@@ -1920,11 +2354,26 @@
       }
     }
 
+    const activeLocks = gear.lines.filter(l => l.lock_type && l.lock_type !== "none");
+    const lockedCount = Math.min(2, activeLocks.length);
+    const keyLocksCount = activeLocks.filter(l => l.lock_type === "key" || l.lock_type === "locked").length;
+    const modSpent = (window.NIKKE_CORE && window.NIKKE_CORE.REROLL_MODULE_COST && window.NIKKE_CORE.REROLL_MODULE_COST[lockedCount]) || (1 + lockedCount);
+    const keyTable = (window.NIKKE_CORE && window.NIKKE_CORE.CUSTOM_LOCK_KEY_COST) || [0, 20, 30, 40];
+    let keySpent = 0;
+    for (let kIdx = 1; kIdx <= Math.min(2, keyLocksCount); kIdx++) {
+      keySpent += keyTable[kIdx] || 0;
+    }
+
     state.rollHistory.push({
       pieceKey: piece,
-      gearSnapshot: JSON.parse(JSON.stringify(gear))
+      gearSnapshot: JSON.parse(JSON.stringify(gear)),
+      costDelta: { rolls: 1, modules: modSpent, keys: keySpent }
     });
     if (state.rollHistory.length > 30) state.rollHistory.shift();
+
+    state.simStats.rolls += 1;
+    state.simStats.modules += modSpent;
+    state.simStats.keys += keySpent;
 
     let rolledState = null;
     if (targetAction === "reset_attributes") {
@@ -1953,9 +2402,9 @@
     saveCurrentCharacterData();
 
     if (targetAction === "reset_attributes") {
-      showToast(`🎯 已模拟重设数值【${state.pieceNames[piece]}】！`);
+      showToast(`🎯 已模拟重设数值【${state.pieceNames[piece]}】(-${modSpent}石${keySpent > 0 ? ` -${keySpent}钥` : ''})`);
     } else {
-      showToast(`🎲 已模拟变更效果【${state.pieceNames[piece]}】！`);
+      showToast(`🎲 已模拟变更效果【${state.pieceNames[piece]}】(-${modSpent}石${keySpent > 0 ? ` -${keySpent}钥` : ''})`);
     }
   }
 
@@ -1967,6 +2416,11 @@
 
     const last = state.rollHistory.pop();
     state.gearSet[last.pieceKey] = last.gearSnapshot;
+    if (last.costDelta) {
+      state.simStats.rolls = Math.max(0, state.simStats.rolls - (last.costDelta.rolls || 1));
+      state.simStats.modules = Math.max(0, state.simStats.modules - (last.costDelta.modules || 0));
+      state.simStats.keys = Math.max(0, state.simStats.keys - (last.costDelta.keys || 0));
+    }
 
     renderGearCard(last.pieceKey);
     triggerOptimize();

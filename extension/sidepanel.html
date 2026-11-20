@@ -71,6 +71,9 @@
               <button type="button" id="btn-save-gear" class="btn-action-tool" title="保存当前修改">
                 <span>💾</span> 保存
               </button>
+              <button type="button" id="btn-export-backup" class="btn-action-tool" title="导出账号与角色JSON备份">
+                <span>📤</span> 导出
+              </button>
               <button type="button" id="btn-reset-gear" class="btn-action-tool" title="清空当前装备词条">
                 <span>🔄</span> 清空
               </button>
@@ -85,7 +88,7 @@
           <div class="header-card-title">
             <span class="icon">🧭</span>
             <span class="title-text">洗练路线与模式</span>
-            <span id="route-summary-badge" class="header-summary-badge">👑 极限上限 · 🔑 优先钥匙</span>
+            <span id="route-summary-badge" class="header-summary-badge">👑 极限上限 · ⚡ 智能混锁</span>
           </div>
           <button type="button" id="btn-collapse-route" class="btn-collapse-toggle" title="折叠/展开路线栏">
             <span class="collapse-icon">🔼</span>
@@ -102,12 +105,15 @@
               </button>
             </div>
 
-            <div class="toggle-group" title="锁定支付方式与洗词条策略">
-              <button type="button" id="btn-mode-key" class="mode-pill active" title="洗词条时优先使用钥匙锁定已有目标栏位，每抽消耗1模块+对应钥匙">
-                <span>🔑</span> 优先钥匙锁+洗
+            <div class="toggle-group" title="锁定支付方式与 EV 智能混锁策略">
+              <button type="button" id="btn-mode-smart" class="mode-pill active" title="EV盈亏混锁（推荐）：依据潜在分排序与连续锁持抽数(>3抽用🔷，≤3抽用🔑)，洗数值未达标仅用🔑">
+                <span>⚡</span> 智能混锁
               </button>
-              <button type="button" id="btn-mode-module" class="mode-pill" title="洗词条时优先使用超载模块锁定已有目标栏位，每抽消耗更多模块但免钥匙">
-                <span>🔷</span> 优先模块锁+洗
+              <button type="button" id="btn-mode-key" class="mode-pill" title="纯钥匙锁：每抽消耗 1+锁数 模块与对应钥匙（1锁 20钥匙+2模块/抽，2锁 50钥匙+3模块/抽）">
+                <span>🔑</span> 纯钥匙
+              </button>
+              <button type="button" id="btn-mode-module" class="mode-pill" title="纯模块永久锁：首付 2/3 颗石头永久锁定，每抽消耗 2/3 模块免钥匙（洗数值未达标仍用🔑保护）">
+                <span>🔷</span> 纯模块
               </button>
             </div>
           </div>
@@ -232,12 +238,21 @@
 
         <!-- Secondary Targets Container -->
         <div id="secondary-targets-container" class="secondary-targets-card" style="margin-top: 10px; padding: 10px; background: var(--bg-card); border: 1px solid var(--border-color); border-radius: 8px;">
-          <div class="secondary-header" style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+          <div class="secondary-header" style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px; gap:6px;">
             <div class="secondary-title" style="font-size:12px; font-weight:600; color:var(--text-primary); display:flex; align-items:center; gap:4px;">
               <span>✨</span>
               <span>额外副词条 (主词条&lt;12时免设条数)</span>
             </div>
-            <span id="secondary-quota-badge" class="secondary-quota-badge" style="font-size:11px; color:var(--text-muted); font-family:var(--font-mono);">计算中...</span>
+            <div style="display:flex; align-items:center; gap:6px;">
+              <select id="secondary-min-tier-select" class="tier-select secondary-tier-select" title="副词条最低达标阶级">
+                <option value="1">T1+</option><option value="2">T2+</option><option value="3">T3+</option>
+                <option value="4">T4+</option><option value="5">T5+</option><option value="6">T6+</option>
+                <option value="7">T7+</option><option value="8">T8+</option><option value="9">T9+</option>
+                <option value="10">T10+</option><option value="11" selected>T11+</option><option value="12">T12+</option>
+                <option value="13">T13+</option><option value="14">T14+</option><option value="15">T15</option>
+              </select>
+              <span id="secondary-quota-badge" class="secondary-quota-badge" style="font-size:11px; color:var(--text-muted); font-family:var(--font-mono);">计算中...</span>
+            </div>
           </div>
           <div class="secondary-pills-row" id="secondary-pills-container" style="display:flex; flex-wrap:wrap; gap:6px;">
             <!-- Populated by sidepanel.js -->
@@ -306,10 +321,10 @@
             本计算器根据游戏公开概率与马尔可夫动态规划模型估计词条数学期望并推荐洗练策略。游戏内洗词条具有强烈随机性，任何在游戏内实际造成的石头与钥匙消耗均由玩家本人自行决定与承担。
           </div>
           <div class="about-content">
-            <h4>🎯 策略路线与锁模式：</h4>
+            <h4>🎯 策略路线与 EV 智能锁模式：</h4>
             <p><strong>1. 🚀 速成达标：</strong>最大化边际回报 (ROI)。遵循“第1栏白字绝不锁定”，以最低成本快速达成条数与可用阶数。</p>
             <p><strong>2. 👑 极限上限：</strong>面向终局高阶 (T12~T15)。第3栏核心词条重奖锁定，严格遵循优越(100) ≫ 攻击(60) > 装弹(35) 词条优先级。</p>
-            <p><strong>3. 🔑/🔷 锁模式：</strong>优先钥匙锁（每抽消耗1模块+对应钥匙）与优先模块锁（每抽消耗更多模块但免钥匙），系统将根据设定统一推演预期花费。</p>
+            <p><strong>3. ⚡ 锁模式与色标：</strong>默认【⚡ 智能混锁】按潜分顺位与盈亏线(以克拉肯 30 钥匙/石、3 抽临界)混搭推荐；洗数值未达标仅推🔑钥匙暂保。Tab栏<strong style="color:#00d4ff;">青色呼吸点</strong>标示推荐洗练部位，左侧徽章为系统推荐锁型，右侧按钮由您手标实际锁态。</p>
             <h4>✨ 2026.09 最新机制保护：</h4>
             <p>完整支持“变更效果防同槽重复获得相同效果与数值”、“重新设置数值绝不出现先前相同数值”及“同装备属性去重”。</p>
           </div>

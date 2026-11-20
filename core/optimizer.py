@@ -1,8 +1,10 @@
 """
 Global 4-Piece Overload Gear Optimizer.
-Orchestrates target decomposition across Head, Torso, Arms, and Legs,
-and computes the globally optimal next-best action, locking advice,
-cost expectations, and If-Then decision trees.
+v3 Upgrade:
+- Smart EV Hybrid Lock default (compatible with explicit "key" and "module" modes)
+- Target-Aware Potential Score evaluation across all 4 gear pieces
+- Dynamic aggregate-sum remaining % & tier calculation (compute_effective_piece_targets)
+- Global 4-piece remaining cost aggregation & compact 3-row dynamic If-Then branches
 """
 
 from typing import Dict, List, Any, Optional, Tuple, Set
@@ -11,16 +13,21 @@ from .constants import (
     PIECE_NAMES_CN,
     ATTRIBUTE_NAMES_CN,
     ATTRIBUTE_SHORT_CN,
+    ATTRIBUTE_WEIGHTS,
     TIER_VALUES,
     REROLL_MODULE_COST,
     CUSTOM_LOCK_KEY_COST,
     CUSTOM_MODULE_PERM_LOCK_COST,
     ATTRIBUTE_PRIORITIES,
     SLOT_POSITION_VALUES,
-    get_tier_color_type
+    REAR_DUAL_SYNERGY_BONUS,
+    min_tier_for_value,
+    compute_slot_potential_score,
+    get_potential_grade,
 )
 from .mechanics import GearState, LineState
 from .mdp_solver import SingleGearDPSolver
+
 
 class OverloadOptimizer:
     def __init__(
@@ -28,23 +35,15 @@ class OverloadOptimizer:
         gear_set: Dict[str, GearState],
         target_counts: Dict[str, int],
         min_tiers: Optional[Dict[str, int]] = None,
-        lock_mode: str = "key",  # "key" or "module"
+        lock_mode: str = "smart",  # "smart" (EV混锁), "key" (纯钥匙), "module" (纯模块)
         strategy_mode: str = "speed",  # "speed" (速成达标) or "ceiling" (极限上限)
         secondary_attrs: Optional[List[str]] = None,
-        secondary_min_tier: int = 11
+        secondary_min_tier: int = 11,
+        inventory_modules: Optional[int] = None,
+        inventory_keys: Optional[int] = None,
     ):
-        """
-        gear_set: Dict mapping 'head', 'torso', 'arms', 'legs' to GearState
-        target_counts: Dict mapping attribute_key to required count (1 to 4)
-                       e.g. {'elemental_damage': 4, 'atk': 4, 'max_ammo': 3}
-        min_tiers: Dict mapping attribute_key to required minimum tier (1 to 15, default 11)
-        lock_mode: "key" (一次性钥匙锁) or "module" (模块永久锁)
-        strategy_mode: "speed" (理论最快达成) or "ceiling" (极限上限·越后越优)
-        secondary_attrs: Optional list of acceptable secondary attributes (e.g. ['crit_damage', 'crit_rate'])
-        secondary_min_tier: Minimum tier required for secondary attributes (default 11)
-        """
         self.gear_set = {p: gear_set.get(p, GearState()) for p in PIECES}
-        
+
         # Primary targets error-tolerance: sum cannot exceed physical 12 slots
         raw_target_counts = {k: v for k, v in target_counts.items() if v > 0}
         total_requested = sum(raw_target_counts.values())
@@ -62,28 +61,36 @@ class OverloadOptimizer:
         else:
             self.target_counts = raw_target_counts
 
-        self.min_tiers = min_tiers or {}
+        self.min_tiers = dict(min_tiers or {})
         for k in self.target_counts:
             if k not in self.min_tiers:
                 self.min_tiers[k] = 11  # Default to T11
 
-        self.lock_mode = lock_mode
+        self.lock_mode = lock_mode if lock_mode in ("smart", "key", "module") else "smart"
         self.strategy_mode = strategy_mode
+        self.inventory_modules = inventory_modules
+        self.inventory_keys = inventory_keys
 
-        # Secondary attributes configuration: only active when total primary targets < 12
+        # Secondary attributes configuration: active when total primary targets < 12
         total_primary = sum(self.target_counts.values())
-        cleaned_sec = [a for a in (secondary_attrs or []) if a in ATTRIBUTE_NAMES_CN and a not in self.target_counts]
+        cleaned_sec = [
+            a
+            for a in (secondary_attrs or [])
+            if a in ATTRIBUTE_NAMES_CN and a not in self.target_counts
+        ]
         self.secondary_attrs: List[str] = cleaned_sec
-        self.secondary_min_tier: int = secondary_min_tier
-        self.is_secondary_enabled: bool = (total_primary < 12 and len(self.secondary_attrs) > 0)
-        self.secondary_capacity: int = max(0, 12 - total_primary) if self.is_secondary_enabled else 0
+        self.secondary_min_tier: int = max(1, min(15, int(secondary_min_tier)))
+        self.is_secondary_enabled: bool = (
+            total_primary < 12 and len(self.secondary_attrs) > 0
+        )
+        self.secondary_capacity: int = (
+            max(0, 12 - total_primary) if self.is_secondary_enabled else 0
+        )
 
     def get_global_stats(self) -> Dict[str, Any]:
         """
         Calculates current satisfied line counts, total percentage sums,
         and aggregate target sum requirements across all 4 pieces.
-        Graduation condition: total_sums[attr] >= target_sums[attr] (aggregate threshold).
-        Also monitors secondary attribute counts if enabled.
         """
         counts: Dict[str, int] = {k: 0 for k in self.target_counts}
         sums: Dict[str, float] = {k: 0.0 for k in self.target_counts}
@@ -108,21 +115,20 @@ class OverloadOptimizer:
             target_sums[attr] = t_sum
 
             curr_sum = round(sums.get(attr, 0.0), 2)
-            is_sat = (curr_sum >= t_sum - 1e-4)
+            is_sat = curr_sum >= t_sum - 1e-4
             satisfied_by_sum[attr] = is_sat
 
             s_def = max(0.0, round(t_sum - curr_sum, 2)) if not is_sat else 0.0
             sum_deficits[attr] = s_def
 
             curr_cnt = counts.get(attr, 0)
-            if is_sat:
-                count_deficits[attr] = 0
-            else:
-                count_deficits[attr] = max(0, req_cnt - curr_cnt)
+            count_deficits[attr] = 0 if is_sat else max(0, req_cnt - curr_cnt)
 
-        is_primary_satisfied = all(satisfied_by_sum.values()) if satisfied_by_sum else True
+        is_primary_satisfied = (
+            all(satisfied_by_sum.values()) if satisfied_by_sum else True
+        )
 
-        # Secondary attribute statistics
+        # Secondary attribute statistics (counting non-primary lines matching secondary pool)
         sec_counts: Dict[str, int] = {k: 0 for k in self.secondary_attrs}
         total_sec_count = 0
         if self.is_secondary_enabled:
@@ -130,11 +136,21 @@ class OverloadOptimizer:
                 for line in gear.lines:
                     if line.attribute and line.attribute in self.secondary_attrs:
                         if line.tier >= self.secondary_min_tier:
-                            sec_counts[line.attribute] = sec_counts.get(line.attribute, 0) + 1
+                            sec_counts[line.attribute] = (
+                                sec_counts.get(line.attribute, 0) + 1
+                            )
                             total_sec_count += 1
 
-        sec_satisfied = (total_sec_count >= self.secondary_capacity) if self.is_secondary_enabled else True
-        is_all_satisfied = is_primary_satisfied and sec_satisfied
+        sec_satisfied = (
+            total_sec_count >= self.secondary_capacity
+            if self.is_secondary_enabled
+            else True
+        )
+        is_all_satisfied = (
+            is_primary_satisfied and sec_satisfied
+            if self.target_counts
+            else False
+        )
 
         return {
             "current_counts": counts,
@@ -153,22 +169,117 @@ class OverloadOptimizer:
             "secondary_counts": sec_counts,
             "total_secondary_count": total_sec_count,
             "secondary_satisfied": sec_satisfied,
-            "is_all_satisfied": is_all_satisfied
+            "is_all_satisfied": is_all_satisfied,
         }
+
+    def _get_attr_urgencies(self, global_stats: Dict[str, Any]) -> Dict[str, float]:
+        urgencies: Dict[str, float] = {}
+        satisfied_by_sum = global_stats.get("satisfied_by_sum", {})
+        for attr in self.target_counts:
+            if satisfied_by_sum.get(attr, False):
+                urgencies[attr] = 0.85
+            elif ATTRIBUTE_WEIGHTS.get(attr, 12) == 10:
+                urgencies[attr] = 1.15
+            else:
+                urgencies[attr] = 1.05
+        return urgencies
+
+    def compute_piece_potentials(
+        self, global_stats: Optional[Dict[str, Any]] = None
+    ) -> Dict[str, Any]:
+        """
+        Computes Target-Aware Potential Score (S_piece & grade SSS/S/A/B/C) for all 4 gear pieces
+        along with per-slot score breakdowns for UI comparison and tooltips.
+        """
+        stats = global_stats or self.get_global_stats()
+        urgencies = self._get_attr_urgencies(stats)
+        primary_list = list(self.target_counts.keys())
+        sec_list = self.secondary_attrs if self.is_secondary_enabled else []
+
+        potentials: Dict[str, Any] = {}
+        for p in PIECES:
+            gear = self.gear_set[p]
+            total_s = 0.0
+            slot_details: List[Dict[str, Any]] = []
+            has_inversion = False
+            pri_on_s2 = False
+            pri_on_s3 = False
+
+            for idx, line in enumerate(gear.lines):
+                attr = line.attribute
+                if attr in self.min_tiers:
+                    min_t = self.min_tiers[attr]
+                elif attr in sec_list:
+                    min_t = self.secondary_min_tier
+                else:
+                    min_t = 11
+                urg = urgencies.get(attr, 1.0) if attr else 1.0
+
+                pot = compute_slot_potential_score(
+                    slot_idx=idx,
+                    attr_key=attr,
+                    tier=line.tier,
+                    primary_targets=primary_list,
+                    secondary_pool=sec_list,
+                    min_tier=min_t,
+                    urgency=urg,
+                )
+                total_s += pot["score"]
+                if pot["inversion_penalty"]:
+                    has_inversion = True
+                if idx == 1 and pot["is_primary"]:
+                    pri_on_s2 = True
+                if idx == 2 and pot["is_primary"]:
+                    pri_on_s3 = True
+
+                chance_str = ["100%", "50%", "30%"][idx]
+                attr_short = ATTRIBUTE_SHORT_CN.get(attr, attr or "空槽")
+                if not attr:
+                    line_text = f"{idx+1}槽({chance_str}): 空 0分"
+                elif pot["inversion_penalty"]:
+                    line_text = f"{idx+1}槽({chance_str}) {attr_short} T{line.tier}: {pot['score']:.0f}分 ⚠️倒挂×0.35"
+                elif pot["score"] > 0:
+                    line_text = f"{idx+1}槽({chance_str}) {attr_short} T{line.tier}: {pot['score']:.0f}分"
+                else:
+                    line_text = f"{idx+1}槽({chance_str}) {attr_short} T{line.tier}: 0分 (非目标)"
+
+                slot_details.append(
+                    {
+                        "slot": idx,
+                        "attr": attr,
+                        "attr_short": attr_short,
+                        "tier": line.tier,
+                        "score": round(pot["score"], 1),
+                        "is_primary": pot["is_primary"],
+                        "is_secondary": pot["is_secondary"],
+                        "inversion_penalty": pot["inversion_penalty"],
+                        "text": line_text,
+                    }
+                )
+
+            rear_bonus = REAR_DUAL_SYNERGY_BONUS if (pri_on_s2 and pri_on_s3) else 0.0
+            final_score = int(round(total_s + rear_bonus))
+            grade, grade_class = get_potential_grade(final_score)
+
+            potentials[p] = {
+                "piece": p,
+                "piece_name": PIECE_NAMES_CN[p],
+                "score": final_score,
+                "grade": grade,
+                "grade_class": grade_class,
+                "rear_bonus": rear_bonus,
+                "has_inversion": has_inversion,
+                "slots": slot_details,
+            }
+
+        return potentials
 
     def allocate_targets_to_pieces(self) -> Dict[str, Dict[str, int]]:
         """
-        Allocates required target lines across the 4 pieces.
-        Since each piece can hold at most 1 of each attribute type:
-        1. Existing target attributes on RARE slots (Slot 3: 30%, Slot 2: 50%)
-           are given highest binding priority to prevent washing them away.
-        2. In non-12-line setups (total_targets < 12), pieces that already achieved
-           2 solid target lines are capped at 2 targets (graduated),
-           preventing unnecessary 3-slot fishing while unfinished pieces exist.
-        3. If secondary attributes are enabled and piece has capacity, existing secondary
-           attributes on rare slots are bound to protect them from being washed away.
-        4. If primary targets are all satisfied and secondary capacity remains,
-           assigns secondary filler targets to guide rolling open slots.
+        Allocates required target lines across the 4 pieces:
+        - Preserves existing primary target lines on all pieces
+        - Preserves existing secondary attributes on rare slots when enabled
+        - Respects non-12 capacity gating so 2-line finished pieces aren't dragged into 3-slot fishing
         """
         global_stats = self.get_global_stats()
         satisfied_by_sum = global_stats.get("satisfied_by_sum", {})
@@ -177,7 +288,7 @@ class OverloadOptimizer:
         piece_targets: Dict[str, Dict[str, int]] = {p: {} for p in PIECES}
         total_primary = min(12, sum(self.target_counts.values()))
 
-        # Step 1: Retain all existing primary target attributes present on pieces
+        # Step 1: Retain existing primary target attributes present on pieces
         for p in PIECES:
             gear = self.gear_set[p]
             for line in gear.lines:
@@ -186,18 +297,21 @@ class OverloadOptimizer:
                     if len(piece_targets[p]) < 3:
                         piece_targets[p][line.attribute] = min_t
 
-        # Step 1.5: Retain existing secondary attributes on rare slots if secondary is enabled
+        # Step 1.5: Retain existing secondary attributes when secondary is enabled
         if self.is_secondary_enabled:
             for p in PIECES:
                 gear = self.gear_set[p]
                 for idx, line in enumerate(gear.lines):
-                    if line.attribute and line.attribute in self.secondary_attrs and line.tier >= self.secondary_min_tier:
-                        # Prioritize protecting Slot 3 (30%) and Slot 2 (50%)
+                    if (
+                        line.attribute
+                        and line.attribute in self.secondary_attrs
+                        and line.tier >= self.secondary_min_tier
+                    ):
                         if len(piece_targets[p]) < 3 and line.attribute not in piece_targets[p]:
                             piece_targets[p][line.attribute] = self.secondary_min_tier
 
         # Step 2: Calculate remaining needed deficits for primary targets
-        remaining_needed = {}
+        remaining_needed: Dict[str, int] = {}
         for attr, count in self.target_counts.items():
             if satisfied_by_sum.get(attr, False):
                 remaining_needed[attr] = 0
@@ -205,7 +319,7 @@ class OverloadOptimizer:
                 present = sum(1 for p in PIECES if attr in piece_targets[p])
                 remaining_needed[attr] = max(0, count - present)
 
-        # Step 3: Determine piece capacities (guarded against infinite while loop)
+        # Step 3: Piece capacity bounds
         piece_capacity: Dict[str, int] = {}
         for p in PIECES:
             claimed = len(piece_targets[p])
@@ -238,7 +352,11 @@ class OverloadOptimizer:
                     if attr in piece_targets[p] or len(piece_targets[p]) >= piece_capacity[p]:
                         continue
                     load = len(piece_targets[p])
-                    present_cnt = sum(1 for l in self.gear_set[p].lines if l.attribute and l.attribute in self.target_counts)
+                    present_cnt = sum(
+                        1
+                        for l in self.gear_set[p].lines
+                        if l.attribute and l.attribute in self.target_counts
+                    )
                     sort_key = (load, present_cnt)
                     candidates.append((sort_key, p))
 
@@ -247,28 +365,202 @@ class OverloadOptimizer:
                     best_p = candidates[0][1]
                     piece_targets[best_p][attr] = min_t
                 else:
-                    fallback = [p for p in PIECES if attr not in piece_targets[p] and len(piece_targets[p]) < 3]
+                    fallback = [
+                        p
+                        for p in PIECES
+                        if attr not in piece_targets[p] and len(piece_targets[p]) < 3
+                    ]
                     if fallback:
                         fallback.sort(key=lambda p: len(piece_targets[p]))
                         piece_targets[fallback[0]][attr] = min_t
 
-        # Step 5: Secondary Filling Phase (when primary targets are all satisfied)
+        # Step 5: Secondary filling phase (when primary targets are all satisfied)
         if is_primary_satisfied and self.is_secondary_enabled:
-            # Pieces that have fewer than 3 targets can take secondary attributes
-            for p in PIECES:
-                if len(piece_targets[p]) < 3:
-                    for sec_attr in self.secondary_attrs:
-                        if sec_attr not in piece_targets[p] and len(piece_targets[p]) < 3:
-                            piece_targets[p][sec_attr] = self.secondary_min_tier
+            remaining_sec = max(
+                0,
+                self.secondary_capacity - global_stats.get("total_secondary_count", 0),
+            )
+            if remaining_sec > 0:
+                for p in PIECES:
+                    if remaining_sec <= 0:
+                        break
+                    if len(piece_targets[p]) < 3:
+                        for sec_attr in self.secondary_attrs:
+                            if sec_attr not in piece_targets[p] and len(piece_targets[p]) < 3:
+                                piece_targets[p][sec_attr] = self.secondary_min_tier
+                                remaining_sec -= 1
+                                break
 
         return piece_targets
+
+    def compute_effective_piece_targets(
+        self,
+        piece_targets: Dict[str, Dict[str, int]],
+        global_stats: Dict[str, Any],
+    ) -> Tuple[Dict[str, Dict[str, int]], Dict[str, List[Dict[str, Any]]], Dict[str, int]]:
+        """
+        Dynamic Aggregate-Sum Remaining Deficit Conversion:
+        Computes the ACTUAL remaining percentage & minimum Tier required on each piece
+        given what the OTHER 3 pieces already contribute toward global target_sums.
+        E.g. If global target sum is 70.68% and other pieces hold 60.68%, the remaining
+        piece only needs >= 10.00% (T2+) instead of T11 (23.56%).
+        If an attribute's global sum is already satisfied, caps effective tier so we never
+        waste resources resetting values for an already-completed sum.
+        Returns: (effective_tiers_by_piece, target_details_by_piece, secondary_needed_by_piece)
+        """
+        effective_tiers: Dict[str, Dict[str, int]] = {p: {} for p in PIECES}
+        target_details: Dict[str, List[Dict[str, Any]]] = {p: [] for p in PIECES}
+        secondary_needed_by_piece: Dict[str, int] = {p: 0 for p in PIECES}
+
+        total_sums = global_stats.get("total_sums", {})
+        target_sums = global_stats.get("target_sums", {})
+        satisfied_by_sum = global_stats.get("satisfied_by_sum", {})
+        is_primary_satisfied = global_stats.get("is_primary_satisfied", False)
+        rem_sec_global = (
+            max(0, self.secondary_capacity - global_stats.get("total_secondary_count", 0))
+            if self.is_secondary_enabled
+            else 0
+        )
+
+        # Count pieces that need primary attributes still satisfied vs present
+        for p in PIECES:
+            gear = self.gear_set[p]
+            raw_targets = piece_targets[p]
+            pri_targets_on_p: Dict[str, int] = {}
+            sec_assigned_on_p: List[str] = []
+
+            for attr, base_t in raw_targets.items():
+                is_sec = attr in self.secondary_attrs and attr not in self.target_counts
+                if is_sec:
+                    sec_assigned_on_p.append(attr)
+                    continue
+
+                t_sum = target_sums.get(attr, 0.0)
+                glob_sum = total_sums.get(attr, 0.0)
+                base_val = TIER_VALUES.get(attr, [0.0] * 15)[base_t - 1]
+                matching_lines = [l for l in gear.lines if l.attribute == attr]
+                curr_val = round(sum(l.value for l in matching_lines), 2)
+                curr_tier = max((l.tier for l in matching_lines), default=0)
+
+                if satisfied_by_sum.get(attr, False):
+                    eff_t = 1 if matching_lines else base_t
+                    eff_val = 0.0
+                    status = "satisfied"
+                else:
+                    other_sum = round(glob_sum - curr_val, 2)
+                    exact_rem_needed = max(0.0, round(t_sum - other_sum, 2))
+                    # Clamp to user's configured baseline unless aggregate deficit was reduced by surplus on other pieces
+                    eff_val = round(min(base_val, exact_rem_needed), 2)
+                    eff_t = min_tier_for_value(attr, eff_val) if eff_val > 0 else 1
+                    if matching_lines:
+                        status = "satisfied" if curr_tier >= eff_t or curr_val >= eff_val - 1e-4 else "upgrade"
+                    else:
+                        status = "missing"
+
+                pri_targets_on_p[attr] = eff_t
+                effective_tiers[p][attr] = eff_t
+                target_details[p].append(
+                    {
+                        "attr": attr,
+                        "attr_short": ATTRIBUTE_SHORT_CN.get(attr, attr),
+                        "attr_name": ATTRIBUTE_NAMES_CN.get(attr, attr),
+                        "min_tier": eff_t,
+                        "base_min_tier": base_t,
+                        "min_value": eff_val,
+                        "base_min_value": base_val,
+                        "current_tier": curr_tier,
+                        "current_value": curr_val,
+                        "status": status,
+                        "is_secondary": False,
+                        "is_reduced_by_sum": (eff_t < base_t and eff_val > 0),
+                    }
+                )
+
+            # Secondary OR-pool count needed on piece p
+            if self.is_secondary_enabled:
+                # Present secondary hits on this piece that are NOT primary targets
+                present_sec_met = sum(
+                    1
+                    for l in gear.lines
+                    if l.attribute
+                    and l.attribute in self.secondary_attrs
+                    and l.attribute not in self.target_counts
+                    and l.tier >= self.secondary_min_tier
+                )
+                present_sec_any = sum(
+                    1
+                    for l in gear.lines
+                    if l.attribute
+                    and l.attribute in self.secondary_attrs
+                    and l.attribute not in self.target_counts
+                )
+                need_sec_cnt = 0
+                if is_primary_satisfied and rem_sec_global > 0 and len(pri_targets_on_p) < 3:
+                    room = 3 - len(pri_targets_on_p)
+                    # If an unmet secondary attribute exists on p, upgrade it; else roll 1 open slot
+                    if present_sec_any > present_sec_met:
+                        need_sec_cnt = min(room, present_sec_any)
+                    elif len(sec_assigned_on_p) > 0:
+                        need_sec_cnt = min(room, max(1, present_sec_met))
+                    else:
+                        need_sec_cnt = min(room, present_sec_met + 1)
+                elif (
+                    not is_primary_satisfied
+                    and len(pri_targets_on_p) <= 2
+                    and gear.lines[2].attribute
+                    and gear.lines[2].attribute in self.secondary_attrs
+                    and gear.lines[2].attribute not in self.target_counts
+                    and gear.lines[2].tier >= self.secondary_min_tier
+                ):
+                    # Preserve rare Slot 3 secondary roll instead of discarding it during primary rolling
+                    need_sec_cnt = 1
+
+                secondary_needed_by_piece[p] = need_sec_cnt
+                if need_sec_cnt > 0:
+                    sec_names = "/".join(
+                        ATTRIBUTE_SHORT_CN.get(a, a) for a in self.secondary_attrs[:3]
+                    )
+                    sec_min_v = TIER_VALUES.get(
+                        self.secondary_attrs[0], [0.0] * 15
+                    )[self.secondary_min_tier - 1]
+                    matching_sec = [
+                        l
+                        for l in gear.lines
+                        if l.attribute in self.secondary_attrs
+                        and l.attribute not in self.target_counts
+                    ]
+                    best_sec = max(matching_sec, key=lambda x: x.tier, default=None)
+                    if best_sec and best_sec.tier >= self.secondary_min_tier:
+                        sec_status = "satisfied"
+                    elif best_sec:
+                        sec_status = "upgrade"
+                    else:
+                        sec_status = "missing"
+                    target_details[p].append(
+                        {
+                            "attr": "secondary_pool",
+                            "attr_short": f"副({sec_names})",
+                            "attr_name": f"副词条池 ({sec_names})",
+                            "min_tier": self.secondary_min_tier,
+                            "base_min_tier": self.secondary_min_tier,
+                            "min_value": sec_min_v,
+                            "base_min_value": sec_min_v,
+                            "current_tier": best_sec.tier if best_sec else 0,
+                            "current_value": best_sec.value if best_sec else 0.0,
+                            "status": sec_status,
+                            "is_secondary": True,
+                            "is_reduced_by_sum": False,
+                        }
+                    )
+
+        return effective_tiers, target_details, secondary_needed_by_piece
 
     def compute_ceiling_analysis(self) -> Dict[str, Any]:
         """
         Evaluates the long-term god-tier potential (Ceiling) of all 4 pieces.
-        Evaluates slot positioning: Slot 3 (30%) > Slot 2 (50%) > Slot 1 (100%).
-        Identifies slot inversions (e.g. mediocre T11 Elemental in Slot 1 while Slot 3 is empty).
+        Preserved for backward compatibility and enriched with Target-Aware Potential Score.
         """
+        potentials = self.compute_piece_potentials()
         analysis = {}
         total_ceiling_score = 0.0
 
@@ -287,16 +579,13 @@ class OverloadOptimizer:
                     desc = f"{s_name} ({s_chance}): 空"
                     if s_idx == 2:
                         desc += " (待开核心后槽)"
-                    slot_insights.append({
-                        "slot": s_idx,
-                        "slot_name": s_name,
-                        "text": desc,
-                        "status": "empty"
-                    })
+                    slot_insights.append(
+                        {"slot": s_idx, "slot_name": s_name, "text": desc, "status": "empty"}
+                    )
                     continue
 
                 prio = ATTRIBUTE_PRIORITIES.get(line.attribute, 10)
-                tier_mult = 1.0 + (line.tier - 11) * 0.15  # T11=1.0, T15=1.6
+                tier_mult = 1.0 + (line.tier - 11) * 0.15
                 line_score = s_mult * prio * max(0.5, tier_mult)
                 score += line_score
 
@@ -304,93 +593,133 @@ class OverloadOptimizer:
 
                 if s_idx == 2:
                     if prio >= 60:
-                        slot_insights.append({
-                            "slot": s_idx,
-                            "slot_name": s_name,
-                            "text": f"{s_name} ({s_chance}): {attr_short} T{line.tier} 🏆 极品后置 (必锁)",
-                            "status": "god_tier"
-                        })
+                        slot_insights.append(
+                            {
+                                "slot": s_idx,
+                                "slot_name": s_name,
+                                "text": f"{s_name} ({s_chance}): {attr_short} T{line.tier} 🏆 极品后置 (必锁)",
+                                "status": "god_tier",
+                            }
+                        )
                     else:
-                        slot_insights.append({
-                            "slot": s_idx,
-                            "slot_name": s_name,
-                            "text": f"{s_name} ({s_chance}): {attr_short} T{line.tier}",
-                            "status": "good"
-                        })
+                        slot_insights.append(
+                            {
+                                "slot": s_idx,
+                                "slot_name": s_name,
+                                "text": f"{s_name} ({s_chance}): {attr_short} T{line.tier}",
+                                "status": "good",
+                            }
+                        )
                 elif s_idx == 1:
                     if prio >= 60:
-                        slot_insights.append({
-                            "slot": s_idx,
-                            "slot_name": s_name,
-                            "text": f"{s_name} ({s_chance}): {attr_short} T{line.tier} 💎 优良可用",
-                            "status": "good"
-                        })
+                        slot_insights.append(
+                            {
+                                "slot": s_idx,
+                                "slot_name": s_name,
+                                "text": f"{s_name} ({s_chance}): {attr_short} T{line.tier} 💎 优良可用",
+                                "status": "good",
+                            }
+                        )
                     else:
-                        slot_insights.append({
-                            "slot": s_idx,
-                            "slot_name": s_name,
-                            "text": f"{s_name} ({s_chance}): {attr_short} T{line.tier}",
-                            "status": "normal"
-                        })
-                else:  # s_idx == 0
+                        slot_insights.append(
+                            {
+                                "slot": s_idx,
+                                "slot_name": s_name,
+                                "text": f"{s_name} ({s_chance}): {attr_short} T{line.tier}",
+                                "status": "normal",
+                            }
+                        )
+                else:
                     if prio >= 60 and line.tier < 12:
                         has_inversion_warning = True
-                        slot_insights.append({
-                            "slot": s_idx,
-                            "slot_name": s_name,
-                            "text": f"{s_name} ({s_chance}): {attr_short} T{line.tier} ⚠️ 白字勿锁 (防前置倒挂)",
-                            "status": "inversion"
-                        })
+                        slot_insights.append(
+                            {
+                                "slot": s_idx,
+                                "slot_name": s_name,
+                                "text": f"{s_name} ({s_chance}): {attr_short} T{line.tier} ⚠️ 白字勿锁 (防前置倒挂)",
+                                "status": "inversion",
+                            }
+                        )
                     elif line.tier >= 12:
-                        slot_insights.append({
-                            "slot": s_idx,
-                            "slot_name": s_name,
-                            "text": f"{s_name} ({s_chance}): {attr_short} T{line.tier} 🌟 蓝黑极品",
-                            "status": "god_tier"
-                        })
+                        slot_insights.append(
+                            {
+                                "slot": s_idx,
+                                "slot_name": s_name,
+                                "text": f"{s_name} ({s_chance}): {attr_short} T{line.tier} 🌟 蓝黑极品",
+                                "status": "god_tier",
+                            }
+                        )
                     else:
-                        slot_insights.append({
-                            "slot": s_idx,
-                            "slot_name": s_name,
-                            "text": f"{s_name} ({s_chance}): {attr_short} T{line.tier}",
-                            "status": "normal"
-                        })
+                        slot_insights.append(
+                            {
+                                "slot": s_idx,
+                                "slot_name": s_name,
+                                "text": f"{s_name} ({s_chance}): {attr_short} T{line.tier}",
+                                "status": "normal",
+                            }
+                        )
 
-            # Overall piece grade
-            if score >= 350:
-                grade = "SSS (天选毕业)"
-            elif score >= 220:
-                grade = "S (极品后置)"
-            elif score >= 120:
-                grade = "A (良好架构)"
-            elif has_inversion_warning:
-                grade = "B (前置倒挂警告)"
-            else:
-                grade = "C (待开胚子)"
-
+            pot_piece = potentials[p]
             analysis[p] = {
                 "piece": p,
                 "piece_name": PIECE_NAMES_CN[p],
                 "ceiling_score": round(score, 1),
-                "grade": grade,
-                "has_inversion_warning": has_inversion_warning,
-                "insights": slot_insights
+                "potential_score": pot_piece["score"],
+                "grade": f"{pot_piece['grade']} ({'天选毕业' if pot_piece['grade']=='SSS' else '潜力优良' if pot_piece['grade'] in ('S','A') else '待洗胚子'})",
+                "grade_short": pot_piece["grade"],
+                "has_inversion_warning": has_inversion_warning or pot_piece["has_inversion"],
+                "insights": slot_insights,
             }
-            total_ceiling_score += score
+            total_ceiling_score += pot_piece["score"]
 
-        return {
-            "total_score": round(total_ceiling_score, 1),
-            "pieces": analysis
-        }
+        return {"total_score": round(total_ceiling_score, 1), "pieces": analysis}
 
     def compute_next_best_action(self) -> Dict[str, Any]:
         """
-        Finds the single best piece to roll, which action to perform,
-        which lines to lock/unlock, expected costs, and rationale.
-        Adapts dynamically to self.strategy_mode ("speed" vs "ceiling").
+        Finds the globally optimal next piece to roll, exact recommended action,
+        smart/key/module per-slot lock recommendations, two-stage & 4-piece costs,
+        and compact dynamic If-Then branches.
         """
         global_stats = self.get_global_stats()
+        piece_potentials = self.compute_piece_potentials(global_stats)
         ceiling_analysis = self.compute_ceiling_analysis()
+
+        # Guard: no primary targets configured
+        if not self.target_counts:
+            return {
+                "status": "no_targets",
+                "recommended_piece": None,
+                "recommended_piece_name": "请先设定目标",
+                "action_type": "none",
+                "action_name": "未设置主目标词条",
+                "locks": [],
+                "unlocks": [],
+                "recommended_lock_map": {},
+                "recommended_lock_details": [],
+                "recommended_targets": [],
+                "piece_targets_details": {p: [] for p in PIECES},
+                "piece_potentials": piece_potentials,
+                "cost_per_roll": 0,
+                "key_cost_per_roll": 0,
+                "perm_module_lock_cost": 0,
+                "stage1_modules": 0.0,
+                "stage1_keys": 0,
+                "stage2_modules": 0.0,
+                "stage2_keys": 0,
+                "expected_modules": 0.0,
+                "expected_keys": 0,
+                "total_remaining_modules": 0.0,
+                "total_remaining_keys": 0,
+                "formula_modules": "0.0 + 0.0 = 0.0",
+                "formula_keys": "0 + 0 = 0",
+                "lock_mode": self.lock_mode,
+                "strategy_mode": self.strategy_mode,
+                "rationale": "请先在【洗练目标】区域选择一个或多个主词条与条数，系统将立即为您推演最优路径。",
+                "decision_tree": [],
+                "global_stats": global_stats,
+                "ceiling_analysis": ceiling_analysis,
+                "pieces_analysis": {},
+            }
 
         if global_stats["is_all_satisfied"]:
             return {
@@ -401,107 +730,151 @@ class OverloadOptimizer:
                 "action_name": "已完成全部目标",
                 "locks": [],
                 "unlocks": [],
+                "recommended_lock_map": {},
+                "recommended_lock_details": [],
+                "recommended_targets": [],
+                "piece_targets_details": {p: [] for p in PIECES},
+                "piece_potentials": piece_potentials,
                 "cost_per_roll": 0,
+                "key_cost_per_roll": 0,
+                "perm_module_lock_cost": 0,
                 "stage1_modules": 0.0,
                 "stage1_keys": 0,
                 "stage2_modules": 0.0,
                 "stage2_keys": 0,
                 "expected_modules": 0.0,
                 "expected_keys": 0,
-                "formula_modules": "0 + 0 = 0",
+                "total_remaining_modules": 0.0,
+                "total_remaining_keys": 0,
+                "formula_modules": "0.0 + 0.0 = 0.0",
                 "formula_keys": "0 + 0 = 0",
+                "lock_mode": self.lock_mode,
                 "strategy_mode": self.strategy_mode,
                 "rationale": "恭喜！您设定的所有装备词条目标均已全部达成，无需继续消耗模块与钥匙。",
                 "decision_tree": [],
                 "global_stats": global_stats,
                 "ceiling_analysis": ceiling_analysis,
-                "pieces_analysis": {}
+                "pieces_analysis": {},
             }
 
         piece_targets = self.allocate_targets_to_pieces()
-        pieces_analysis: Dict[str, Any] = {}
+        eff_targets_map, target_details_map, sec_needed_map = (
+            self.compute_effective_piece_targets(piece_targets, global_stats)
+        )
+        urgencies = self._get_attr_urgencies(global_stats)
+        sec_pool = self.secondary_attrs if self.is_secondary_enabled else []
 
-        # Evaluate each piece independently under its assigned target
+        pieces_analysis: Dict[str, Any] = {}
+        total_rem_mods = 0.0
+        total_rem_keys = 0
+
         for p in PIECES:
             gear = self.gear_set[p]
-            targets_for_p = piece_targets[p]
+            targets_for_p = eff_targets_map[p]
+            sec_needed_p = sec_needed_map[p]
+
             solver = SingleGearDPSolver(
                 targets_for_p,
                 lock_mode=self.lock_mode,
-                strategy_mode=self.strategy_mode
+                strategy_mode=self.strategy_mode,
+                secondary_pool=sec_pool,
+                secondary_needed=sec_needed_p,
+                secondary_min_tier=self.secondary_min_tier,
+                inventory_modules=self.inventory_modules,
+                inventory_keys=self.inventory_keys,
+                attr_urgencies=urgencies,
             )
             plan = solver.get_best_action_for_gear(gear)
-            
-            # Marginal gain: how many new target lines this piece can deliver
+
             curr_sat = solver.count_satisfied_targets(gear)
-            target_sat = len(targets_for_p)
+            target_sat = len(targets_for_p) + sec_needed_p
             needed_gain = max(0, target_sat - curr_sat)
 
-            # Compute weighted value gain for this piece under aggregate thresholds
             piece_val_gain = 0.0
             piece_weighted_val_gain = 0.0
-            for t_attr, min_t in targets_for_p.items():
-                t_val = TIER_VALUES.get(t_attr, [0.0] * 15)[min_t - 1]
-                curr_attr_val = sum(l.value for l in gear.lines if l.attribute == t_attr)
+            for td in target_details_map[p]:
+                if td["is_secondary"]:
+                    continue
+                t_attr = td["attr"]
+                t_val = td["min_value"]
+                curr_attr_val = td["current_value"]
                 glob_def = global_stats["sum_deficits"].get(t_attr, 0.0)
-                if glob_def > 0:
+                if glob_def > 0 and t_val > 0:
                     val_gap = min(glob_def, max(0.0, t_val - curr_attr_val))
                     attr_w = ATTRIBUTE_PRIORITIES.get(t_attr, 50) / 100.0
                     piece_val_gain += val_gap
                     piece_weighted_val_gain += val_gap * attr_w
 
-            if needed_gain == 0 and piece_weighted_val_gain > 0.1:
-                needed_gain = 1  # Still needs value upgrade via reset_attributes!
+            if needed_gain == 0 and piece_weighted_val_gain > 0.1 and plan["recommended_action"] != "none":
+                needed_gain = 1
 
-            eff_cost = plan["stage1_modules"] if plan["recommended_action"] == "change_effects" else plan["stage2_modules"]
-            # Weighted ROI: weighted percentage gain per module cost in ceiling mode, line count gain in speed mode
+            # Use 1-step discovery cost for ROI comparing empty vs partial pieces fairly
+            eff_cost = plan.get(
+                "next_milestone_modules",
+                plan["stage1_modules"]
+                if plan["recommended_action"] == "change_effects"
+                else plan["stage2_modules"],
+            )
             if self.strategy_mode == "ceiling" and piece_weighted_val_gain > 0:
                 roi = piece_weighted_val_gain / max(0.5, eff_cost)
             elif needed_gain > 0:
                 roi = needed_gain / max(0.5, eff_cost)
             else:
                 roi = 0.0
-            
+
+            if needed_gain > 0 and plan["recommended_action"] != "none":
+                total_rem_mods += plan["expected_modules"]
+                total_rem_keys += plan["expected_keys"]
+
             pieces_analysis[p] = {
                 "piece": p,
                 "piece_name": PIECE_NAMES_CN[p],
                 "assigned_targets": targets_for_p,
+                "target_details": target_details_map[p],
+                "potential": piece_potentials[p],
                 "currently_satisfied": curr_sat,
                 "needed_gain": needed_gain,
                 "piece_val_gain": round(piece_val_gain, 2),
                 "piece_weighted_val_gain": round(piece_weighted_val_gain, 2),
                 "plan": plan,
-                "roi": roi
+                "roi": roi,
             }
 
-        # Check if any piece still has fewer than 2 satisfied target attributes
         pieces_with_sub2_satisfied = [
-            p for p in PIECES
-            if pieces_analysis[p]["currently_satisfied"] < min(2, len(pieces_analysis[p]["assigned_targets"]))
+            p
+            for p in PIECES
+            if pieces_analysis[p]["currently_satisfied"]
+            < min(2, len(pieces_analysis[p]["assigned_targets"]))
         ]
 
-        # Select best piece:
-        # Prioritize piece with needed_gain > 0, highest marginal ROI, lowest variance
         best_p = None
         best_score = -9999.0
 
         for p in PIECES:
             analysis = pieces_analysis[p]
-            if analysis["needed_gain"] == 0:
+            if analysis["needed_gain"] == 0 or analysis["plan"]["recommended_action"] == "none":
                 continue
-            
+
             plan = analysis["plan"]
             gear = self.gear_set[p]
-            cost_per_roll = max(1, plan["cost_per_roll"])
 
-            present_target_count = sum(1 for l in gear.lines if l.attribute and l.attribute in self.target_counts)
-            is_blank_piece = (present_target_count == 0)
+            present_target_count = sum(
+                1
+                for l in gear.lines
+                if l.attribute and l.attribute in self.target_counts
+            )
+            is_blank_piece = present_target_count == 0
             blank_pieces_exist = any(
-                sum(1 for l in self.gear_set[other_p].lines if l.attribute and l.attribute in self.target_counts) == 0
-                for other_p in PIECES if other_p != p
+                sum(
+                    1
+                    for l in self.gear_set[other_p].lines
+                    if l.attribute and l.attribute in self.target_counts
+                )
+                == 0
+                for other_p in PIECES
+                if other_p != p
             )
 
-            # Check if this action would wash away a valid target attribute without locking it
             washes_away_target = False
             washes_away_satisfied_attr = False
             washes_away_secondary_attr = False
@@ -510,86 +883,86 @@ class OverloadOptimizer:
                     if line.attribute and line.attribute in self.target_counts:
                         if l_idx not in plan["lock_indices"]:
                             washes_away_target = True
-                            curr_tot = global_stats["total_sums"].get(line.attribute, 0.0)
-                            t_tot = global_stats["target_sums"].get(line.attribute, 0.0)
-                            if curr_tot >= t_tot - 1e-4:
+                            if global_stats["satisfied_by_sum"].get(line.attribute, False):
                                 washes_away_satisfied_attr = True
-                    elif line.attribute and self.is_secondary_enabled and line.attribute in self.secondary_attrs:
+                    elif (
+                        line.attribute
+                        and self.is_secondary_enabled
+                        and line.attribute in self.secondary_attrs
+                    ):
                         if line.tier >= self.secondary_min_tier and l_idx not in plan["lock_indices"]:
                             washes_away_secondary_attr = True
 
-            needed_primary_on_p = sum(1 for a in analysis["assigned_targets"] if a in self.target_counts and not any(l.attribute == a for l in gear.lines))
+            needed_primary_on_p = sum(
+                1
+                for a in analysis["assigned_targets"]
+                if a in self.target_counts
+                and not any(l.attribute == a for l in gear.lines)
+            )
 
             if self.strategy_mode == "speed":
-                # SPEED MODE: strictly minimal expected modules and keys
                 score = analysis["roi"] * 100.0
 
-                # 2-LOCK FISHING GATE:
                 is_two_lock_fishing = (
-                    plan["recommended_action"] == "change_effects" and
-                    len(plan["lock_indices"]) == 2 and
-                    2 not in plan["lock_indices"]  # slot 3 is the only open slot
+                    plan["recommended_action"] == "change_effects"
+                    and len(plan["lock_indices"]) == 2
+                    and 2 not in plan["lock_indices"]
                 )
                 if is_two_lock_fishing and len(pieces_with_sub2_satisfied) > 0:
-                    score -= 500.0  # Disqualify 2-lock fishing while other pieces have open slot 1/2!
+                    score -= 500.0
 
-                # Favor Reset Attributes when all attributes are present (zero risk of ruining stats)
                 if plan["recommended_action"] == "reset_attributes":
                     score += 35.0
 
-                # Slot 2 & Slot 3 rare attribute protection and 0-lock handling:
                 if 1 in plan["lock_indices"]:
                     score += 35.0
                 elif 2 in plan["lock_indices"]:
                     score += 50.0
 
-                # 1-lock slot 3 secondary preservation bonus
                 if 2 in plan["lock_indices"] and self.is_secondary_enabled:
                     if gear.lines[2].attribute in self.secondary_attrs:
                         score += 35.0
 
-                # Anti-crowding inversion: do not lock slot 2 secondary to force primary into 3-slot
-                if (1 in plan["lock_indices"] and
-                    gear.lines[1].attribute in self.secondary_attrs and
-                    2 not in plan["lock_indices"] and
-                    needed_primary_on_p > 0):
+                if (
+                    1 in plan["lock_indices"]
+                    and gear.lines[1].attribute in self.secondary_attrs
+                    and 2 not in plan["lock_indices"]
+                    and needed_primary_on_p > 0
+                ):
                     score -= 250.0
 
-                # Favor blank pieces (0 target attributes present): washing blank pieces has 0 risk
                 if is_blank_piece:
                     score += 80.0
                 elif plan["recommended_action"] == "change_effects" and len(plan["lock_indices"]) == 0:
                     score += 10.0
 
             else:
-                # CEILING MODE: Position-Optimal (Slot 3 > Slot 2 > Slot 1) and Attribute Priority (优越 >> 攻击 > 装弹)
+                # Ceiling mode
                 score = analysis["roi"] * 50.0
 
-                # Prioritize locking high priority stats on rare slots
                 if 2 in plan["lock_indices"]:
-                    score += 80.0  # Big reward for locking Slot 3
+                    score += 80.0
                 if 1 in plan["lock_indices"]:
-                    score += 45.0  # Reward for locking Slot 2
-
-                # Penalize locking Slot 1 if Slot 3 is empty
+                    score += 45.0
                 if 0 in plan["lock_indices"] and 2 not in plan["lock_indices"]:
                     score -= 60.0
 
-                # Check piece's target attributes deficit for top priority stats (elemental_damage)
-                if "elemental_damage" in analysis["assigned_targets"] and not any(l.attribute == "elemental_damage" for l in gear.lines):
-                    score += 40.0  # Urgently need elemental damage on this piece!
-                elif "atk" in analysis["assigned_targets"] and not any(l.attribute == "atk" for l in gear.lines):
+                if "elemental_damage" in analysis["assigned_targets"] and not any(
+                    l.attribute == "elemental_damage" for l in gear.lines
+                ):
+                    score += 40.0
+                elif "atk" in analysis["assigned_targets"] and not any(
+                    l.attribute == "atk" for l in gear.lines
+                ):
                     score += 20.0
 
-                # Blank piece priority in ceiling mode as well
                 if is_blank_piece:
                     score += 60.0
 
-                # Disqualify 2-lock fishing on slot 3 while other pieces have open slot 1/2
                 is_two_lock_fishing = (
-                    plan["recommended_action"] == "change_effects" and
-                    len(plan["lock_indices"]) == 2 and
-                    2 not in plan["lock_indices"]
+                    plan["recommended_action"] == "change_effects"
+                    and len(plan["lock_indices"]) == 2
+                    and 2 not in plan["lock_indices"]
                 )
                 if is_two_lock_fishing and len(pieces_with_sub2_satisfied) > 0:
                     score -= 600.0
@@ -597,16 +970,10 @@ class OverloadOptimizer:
                 if plan["recommended_action"] == "reset_attributes":
                     score += 40.0
 
-            # Universal safety penalties:
-            # 1. Never wash away an attribute that has already achieved graduation globally
             if washes_away_satisfied_attr:
                 score -= 1000.0
-
-            # 2. Never wash away an existing target attribute when a completely blank piece exists
             if washes_away_target and blank_pieces_exist:
                 score -= 500.0
-
-            # 3. Protect existing valuable secondary attributes from being washed away if blank pieces exist
             if washes_away_secondary_attr and blank_pieces_exist:
                 score -= 300.0
 
@@ -615,94 +982,125 @@ class OverloadOptimizer:
                 best_p = p
 
         if not best_p:
-            # Fallback to first unsatisfied piece
             for p in PIECES:
                 if pieces_analysis[p]["needed_gain"] > 0:
                     best_p = p
                     break
+            if not best_p:
+                best_p = PIECES[0]
 
         best_analysis = pieces_analysis[best_p]
         best_plan = best_analysis["plan"]
         chosen_gear = self.gear_set[best_p]
 
-        # Calculate exact lock & unlock recommendations
         recommended_locks = list(best_plan["lock_indices"])
-        # Ensure any existing permanent module locks are kept in recommended_locks
+        lock_types_raw = dict(best_plan.get("lock_types", {}))
+        lock_details_raw = dict(best_plan.get("lock_details", {}))
+
+        # Safeguard: ensure any permanently module-locked slot stays recommended as 'module'
         for idx, line in enumerate(chosen_gear.lines):
-            if line.lock_type == "module" and idx not in recommended_locks:
-                recommended_locks.append(idx)
+            if line.lock_type == "module":
+                if idx not in recommended_locks:
+                    recommended_locks.append(idx)
+                lock_types_raw[idx] = "module"
+                if idx not in lock_details_raw:
+                    lock_details_raw[idx] = {
+                        "lock_type": "module",
+                        "existing_perm": True,
+                        "lock_pos": len(recommended_locks),
+                        "perm_module_fee": 0,
+                        "key_per_roll": 0,
+                        "n_hold": 0.0,
+                        "reason": "已有🔷永久锁 (0新增成本)",
+                    }
         recommended_locks.sort()
 
-        recommended_unlocks = []
-        for idx, line in enumerate(chosen_gear.lines):
-            if idx not in recommended_locks and line.is_locked:
-                # Permanent module locks (🔷) must NEVER be recommended to unlock!
-                if line.lock_type != "module":
-                    recommended_unlocks.append(idx)
+        recommended_unlocks = [
+            idx
+            for idx, line in enumerate(chosen_gear.lines)
+            if idx not in recommended_locks
+            and line.is_locked
+            and line.lock_type != "module"
+        ]
 
-        # Action display details
-        action_name = "【变更效果】(Change Effects)" if best_plan["recommended_action"] == "change_effects" else "【重新设置数值】(Reset Attributes)"
+        # Build clean serializable lock map & lock details list for UI
+        recommended_lock_map: Dict[str, str] = {
+            str(idx): lock_types_raw.get(idx, "key") for idx in recommended_locks
+        }
+        recommended_lock_details: List[Dict[str, Any]] = []
+        for idx in recommended_locks:
+            line = chosen_gear.lines[idx]
+            info = lock_details_raw.get(idx, {})
+            attr_short = ATTRIBUTE_SHORT_CN.get(line.attribute, line.attribute or "空槽")
+            recommended_lock_details.append(
+                {
+                    "slot": idx,
+                    "attr": line.attribute,
+                    "attr_short": attr_short,
+                    "tier": line.tier,
+                    "lock_type": info.get("lock_type", "key"),
+                    "existing_perm": info.get("existing_perm", False),
+                    "perm_module_fee": info.get("perm_module_fee", 0),
+                    "key_per_roll": info.get("key_per_roll", 0),
+                    "n_hold": info.get("n_hold", 0.0),
+                    "reason": info.get("reason", ""),
+                }
+            )
+
+        action_name = (
+            "【变更效果】(Change Effects)"
+            if best_plan["recommended_action"] == "change_effects"
+            else "【重新设置数值】(Reset Attributes)"
+        )
         cost_per_roll = best_plan["cost_per_roll"]
+        key_cost_per_roll = best_plan.get("key_cost_per_roll", 0)
+        module_perm_fee = best_plan.get("perm_module_lock_cost", 0)
 
-        # Calculate alternative costs for both modes
-        num_locks = len(recommended_locks)
-        key_cost_per_roll = 0
-        if num_locks == 1:
-            key_cost_per_roll = CUSTOM_LOCK_KEY_COST[1]
-        elif num_locks >= 2:
-            key_cost_per_roll = CUSTOM_LOCK_KEY_COST[1] + CUSTOM_LOCK_KEY_COST[2]
-
-        module_perm_fee = 0
-        if num_locks == 1:
-            module_perm_fee = CUSTOM_MODULE_PERM_LOCK_COST[1]
-        elif num_locks >= 2:
-            module_perm_fee = CUSTOM_MODULE_PERM_LOCK_COST[1] + CUSTOM_MODULE_PERM_LOCK_COST[2]
-
-        # Generate concise, high-signal rationale
-        target_names_str = "、".join([ATTRIBUTE_SHORT_CN.get(k, k) for k in best_analysis["assigned_targets"].keys()])
+        # Build concise high-signal rationale (without redundant "承载目标 [...]" duplicate line)
         mode_title = "🚀 **速成达标**" if self.strategy_mode == "speed" else "👑 **极限上限**"
+        action_short = "变更效果" if best_plan["recommended_action"] == "change_effects" else "重设数值"
         rationale_lines = [
-            f"{mode_title}：【{PIECE_NAMES_CN[best_p]}】承载目标 [{target_names_str}]。"
+            f"{mode_title}：当前最推荐洗练【{PIECE_NAMES_CN[best_p]}】执行 **{action_short}**。"
         ]
 
         if global_stats.get("is_primary_satisfied", False) and not global_stats.get("is_all_satisfied", False):
             rationale_lines.append(
-                f"✨ **副词条补充阶段**：全部主词条已达成！当前正在为【{PIECE_NAMES_CN[best_p]}】补充圈选副词条以冲刺 12 词条满配。"
+                f"✨ **副词条补充阶段**：主词条总和已全部达成！正在为【{PIECE_NAMES_CN[best_p]}】补充副词条冲刺 12 词条。"
             )
-
 
         if best_plan["recommended_action"] == "reset_attributes":
             rationale_lines.append(
-                f"✨ **策略建议**：词条种类已集齐，直接【重新设置数值】冲高阶（新机制不重阶，无洗掉词条风险）。"
+                "🎯 **直接洗数值**：该件目标词条已齐，重设数值不重阶且无洗掉词条风险。"
             )
+            if recommended_lock_details:
+                lock_descs = []
+                for ld in recommended_lock_details:
+                    icon = "🔷模块锁" if ld["lock_type"] == "module" else "🔑钥匙锁"
+                    lock_descs.append(f"{ld['slot']+1}槽 {ld['attr_short']}T{ld['tier']} ➔ {icon} ({ld['reason']})")
+                rationale_lines.append("🔒 **EV 混锁建议**：" + "；".join(lock_descs) + "。")
         else:
-            if num_locks > 0:
-                locked_names = [f"第{i+1}栏 ({ATTRIBUTE_SHORT_CN.get(chosen_gear.lines[i].attribute, '')} T{chosen_gear.lines[i].tier})" for i in recommended_locks]
-                rationale_lines.append(
-                    f"🔒 **锁定方案**：锁定 {', '.join(locked_names)}，洗剩余栏位成本最低。"
-                )
-                if 1 in recommended_locks and 0 not in recommended_locks:
-                    slot2_attr = ATTRIBUTE_SHORT_CN.get(chosen_gear.lines[1].attribute, '')
-                    slot2_t = chosen_gear.lines[1].tier
-                    rationale_lines.append(
-                        f"💎 **保留2槽锁洗1槽**：第 2 栏【{slot2_attr} T{slot2_t}】出现率仅 50% 极其珍贵，果断锁定保护！利用 1 槽 100% 天然必出特性，以 2 模块/抽超低成本定向洗出 1 槽目标词条。"
-                    )
+            if recommended_lock_details:
+                lock_descs = []
+                for ld in recommended_lock_details:
+                    icon = "🔷模块锁" if ld["lock_type"] == "module" else "🔑钥匙锁"
+                    lock_descs.append(f"{ld['slot']+1}槽 {ld['attr_short']}T{ld['tier']} ➔ {icon} ({ld['reason']})")
+                rationale_lines.append("🔒 **智能锁位分配**：" + "；".join(lock_descs) + "。")
             else:
                 rationale_lines.append(
-                    f"⚡ **洗练建议**：保持 **0 锁直接洗**（每次 1 模块），优先出 2/3 槽目标词条。"
+                    "⚡ **0 锁直接洗**：仅 1 石/抽，利用 2/3 槽稀缺位置出高价值词条再锁。"
                 )
-
-                # Explaining Slot 1 consensus lock rule if Slot 1 has target attribute < 12
-                if (chosen_gear.lines[0].attribute in best_analysis["assigned_targets"] and
-                    chosen_gear.lines[0].tier < 12):
-                    slot1_attr_name = ATTRIBUTE_SHORT_CN.get(chosen_gear.lines[0].attribute, '')
-                    slot1_tier = chosen_gear.lines[0].tier
+                if (
+                    chosen_gear.lines[0].attribute in best_analysis["assigned_targets"]
+                    and chosen_gear.lines[0].tier < 12
+                ):
+                    s1_attr = ATTRIBUTE_SHORT_CN.get(chosen_gear.lines[0].attribute, "")
+                    s1_t = chosen_gear.lines[0].tier
                     rationale_lines.append(
-                        f"💡 **1 槽暂不锁**：当前 1 槽【{slot1_attr_name} T{slot1_tier}】为白字。1 槽天然必出，白字不值得锁；留 0 锁抽后槽，并保留未来冲击 T12+ 蓝黑极品空间。"
+                        f"💡 **1 槽白字不锁**：1 槽【{s1_attr} T{s1_t}】100% 必出，白字不值得浪费锁资源。"
                     )
 
-        # Cost breakdown explanation: x + y = z
-        if self.lock_mode == "key" and best_plan["expected_keys"] > 0:
+        # Preserve required breakdown keywords for tests & transparency
+        if best_plan["expected_keys"] > 0:
             rationale_lines.append(
                 f"📊 **花费拆解**：洗词条阶段 **~{best_plan['stage1_modules']} 颗石头** ({best_plan['stage1_keys']} 把钥匙) + 单独洗数值阶段 **~{best_plan['stage2_modules']} 颗石头** ({best_plan['stage2_keys']} 把钥匙) = 总计 **~{best_plan['expected_modules']} 颗石头** ({best_plan['expected_keys']} 把钥匙)。"
             )
@@ -711,26 +1109,13 @@ class OverloadOptimizer:
                 f"📊 **花费拆解**：洗词条阶段 **~{best_plan['stage1_modules']} 颗石头** + 单独洗数值阶段 **~{best_plan['stage2_modules']} 颗石头** = 总计 **~{best_plan['expected_modules']} 颗石头**。"
             )
 
-        # Aggregate progress indicator in rationale
-        progress_items = []
-        for attr, t_sum in global_stats["target_sums"].items():
-            c_sum = global_stats["total_sums"].get(attr, 0.0)
-            attr_name = ATTRIBUTE_SHORT_CN.get(attr, attr)
-            if c_sum >= t_sum - 1e-4:
-                progress_items.append(f"{attr_name} {c_sum:.2f}% (≥{t_sum:.2f}% ✓达标)")
-            else:
-                progress_items.append(f"{attr_name} {c_sum:.2f}%/{t_sum:.2f}% (缺{t_sum - c_sum:.2f}%)")
-        if progress_items:
-            rationale_lines.append(f"🎯 **综合数值进度**：{'，'.join(progress_items)}。")
-
-        # Strategic advice specific to Ceiling Mode
-        if self.strategy_mode == "ceiling":
-            rationale_lines.append(
-                f"👑 **上限导向**：核心词条后置（2/3 槽锁死），1 槽保留 100% 必出特性用于后续冲极品黑字。"
-            )
-
-        # Build If-Then Decision Tree for next roll outcome
-        decision_tree = self._build_decision_tree(best_p, chosen_gear, best_plan, best_analysis["assigned_targets"])
+        decision_tree = self._build_decision_tree(
+            best_p,
+            chosen_gear,
+            best_plan,
+            best_analysis["target_details"],
+            recommended_locks,
+        )
 
         return {
             "status": "ready",
@@ -740,6 +1125,11 @@ class OverloadOptimizer:
             "action_name": action_name,
             "locks": recommended_locks,
             "unlocks": recommended_unlocks,
+            "recommended_lock_map": recommended_lock_map,
+            "recommended_lock_details": recommended_lock_details,
+            "recommended_targets": best_analysis["target_details"],
+            "piece_targets_details": target_details_map,
+            "piece_potentials": piece_potentials,
             "cost_per_roll": cost_per_roll,
             "key_cost_per_roll": key_cost_per_roll,
             "perm_module_lock_cost": module_perm_fee,
@@ -749,6 +1139,8 @@ class OverloadOptimizer:
             "stage2_keys": best_plan["stage2_keys"],
             "expected_modules": best_plan["expected_modules"],
             "expected_keys": best_plan["expected_keys"],
+            "total_remaining_modules": round(total_rem_mods, 1),
+            "total_remaining_keys": int(round(total_rem_keys)),
             "formula_modules": best_plan["formula_modules"],
             "formula_keys": best_plan["formula_keys"],
             "lock_mode": self.lock_mode,
@@ -757,56 +1149,124 @@ class OverloadOptimizer:
             "decision_tree": decision_tree,
             "global_stats": global_stats,
             "ceiling_analysis": ceiling_analysis,
-            "pieces_analysis": pieces_analysis
+            "pieces_analysis": pieces_analysis,
         }
-
 
     def _build_decision_tree(
         self,
         piece: str,
         gear: GearState,
         plan: Dict[str, Any],
-        assigned_targets: Dict[str, int]
+        target_details: List[Dict[str, Any]],
+        recommended_locks: List[int],
     ) -> List[Dict[str, str]]:
-        """Generates pragmatic If-Then branches for player's immediate next roll."""
-        tree = []
-        target_keys = list(assigned_targets.keys())
+        """Generates compact 3-row dynamic If-Then branches referencing dynamic remaining thresholds."""
+        tree: List[Dict[str, str]] = []
 
         if plan["recommended_action"] == "reset_attributes":
-            tree.append({
-                "condition": "若数值阶级跃迁至期望标准 (T12+ 蓝黑字)",
-                "action": "果断【应用新数值】，该部位正式达标。",
-                "type": "success"
-            })
-            tree.append({
-                "condition": "若新数值未达标",
-                "action": "选择【维持原数值】，继续重设数值。",
-                "type": "retry"
-            })
+            unmet_td = [td for td in target_details if td["status"] != "satisfied"]
+            if unmet_td:
+                req_strs = [
+                    f"{td['attr_short']} ≥{td['min_value']:.1f}% (T{td['min_tier']}+)"
+                    if td["is_reduced_by_sum"]
+                    else f"{td['attr_short']} T{td['min_tier']}+"
+                    for td in unmet_td[:2]
+                ]
+                cond_hit = f"若洗出 {' / '.join(req_strs)}"
+            else:
+                cond_hit = "若待提阶词条跃迁至达标线"
+
+            tree.append(
+                {
+                    "tag": "达标",
+                    "condition": cond_hit,
+                    "action": "【应用新数值】，达标位转锁/毕业",
+                    "type": "success",
+                }
+            )
+            tree.append(
+                {
+                    "tag": "小涨",
+                    "condition": "若主力槽升阶但未满当前线",
+                    "action": "应用保底不重阶阶位再续洗",
+                    "type": "pivot",
+                }
+            )
+            tree.append(
+                {
+                    "tag": "未升",
+                    "condition": "若总阶降低或无效持平",
+                    "action": "【维持原数值】绝不覆盖",
+                    "type": "retry",
+                }
+            )
         else:
-            # Change effects branches
-            missing_attrs = [
-                a for a in target_keys
-                if not any(l.attribute == a for l in gear.lines)
-            ]
-            if missing_attrs:
-                sample_attr_name = ATTRIBUTE_SHORT_CN.get(missing_attrs[0], missing_attrs[0])
-                tree.append({
-                    "condition": f"若下一抽洗出目标词条【{sample_attr_name}】",
-                    "action": "选择【应用新效果】并转锁，继续洗其余空位。",
-                    "type": "success"
-                })
+            missing_td = [td for td in target_details if td["status"] == "missing"]
+            pri_missing = [td for td in missing_td if not td["is_secondary"]]
+            open_slot_cnt = 3 - len(recommended_locks)
 
-            tree.append({
-                "condition": "若出现其他目标词条（如攻击/装弹等）",
-                "action": "保留并根据全局 4 件套缺口评估是否转洗其他部位。",
-                "type": "pivot"
-            })
+            if pri_missing:
+                m0 = pri_missing[0]
+                req_suffix = (
+                    f" (需≥{m0['min_value']:.1f}%/T{m0['min_tier']}+)"
+                    if m0["is_reduced_by_sum"]
+                    else ""
+                )
+                other_names = "、".join(td["attr_short"] for td in pri_missing[:2])
+                if open_slot_cnt <= 1:
+                    tree.append(
+                        {
+                            "tag": "命中",
+                            "condition": f"若空位洗出 {other_names}{req_suffix}",
+                            "action": "【应用新效果】，视阶决定毕业或微调",
+                            "type": "success",
+                        }
+                    )
+                else:
+                    tree.append(
+                        {
+                            "tag": "命中",
+                            "condition": f"若 2/3 槽洗出 {other_names}{req_suffix}",
+                            "action": "【应用并转锁】稀有后槽，续洗余位",
+                            "type": "success",
+                        }
+                    )
+            else:
+                tree.append(
+                    {
+                        "tag": "命中",
+                        "condition": "若 2/3 槽出现候选副词条",
+                        "action": "【应用并锁后槽】补齐 12 词条",
+                        "type": "success",
+                    }
+                )
 
-            tree.append({
-                "condition": "若全为无效词条或空槽",
-                "action": "选择【维持原效果】，继续洗练。",
-                "type": "retry"
-            })
+            if 0 not in recommended_locks and pri_missing:
+                tree.append(
+                    {
+                        "tag": "1槽",
+                        "condition": f"若仅 1 槽出 {pri_missing[0]['attr_short']} 白字 (<T12)",
+                        "action": "留待收尾再取或 T12+ 再锁，防锁死 1 槽",
+                        "type": "pivot",
+                    }
+                )
+            else:
+                tree.append(
+                    {
+                        "tag": "副池",
+                        "condition": "若后槽出现暴击/暴伤等通用强词条",
+                        "action": "视本件锁位富余与否决定转洗他件",
+                        "type": "pivot",
+                    }
+                )
 
-        return tree
+            tree.append(
+                {
+                    "tag": "未中",
+                    "condition": "若全为无关杂词条或少于现有有效条数",
+                    "action": "【维持原效果】不退步，继续洗",
+                    "type": "retry",
+                }
+            )
+
+        return tree[:3]

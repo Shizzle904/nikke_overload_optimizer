@@ -179,6 +179,151 @@
   }
 
   // =========================================================================
+  // v3 Potential Score & Smart EV Hybrid Lock Constants / Helpers
+  // =========================================================================
+
+  const SLOT_POTENTIAL_WEIGHTS = [1.00, 1.85, 3.20];
+  const BASE_PRIMARY_POTENTIAL = 72.0;
+  const SECONDARY_POOL_POTENTIAL = 28.0;
+  const REAR_DUAL_SYNERGY_BONUS = 25.0;
+  const DEFAULT_KEY_PER_MODULE_RATE = 30.0;
+
+  function min_tier_for_value(attr_key, min_value) {
+    if (min_value <= 0) return 1;
+    if (!attr_key || !TIER_VALUES[attr_key]) return 11;
+    const tiers = TIER_VALUES[attr_key];
+    for (let idx = 0; idx < tiers.length; idx++) {
+      if (tiers[idx] >= min_value - 1e-6) return idx + 1;
+    }
+    return 15;
+  }
+
+  function get_potential_grade(score) {
+    if (score >= 680) return ["SSS", "sss"];
+    if (score >= 500) return ["S", "s"];
+    if (score >= 340) return ["A", "a"];
+    if (score >= 180) return ["B", "b"];
+    return ["C", "c"];
+  }
+
+  function compute_slot_potential_score(
+    slot_idx,
+    attr_key,
+    tier,
+    primary_targets = null,
+    secondary_pool = null,
+    min_tier = 11,
+    urgency = 1.0
+  ) {
+    if (!attr_key || !(attr_key in ATTRIBUTE_WEIGHTS)) {
+      return {
+        score: 0.0,
+        is_primary: false,
+        is_secondary: false,
+        inversion_penalty: false,
+        tier_mult: 0.0
+      };
+    }
+
+    const primary_set = new Set(primary_targets || []);
+    const secondary_set = new Set(secondary_pool || []);
+    const is_primary = primary_set.has(attr_key);
+    const is_secondary = !is_primary && secondary_set.has(attr_key);
+
+    if (!is_primary && !is_secondary) {
+      return {
+        score: 0.0,
+        is_primary: false,
+        is_secondary: false,
+        inversion_penalty: false,
+        tier_mult: 0.0
+      };
+    }
+
+    const w_slot = (slot_idx >= 0 && slot_idx < SLOT_POTENTIAL_WEIGHTS.length)
+      ? SLOT_POTENTIAL_WEIGHTS[slot_idx]
+      : 1.0;
+
+    let p_attr;
+    if (is_primary) {
+      const base_prio = ATTRIBUTE_PRIORITIES[attr_key] ?? 10;
+      p_attr = Math.max(base_prio, BASE_PRIMARY_POTENTIAL);
+      if ((ATTRIBUTE_WEIGHTS[attr_key] ?? 12) === 10) {
+        p_attr *= 1.08;
+      }
+    } else {
+      p_attr = SECONDARY_POOL_POTENTIAL;
+    }
+
+    const t = Math.max(1, Math.min(15, parseInt(tier || 1, 10) || 1));
+    const t_min = Math.max(1, Math.min(15, parseInt(min_tier || 11, 10) || 11));
+    let inversion_penalty = false;
+    let m_tier;
+
+    if (t >= 15) m_tier = 1.65;
+    else if (t === 14) m_tier = 1.45;
+    else if (t === 13) m_tier = 1.32;
+    else if (t === 12) m_tier = 1.20;
+    else if (t >= t_min) m_tier = 1.00 + 0.02 * (t - t_min);
+    else {
+      m_tier = 0.78 + 0.02 * t;
+      if (slot_idx === 0) {
+        m_tier *= 0.35;
+        inversion_penalty = true;
+      }
+    }
+
+    const score = w_slot * p_attr * Math.max(0.5, Number(urgency) || 1.0) * m_tier;
+    return {
+      score: Math.round(score * 100) / 100,
+      is_primary,
+      is_secondary,
+      inversion_penalty,
+      tier_mult: Math.round(m_tier * 1000) / 1000
+    };
+  }
+
+  function compute_effective_exchange_rate(
+    inventory_modules = null,
+    inventory_keys = null,
+    expected_rolls = 0.0
+  ) {
+    let rate = DEFAULT_KEY_PER_MODULE_RATE;
+    if (inventory_modules === null || inventory_modules === undefined || inventory_keys === null || inventory_keys === undefined) {
+      return rate;
+    }
+    const inv_m = Math.max(0, parseInt(inventory_modules, 10) || 0);
+    const inv_k = Math.max(0, parseInt(inventory_keys, 10) || 0);
+    if (inv_m === 0 && inv_k === 0) return rate;
+
+    const half_expected_keys = Math.max(60.0, expected_rolls * 15.0);
+    if (inv_k < 60 || (expected_rolls > 0 && inv_k < half_expected_keys && inv_m >= 5)) {
+      const scarcity = 1.0 - Math.min(1.0, inv_k / 60.0);
+      rate = Math.max(18.0, DEFAULT_KEY_PER_MODULE_RATE - 12.0 * scarcity);
+    } else if (inv_m < 15 && inv_k >= 200) {
+      const mod_scarcity = 1.0 - Math.min(1.0, inv_m / 15.0);
+      rate = Math.min(48.0, DEFAULT_KEY_PER_MODULE_RATE + 18.0 * mod_scarcity);
+    }
+    return Math.round(rate * 100) / 100;
+  }
+
+  function compute_erlang_cdf(available, expected_mean, steps_shape = 2.0) {
+    if (expected_mean <= 0) return 1.0;
+    if (available <= 0) return 0.0;
+    const k = Math.max(1, Math.min(12, Math.round(steps_shape)));
+    const x = (k * Number(available)) / Number(expected_mean);
+    if (x >= 500.0) return 0.999;
+    let term = 1.0;
+    let tail_sum = 1.0;
+    for (let j = 1; j < k; j++) {
+      term *= x / j;
+      tail_sum += term;
+    }
+    const cdf = 1.0 - Math.exp(-x) * tail_sum;
+    return Math.round(Math.max(0.01, Math.min(0.999, cdf)) * 10000) / 10000;
+  }
+
+  // =========================================================================
   // 2. Preset Target Templates (from core/templates.py)
   // =========================================================================
 
@@ -507,81 +652,113 @@
   // 4. Markov Decision Process (MDP) Solver (from core/mdp_solver.py)
   // =========================================================================
 
+  function _prob_miss_grouped_draws(rem_draws, group_counts, cur_total) {
+    if (rem_draws <= 0) return 1.0;
+    if (cur_total <= 0) return 0.0;
+
+    let prob = 0.0;
+    for (let idx = 0; idx < group_counts.length; idx++) {
+      const [w, cnt] = group_counts[idx];
+      if (cnt <= 0) continue;
+      const group_w = w * cnt;
+      const draw_prob = group_w / cur_total;
+      const next_groups = group_counts.map((item, j) => (j === idx ? [item[0], item[1] - 1] : item));
+      prob += draw_prob * _prob_miss_grouped_draws(rem_draws - 1, next_groups, cur_total - w);
+    }
+    return prob;
+  }
+
   function compute_prob_hitting_any_target(needed_attrs, target_slots, excluded_attrs) {
-    if (!needed_attrs || needed_attrs.size === 0 || !target_slots || target_slots.length === 0) {
+    const needSet = needed_attrs instanceof Set ? needed_attrs : new Set(needed_attrs || []);
+    const exclSet = excluded_attrs instanceof Set ? excluded_attrs : new Set(excluded_attrs || []);
+    if (needSet.size === 0 || !target_slots || target_slots.length === 0) {
       return 0.0;
     }
 
     const avail_weights = {};
+    let total_pool_weight = 0;
     for (const [a, w] of Object.entries(ATTRIBUTE_WEIGHTS)) {
-      if (!excluded_attrs.has(a)) {
+      if (!exclSet.has(a)) {
         avail_weights[a] = w;
+        total_pool_weight += w;
       }
     }
-    const total_pool_weight = Object.values(avail_weights).reduce((a, b) => a + b, 0);
     if (total_pool_weight === 0) return 0.0;
 
     let target_total_weight = 0;
-    for (const a of needed_attrs) {
+    for (const a of needSet) {
       target_total_weight += avail_weights[a] || 0;
     }
     if (target_total_weight === 0) return 0.0;
 
+    const weight_counts = new Map();
+    for (const [a, w] of Object.entries(avail_weights)) {
+      if (!needSet.has(a)) {
+        weight_counts.set(w, (weight_counts.get(w) || 0) + 1);
+      }
+    }
+    const non_target_groups = Array.from(weight_counts.entries()).sort((a, b) => a[0] - b[0]);
+
     const num_slots = target_slots.length;
     let total_prob = 0.0;
 
-    for (let mask = 0; mask < (1 << num_slots); mask++) {
+    for (let mask = 1; mask < (1 << num_slots); mask++) {
       const active_slots = [];
-      for (let i = 0; i < num_slots; i++) {
-        if (mask & (1 << i)) {
-          active_slots.push(target_slots[i]);
-        }
-      }
-      if (active_slots.length === 0) continue;
-
       let cfg_prob = 1.0;
       for (let i = 0; i < num_slots; i++) {
         const slot_idx = target_slots[i];
         const p_s = SLOT_CHANCES[slot_idx];
         if (mask & (1 << i)) {
+          active_slots.push(slot_idx);
           cfg_prob *= p_s;
         } else {
           cfg_prob *= (1.0 - p_s);
         }
       }
-
       const k = active_slots.length;
-      let p_miss = 1.0;
-      let cur_pool = total_pool_weight;
-      let cur_non_target = total_pool_weight - target_total_weight;
-      const total_non_target_count = Object.keys(avail_weights).length - needed_attrs.size;
-
-      for (let step = 0; step < k; step++) {
-        if (cur_pool <= 0 || cur_non_target <= 0) {
-          p_miss = 0.0;
-          break;
-        }
-        const p_draw_non_target = cur_non_target / cur_pool;
-        p_miss *= p_draw_non_target;
-        const remaining_items = Math.max(1, total_non_target_count - step);
-        const avg_non_target_weight = cur_non_target / remaining_items;
-        cur_pool -= avg_non_target_weight;
-        cur_non_target -= avg_non_target_weight;
-      }
-
-      const p_hit_in_cfg = 1.0 - p_miss;
-      total_prob += cfg_prob * p_hit_in_cfg;
+      const p_miss = _prob_miss_grouped_draws(k, non_target_groups, total_pool_weight);
+      total_prob += cfg_prob * (1.0 - p_miss);
     }
 
     return total_prob;
   }
 
   class SingleGearDPSolver {
-    constructor(target_attrs, lock_mode = "key", strategy_mode = "speed") {
-      this.target_attrs = target_attrs; // { elemental_damage: 11, max_ammo: 11 }
-      this.target_keys = Object.keys(target_attrs);
-      this.lock_mode = lock_mode;
-      this.strategy_mode = strategy_mode;
+    constructor(
+      target_attrs,
+      lock_mode = "smart",
+      strategy_mode = "speed",
+      secondary_pool = null,
+      secondary_needed = 0,
+      secondary_min_tier = 11,
+      inventory_modules = null,
+      inventory_keys = null,
+      attr_urgencies = null
+    ) {
+      this.target_attrs = Object.assign({}, target_attrs || {});
+      this.target_keys = Object.keys(this.target_attrs);
+      this.lock_mode = lock_mode || "smart";
+      this.strategy_mode = strategy_mode || "speed";
+      this.secondary_pool = (secondary_pool || []).filter(a => !(a in this.target_attrs));
+      this.secondary_needed = Math.max(0, parseInt(secondary_needed, 10) || 0);
+      this.secondary_min_tier = Math.max(1, Math.min(15, parseInt(secondary_min_tier, 10) || 11));
+      this.inventory_modules = inventory_modules;
+      this.inventory_keys = inventory_keys;
+      this.attr_urgencies = Object.assign({}, attr_urgencies || {});
+    }
+
+    _present_secondary_hits(gear, require_tier = false) {
+      if (this.secondary_needed <= 0 || this.secondary_pool.length === 0) return 0;
+      const secSet = new Set(this.secondary_pool);
+      let count = 0;
+      for (const line of gear.lines) {
+        if (line.attribute && secSet.has(line.attribute) && !(line.attribute in this.target_attrs)) {
+          if (!require_tier || line.tier >= this.secondary_min_tier) {
+            count += 1;
+          }
+        }
+      }
+      return Math.min(this.secondary_needed, count);
     }
 
     is_target_satisfied(gear) {
@@ -590,116 +767,688 @@
       for (const line of gear.lines) {
         if (line.attribute && line.attribute in present_sat) {
           const min_t = this.target_attrs[line.attribute];
-          if (line.tier >= min_t) {
-            present_sat[line.attribute] = true;
-          }
+          if (line.tier >= min_t) present_sat[line.attribute] = true;
         }
       }
-      return Object.values(present_sat).every(Boolean);
+      if (!Object.values(present_sat).every(Boolean)) return false;
+      if (this.secondary_needed > 0) {
+        if (this._present_secondary_hits(gear, true) < this.secondary_needed) return false;
+      }
+      return true;
     }
 
     are_attributes_present(gear) {
       const present_attrs = new Set(gear.lines.filter(l => l.attribute).map(l => l.attribute));
-      return this.target_keys.every(k => present_attrs.has(k));
+      for (const k of this.target_keys) {
+        if (!present_attrs.has(k)) return false;
+      }
+      if (this.secondary_needed > 0) {
+        if (this._present_secondary_hits(gear, false) < this.secondary_needed) return false;
+      }
+      return true;
     }
 
     count_satisfied_targets(gear) {
       let count = 0;
       for (const [attr, min_t] of Object.entries(this.target_attrs)) {
-        for (const line of gear.lines) {
-          if (line.attribute === attr && line.tier >= min_t) {
-            count++;
-            break;
-          }
-        }
+        if (gear.lines.some(l => l.attribute === attr && l.tier >= min_t)) count += 1;
       }
+      count += this._present_secondary_hits(gear, true);
       return count;
     }
 
     count_present_target_attributes(gear) {
       let count = 0;
       for (const attr of this.target_keys) {
-        for (const line of gear.lines) {
-          if (line.attribute === attr) {
-            count++;
-            break;
-          }
-        }
+        if (gear.lines.some(l => l.attribute === attr)) count += 1;
       }
+      count += this._present_secondary_hits(gear, false);
       return count;
     }
 
-    evaluate_lock_candidate_cost(gear, lock_indices_set, action_type) {
-      const num_locks = lock_indices_set.size;
+    _slot_potential(slot_idx, line) {
+      const attr = line.attribute;
+      let min_t = 11;
+      if (attr && attr in this.target_attrs) min_t = this.target_attrs[attr];
+      else if (attr && this.secondary_pool.includes(attr)) min_t = this.secondary_min_tier;
+      const urgency = (attr && attr in this.attr_urgencies) ? this.attr_urgencies[attr] : 1.0;
+      return compute_slot_potential_score(
+        slot_idx,
+        attr,
+        line.tier,
+        this.target_keys,
+        this.secondary_pool,
+        min_t,
+        urgency
+      );
+    }
+
+    _rank_keeper_lines(gear, action_type) {
+      const presentAttrs = new Set(gear.lines.filter(l => l.attribute).map(l => l.attribute));
+      const missingPrimaryCount = this.target_keys.filter(k => !presentAttrs.has(k)).length;
+      const emptyOrJunkHigh = [1, 2].some(idx => !gear.lines[idx].attribute || !(gear.lines[idx].attribute in this.target_attrs));
+
+      const scored = [];
+      gear.lines.forEach((line, idx) => {
+        const is_perm = line.lock_type === "module" ? 1 : 0;
+        const attr = line.attribute;
+        const pot = this._slot_potential(idx, line);
+        const is_pri = (attr && attr in this.target_attrs) ? 1 : 0;
+        const is_sec = (attr && !is_pri && this.secondary_pool.includes(attr)) ? 1 : 0;
+
+        if (action_type === "reset_attributes") {
+          let keep = false;
+          if (is_perm) keep = true;
+          else if (is_pri && line.tier >= this.target_attrs[attr]) keep = true;
+          else if (is_sec && this.secondary_needed > 0 && line.tier >= this.secondary_min_tier) keep = true;
+          if (keep) scored.push({ tuple: [is_perm, is_pri, pot.score, idx], idx });
+        } else {
+          let keep = false;
+          if (is_perm) keep = true;
+          else if (is_pri) {
+            const min_t = this.target_attrs[attr];
+            const lock_thresh = idx === 0 ? Math.max(min_t, 12) : 1;
+            if (line.tier >= lock_thresh) keep = true;
+          } else if (is_sec && this.secondary_needed > 0) {
+            if (idx === 2 && line.tier >= Math.max(1, Math.min(11, this.secondary_min_tier - 3))) keep = true;
+            else if (idx === 1 && missingPrimaryCount === 0 && !(emptyOrJunkHigh && missingPrimaryCount > 0)) {
+              if (line.tier >= this.secondary_min_tier) keep = true;
+            } else if (idx === 0 && missingPrimaryCount === 0 && line.tier >= 12) keep = true;
+          }
+
+          if (keep && !is_perm && is_sec && idx < 2 && missingPrimaryCount > 0 && !(gear.lines[2].attribute in this.target_attrs)) {
+            keep = false;
+          }
+          if (keep) scored.push({ tuple: [is_perm, is_pri, pot.score, idx], idx });
+        }
+      });
+
+      scored.sort((a, b) => (
+        (b.tuple[0] - a.tuple[0]) ||
+        (b.tuple[1] - a.tuple[1]) ||
+        (b.tuple[2] - a.tuple[2]) ||
+        (b.tuple[3] - a.tuple[3])
+      ));
+      return scored.slice(0, 2).map(x => x.idx);
+    }
+
+    _compute_stage1_dp(gear, initial_locks) {
+      const initLockSet = initial_locks instanceof Set ? initial_locks : new Set(initial_locks || []);
+      const present_attrs = new Set();
+      for (const i of initLockSet) {
+        if (gear.lines[i] && gear.lines[i].attribute) present_attrs.add(gear.lines[i].attribute);
+      }
+
+      const missing_pri_list = this.target_keys.filter(k => !present_attrs.has(k)).slice(0, 3);
+      const pri_idx_map = {};
+      missing_pri_list.forEach((k, idx) => { pri_idx_map[k] = idx; });
+      const init_pri_mask = (1 << missing_pri_list.length) - 1;
+
+      let locked_sec_count = 0;
+      for (const i of initLockSet) {
+        const attr = gear.lines[i] ? gear.lines[i].attribute : null;
+        if (attr && this.secondary_pool.includes(attr) && !(attr in this.target_attrs)) {
+          locked_sec_count += 1;
+        }
+      }
+      const init_sec_left = Math.max(0, this.secondary_needed - locked_sec_count);
+
+      let init_lock_mask = 0;
+      for (const i of initLockSet) init_lock_mask |= (1 << i);
+
+      if (init_pri_mask === 0 && init_sec_left === 0) {
+        return {
+          expected_rolls: 0.0,
+          first_step_hit_prob: 1.0,
+          first_lock_hold_rolls: 0.0,
+          roll_modules_total: 0.0,
+          roll_keys_extra: 0.0
+        };
+      }
+
+      const prob_blue_black = TIER_WEIGHTS.slice(11).reduce((a, b) => a + b, 0);
+      const secSet = new Set(this.secondary_pool);
+      const memo = new Map();
+      const _lock_count = (m) => (m & 1) + ((m >> 1) & 1) + ((m >> 2) & 1);
+      const init_lock_count = Math.min(2, _lock_count(init_lock_mask));
+
+      const solve_state = (lock_mask, pri_mask, sec_left) => {
+        if (pri_mask === 0 && sec_left === 0) {
+          return { rolls: 0.0, roll_mods: 0.0, roll_keys: 0.0, hit_prob: 1.0, hold_rolls: 0.0 };
+        }
+        const key = `${lock_mask}|${pri_mask}|${sec_left}`;
+        if (memo.has(key)) return memo.get(key);
+
+        if (memo.size >= 64) {
+          const unlocked = [0, 1, 2].filter(s => !(lock_mask & (1 << s)));
+          const locked_excl = new Set();
+          missing_pri_list.forEach((a, b) => {
+            if (!(pri_mask & (1 << b))) locked_excl.add(a);
+          });
+          const need_set = new Set();
+          missing_pri_list.forEach((a, b) => {
+            if (pri_mask & (1 << b)) need_set.add(a);
+          });
+          if (sec_left > 0) secSet.forEach(a => need_set.add(a));
+          const p_h = Math.max(0.01, compute_prob_hitting_any_target(need_set, unlocked, locked_excl));
+          const r = 1.0 / p_h;
+          const lc = Math.min(2, _lock_count(lock_mask));
+          const c_mod = REROLL_MODULE_COST[lc] || 1;
+          return { rolls: r, roll_mods: r * c_mod, roll_keys: 0.0, hit_prob: p_h, hold_rolls: r };
+        }
+
+        const excluded = new Set(present_attrs);
+        missing_pri_list.forEach((a, b) => {
+          if (!(pri_mask & (1 << b))) excluded.add(a);
+        });
+
+        const unlocked_slots = [0, 1, 2].filter(s => !(lock_mask & (1 << s)));
+        if (unlocked_slots.length === 0) {
+          return { rolls: 0.0, roll_mods: 0.0, roll_keys: 0.0, hit_prob: 1.0, hold_rolls: 0.0 };
+        }
+
+        const needed_pri_now = missing_pri_list.filter((_, b) => (pri_mask & (1 << b)));
+        const avail_weights = {};
+        let avail_total_w = 0;
+        for (const [a, w] of Object.entries(ATTRIBUTE_WEIGHTS)) {
+          if (!excluded.has(a)) {
+            avail_weights[a] = w;
+            avail_total_w += w;
+          }
+        }
+        if (avail_total_w <= 0) {
+          return { rolls: 0.0, roll_mods: 0.0, roll_keys: 0.0, hit_prob: 1.0, hold_rolls: 0.0 };
+        }
+
+        const sec_w_counts = {};
+        const junk_w_counts = {};
+        for (const [a, w] of Object.entries(avail_weights)) {
+          if (needed_pri_now.includes(a)) continue;
+          if (sec_left > 0 && secSet.has(a)) sec_w_counts[w] = (sec_w_counts[w] || 0) + 1;
+          else junk_w_counts[w] = (junk_w_counts[w] || 0) + 1;
+        }
+
+        const transitions = new Map();
+        const _add_trans = (nl, np, ns, pr) => {
+          if (pr <= 0.0) return;
+          const tk = `${nl}|${np}|${ns}`;
+          transitions.set(tk, (transitions.get(tk) || 0.0) + pr);
+        };
+
+        const enum_draws = (idx_slot, active_slots, cur_total_w, rem_pri_mask, rem_sec, s_counts, j_counts, cur_prob, cur_lock_mask) => {
+          if (cur_prob <= 1e-12) return;
+          if (idx_slot === active_slots.length) {
+            if (rem_pri_mask === 0 && rem_sec === 0) {
+              _add_trans(cur_lock_mask, 0, 0, cur_prob);
+              return;
+            }
+            const l_cnt = _lock_count(cur_lock_mask);
+            let final_l = cur_lock_mask;
+            if (l_cnt > 2) {
+              const keep_bits = [0, 1, 2]
+                .filter(b => (cur_lock_mask & (1 << b)))
+                .sort((a, b) => (((lock_mask & (1 << b)) ? 1 : 0) - ((lock_mask & (1 << a)) ? 1 : 0)) || (b - a))
+                .slice(0, 2);
+              final_l = 0;
+              for (const b of keep_bits) final_l |= (1 << b);
+            }
+            _add_trans(final_l, rem_pri_mask, rem_sec, cur_prob);
+            return;
+          }
+
+          const slot_id = active_slots[idx_slot];
+          if (cur_total_w <= 0) {
+            enum_draws(idx_slot + 1, active_slots, cur_total_w, rem_pri_mask, rem_sec, s_counts, j_counts, cur_prob, cur_lock_mask);
+            return;
+          }
+
+          for (const attr of needed_pri_now) {
+            const b_idx = pri_idx_map[attr];
+            if (!(rem_pri_mask & (1 << b_idx))) continue;
+            const w = avail_weights[attr];
+            const p_draw = w / cur_total_w;
+            const next_pri_m = rem_pri_mask & ~(1 << b_idx);
+
+            if (slot_id > 0) {
+              enum_draws(idx_slot + 1, active_slots, cur_total_w - w, next_pri_m, rem_sec, s_counts, j_counts, cur_prob * p_draw, cur_lock_mask | (1 << slot_id));
+            } else {
+              if (next_pri_m === 0 && rem_sec === 0) {
+                enum_draws(idx_slot + 1, active_slots, cur_total_w - w, 0, 0, s_counts, j_counts, cur_prob * p_draw, cur_lock_mask | (1 << slot_id));
+              } else {
+                enum_draws(idx_slot + 1, active_slots, cur_total_w - w, next_pri_m, rem_sec, s_counts, j_counts, cur_prob * p_draw * prob_blue_black, cur_lock_mask | (1 << slot_id));
+                enum_draws(idx_slot + 1, active_slots, cur_total_w - w, rem_pri_mask, rem_sec, s_counts, j_counts, cur_prob * p_draw * (1.0 - prob_blue_black), cur_lock_mask);
+              }
+            }
+          }
+
+          if (rem_sec > 0) {
+            for (const [wKey, cnt] of Object.entries(s_counts)) {
+              if (cnt <= 0) continue;
+              const w = Number(wKey);
+              const p_draw = (w * cnt) / cur_total_w;
+              const next_sc = Object.assign({}, s_counts);
+              next_sc[wKey] = cnt - 1;
+              const can_keep_sec = (slot_id === 2) || (slot_id === 1 && rem_pri_mask === 0);
+              if (can_keep_sec || (rem_pri_mask === 0 && rem_sec - 1 === 0)) {
+                enum_draws(idx_slot + 1, active_slots, cur_total_w - w, rem_pri_mask, rem_sec - 1, next_sc, j_counts, cur_prob * p_draw, cur_lock_mask | (1 << slot_id));
+              } else {
+                enum_draws(idx_slot + 1, active_slots, cur_total_w - w, rem_pri_mask, rem_sec, next_sc, j_counts, cur_prob * p_draw, cur_lock_mask);
+              }
+            }
+          }
+
+          for (const [wKey, cnt] of Object.entries(j_counts)) {
+            if (cnt <= 0) continue;
+            const w = Number(wKey);
+            const p_draw = (w * cnt) / cur_total_w;
+            const next_jc = Object.assign({}, j_counts);
+            next_jc[wKey] = cnt - 1;
+            enum_draws(idx_slot + 1, active_slots, cur_total_w - w, rem_pri_mask, rem_sec, s_counts, next_jc, cur_prob * p_draw, cur_lock_mask);
+          }
+        };
+
+        const num_u = unlocked_slots.length;
+        for (let s_mask = 0; s_mask < (1 << num_u); s_mask++) {
+          const active = [];
+          let cfg_p = 1.0;
+          for (let i = 0; i < num_u; i++) {
+            const sid = unlocked_slots[i];
+            const ps = SLOT_CHANCES[sid];
+            if (s_mask & (1 << i)) {
+              active.push(sid);
+              cfg_p *= ps;
+            } else {
+              cfg_p *= (1.0 - ps);
+            }
+          }
+          active.sort((a, b) => b - a);
+          if (active.length === 0) {
+            _add_trans(lock_mask, pri_mask, sec_left, cfg_p);
+          } else {
+            enum_draws(0, active, avail_total_w, pri_mask, sec_left, sec_w_counts, junk_w_counts, cfg_p, lock_mask);
+          }
+        }
+
+        const p_stay = transitions.get(key) || 0.0;
+        const p_advance = Math.max(1e-6, 1.0 - p_stay);
+        const exp_stay_rolls = 1.0 / p_advance;
+
+        const cur_locks = Math.min(2, _lock_count(lock_mask));
+        const roll_mod_cost = REROLL_MODULE_COST[cur_locks] || 1;
+        let roll_key_cost = 0.0;
+        if (this.lock_mode !== "module" && cur_locks > init_lock_count) {
+          for (let lk_pos = init_lock_count + 1; lk_pos <= cur_locks; lk_pos++) {
+            roll_key_cost += CUSTOM_LOCK_KEY_COST[lk_pos];
+          }
+        }
+
+        let total_rolls = exp_stay_rolls;
+        let total_mods = exp_stay_rolls * roll_mod_cost;
+        let total_keys = exp_stay_rolls * roll_key_cost;
+
+        for (const [next_key, tr_prob] of transitions.entries()) {
+          if (next_key === key) continue;
+          const cond_prob = tr_prob / p_advance;
+          const [nl, np, ns] = next_key.split("|").map(Number);
+          const child = solve_state(nl, np, ns);
+          total_rolls += cond_prob * child.rolls;
+          total_mods += cond_prob * child.roll_mods;
+          total_keys += cond_prob * child.roll_keys;
+        }
+
+        const res = {
+          rolls: total_rolls,
+          roll_mods: total_mods,
+          roll_keys: total_keys,
+          hit_prob: Math.min(1.0, p_advance),
+          hold_rolls: exp_stay_rolls
+        };
+        memo.set(key, res);
+        return res;
+      };
+
+      const dp_res = solve_state(init_lock_mask, init_pri_mask, init_sec_left);
+      return {
+        expected_rolls: dp_res.rolls,
+        first_step_hit_prob: dp_res.hit_prob,
+        first_lock_hold_rolls: dp_res.hold_rolls,
+        roll_modules_total: dp_res.roll_mods,
+        roll_keys_extra: dp_res.roll_keys
+      };
+    }
+
+    _compute_stage2_markov(gear, fixed_locks) {
+      const fixedSet = fixed_locks instanceof Set ? fixed_locks : new Set(fixed_locks || []);
+      const unmet_info = [];
+
+      gear.lines.forEach((line, idx) => {
+        if (fixedSet.has(idx)) return;
+        const attr = line.attribute;
+        if (!attr) return;
+        let min_t;
+        if (attr in this.target_attrs) min_t = this.target_attrs[attr];
+        else if (this.secondary_needed > 0 && this.secondary_pool.includes(attr)) min_t = this.secondary_min_tier;
+        else return;
+
+        if (line.tier < min_t) {
+          const cond_init = get_conditional_tier_probs(line.tier);
+          const p_init = Math.max(0.01, Math.min(1.0, cond_init.slice(min_t - 1).reduce((a, b) => a + b, 0)));
+          const fail_weights = [];
+          for (let t = 1; t < min_t; t++) fail_weights.push(TIER_WEIGHTS[t - 1]);
+          const sum_fw = fail_weights.reduce((a, b) => a + b, 0);
+          let p_retry = p_init;
+          if (sum_fw > 0) {
+            p_retry = 0.0;
+            for (let ti = 0; ti < fail_weights.length; ti++) {
+              const c_probs = get_conditional_tier_probs(ti + 1);
+              p_retry += (fail_weights[ti] / sum_fw) * c_probs.slice(min_t - 1).reduce((a, b) => a + b, 0);
+            }
+            p_retry = Math.max(0.01, Math.min(1.0, p_retry));
+          }
+          unmet_info.push([idx, p_init, p_retry]);
+        }
+      });
+
+      const n_unmet = unmet_info.length;
+      if (n_unmet === 0) {
+        return { expected_rolls: 0.0, expected_modules_rolls: 0.0, extra_keys_rolls: 0.0 };
+      }
+
+      const base_locks = Math.min(2, fixedSet.size);
+      const _extra_lock_key_cost = (num_l) => {
+        if (this.lock_mode === "module" || num_l <= base_locks) return 0.0;
+        let cost = 0.0;
+        for (let lk_pos = base_locks + 1; lk_pos <= Math.min(2, num_l); lk_pos++) {
+          cost += CUSTOM_LOCK_KEY_COST[lk_pos];
+        }
+        return cost;
+      };
+
+      const v_retry_rolls = { 0: 0.0 };
+      const v_retry_mods = { 0: 0.0 };
+      const v_retry_extra_keys = { 0: 0.0 };
+
+      for (let mask = 1; mask < (1 << n_unmet); mask++) {
+        const bits = [];
+        for (let i = 0; i < n_unmet; i++) {
+          if (mask & (1 << i)) bits.push(i);
+        }
+        const cur_locks = Math.min(2, base_locks + (n_unmet - bits.length));
+        const c_mod = REROLL_MODULE_COST[cur_locks] || 1;
+        const c_extra_key = _extra_lock_key_cost(cur_locks);
+
+        let p_stay = 1.0;
+        let sum_child_r = 0.0;
+        let sum_child_m = 0.0;
+        let sum_child_k = 0.0;
+
+        const k_len = bits.length;
+        for (let h_mask = 0; h_mask < (1 << k_len); h_mask++) {
+          let trans_p = 1.0;
+          let next_mask = mask;
+          for (let bi = 0; bi < k_len; bi++) {
+            const p_s = unmet_info[bits[bi]][2];
+            if (h_mask & (1 << bi)) {
+              trans_p *= p_s;
+              next_mask &= ~(1 << bits[bi]);
+            } else {
+              trans_p *= (1.0 - p_s);
+            }
+          }
+          if (next_mask === mask) {
+            p_stay = trans_p;
+          } else {
+            sum_child_r += trans_p * v_retry_rolls[next_mask];
+            sum_child_m += trans_p * v_retry_mods[next_mask];
+            sum_child_k += trans_p * v_retry_extra_keys[next_mask];
+          }
+        }
+
+        const denom = Math.max(1e-6, 1.0 - p_stay);
+        v_retry_rolls[mask] = (1.0 + sum_child_r) / denom;
+        v_retry_mods[mask] = (c_mod + sum_child_m) / denom;
+        v_retry_extra_keys[mask] = (c_extra_key + sum_child_k) / denom;
+      }
+
+      const full_mask = (1 << n_unmet) - 1;
+      const c_mod_0 = REROLL_MODULE_COST[base_locks] || 1;
+      const c_extra_key_0 = _extra_lock_key_cost(base_locks);
+
+      let exp_r = 1.0;
+      let exp_m = c_mod_0;
+      let exp_extra_k = c_extra_key_0;
+
+      for (let h_mask = 0; h_mask < (1 << n_unmet); h_mask++) {
+        let trans_p = 1.0;
+        let next_mask = full_mask;
+        for (let bi = 0; bi < n_unmet; bi++) {
+          const p_init = unmet_info[bi][1];
+          if (h_mask & (1 << bi)) {
+            trans_p *= p_init;
+            next_mask &= ~(1 << bi);
+          } else {
+            trans_p *= (1.0 - p_init);
+          }
+        }
+        if (next_mask > 0) {
+          exp_r += trans_p * v_retry_rolls[next_mask];
+          exp_m += trans_p * v_retry_mods[next_mask];
+          exp_extra_k += trans_p * v_retry_extra_keys[next_mask];
+        }
+      }
+
+      return {
+        expected_rolls: exp_r,
+        expected_modules_rolls: exp_m,
+        extra_keys_rolls: exp_extra_k
+      };
+    }
+
+    resolve_slot_lock_types(gear, ordered_lock_indices, action_type, stage1_rolls = 0.0, stage2_rolls = 0.0) {
+      const lambda_eff = compute_effective_exchange_rate(
+        this.inventory_modules,
+        this.inventory_keys,
+        stage1_rolls + stage2_rolls
+      );
+
+      const sorted_slots = ordered_lock_indices.slice(0, 2).sort((a, b) => {
+        const permA = gear.lines[a].lock_type === "module" ? 1 : 0;
+        const permB = gear.lines[b].lock_type === "module" ? 1 : 0;
+        if (permB !== permA) return permB - permA;
+        const priA = (gear.lines[a].attribute && gear.lines[a].attribute in this.target_attrs) ? 1 : 0;
+        const priB = (gear.lines[b].attribute && gear.lines[b].attribute in this.target_attrs) ? 1 : 0;
+        if (priB !== priA) return priB - priA;
+        return this._slot_potential(b, gear.lines[b]).score - this._slot_potential(a, gear.lines[a]).score;
+      });
+
+      const resolved = {};
+      sorted_slots.forEach((slot_idx, posIdx) => {
+        const pos = posIdx + 1;
+        const line = gear.lines[slot_idx];
+        const attr = line.attribute;
+        const k_per_roll = CUSTOM_LOCK_KEY_COST[pos];
+        const f_mod = CUSTOM_MODULE_PERM_LOCK_COST[pos];
+        const is_pri = Boolean(attr && attr in this.target_attrs);
+        const min_t = is_pri
+          ? this.target_attrs[attr]
+          : (this.secondary_pool.includes(attr) ? this.secondary_min_tier : 11);
+        const slot_met = Boolean(attr && (is_pri || this.secondary_pool.includes(attr)) && line.tier >= min_t);
+        const is_blue_black = line.tier >= 12;
+
+        if (line.lock_type === "module") {
+          resolved[slot_idx] = {
+            lock_type: "module",
+            existing_perm: true,
+            lock_pos: pos,
+            perm_module_fee: 0,
+            key_per_roll: 0,
+            n_hold: 0.0,
+            lambda_eff,
+            gamma_flex: 1.0,
+            reason: "已有🔷永久锁 (0新增成本)"
+          };
+          return;
+        }
+
+        if (this.lock_mode === "key") {
+          resolved[slot_idx] = {
+            lock_type: "key",
+            existing_perm: false,
+            lock_pos: pos,
+            perm_module_fee: 0,
+            key_per_roll: k_per_roll,
+            n_hold: Number((stage1_rolls + stage2_rolls).toFixed(2)),
+            lambda_eff,
+            gamma_flex: 1.0,
+            reason: `纯钥匙模式: ${k_per_roll} 钥匙/抽`
+          };
+          return;
+        }
+
+        if (this.lock_mode === "module") {
+          if (action_type === "reset_attributes" && !slot_met) {
+            resolved[slot_idx] = {
+              lock_type: "key",
+              existing_perm: false,
+              lock_pos: pos,
+              perm_module_fee: 0,
+              key_per_roll: k_per_roll,
+              n_hold: Number(stage2_rolls.toFixed(2)),
+              lambda_eff,
+              gamma_flex: 99.0,
+              reason: "未达标数值禁永锁 ➔ 🔑钥匙暂保"
+            };
+          } else {
+            resolved[slot_idx] = {
+              lock_type: "module",
+              existing_perm: false,
+              lock_pos: pos,
+              perm_module_fee: f_mod,
+              key_per_roll: 0,
+              n_hold: Number((stage1_rolls + stage2_rolls).toFixed(2)),
+              lambda_eff,
+              gamma_flex: 1.0,
+              reason: `纯模块模式: 首付 ${f_mod} 石`
+            };
+          }
+          return;
+        }
+
+        if (action_type === "reset_attributes" && !slot_met) {
+          resolved[slot_idx] = {
+            lock_type: "key",
+            existing_perm: false,
+            lock_pos: pos,
+            perm_module_fee: 0,
+            key_per_roll: k_per_roll,
+            n_hold: Number(stage2_rolls.toFixed(2)),
+            lambda_eff,
+            gamma_flex: 99.0,
+            reason: `洗数值未达T${min_t}护栏 ➔ 🔑钥匙暂保`
+          };
+          return;
+        }
+
+        let n_hold;
+        if (action_type === "reset_attributes") {
+          n_hold = stage2_rolls;
+        } else {
+          n_hold = (slot_met || is_blue_black) ? (stage1_rolls + stage2_rolls) : stage1_rolls;
+        }
+
+        let gamma_flex;
+        if (!is_pri) gamma_flex = 2.00;
+        else if (slot_idx === 2 || is_blue_black) gamma_flex = 1.00;
+        else if (slot_idx === 1) gamma_flex = 1.35;
+        else gamma_flex = this.strategy_mode === "ceiling" ? Infinity : 1.60;
+
+        const key_total_ev = n_hold * k_per_roll;
+        const mod_equiv_thresh = f_mod * lambda_eff * gamma_flex;
+
+        if (key_total_ev > mod_equiv_thresh) {
+          resolved[slot_idx] = {
+            lock_type: "module",
+            existing_perm: false,
+            lock_pos: pos,
+            perm_module_fee: f_mod,
+            key_per_roll: 0,
+            n_hold: Number(n_hold.toFixed(2)),
+            lambda_eff,
+            gamma_flex: gamma_flex === Infinity ? 999.0 : gamma_flex,
+            reason: `预期锁持${n_hold.toFixed(1)}抽, 钥匙EV≈${key_total_ev.toFixed(0)} > ${mod_equiv_thresh.toFixed(0)}门槛 ➔ 🔷省钥匙`
+          };
+        } else {
+          resolved[slot_idx] = {
+            lock_type: "key",
+            existing_perm: false,
+            lock_pos: pos,
+            perm_module_fee: 0,
+            key_per_roll: k_per_roll,
+            n_hold: Number(n_hold.toFixed(2)),
+            lambda_eff,
+            gamma_flex: gamma_flex === Infinity ? 999.0 : gamma_flex,
+            reason: `预期锁持${n_hold.toFixed(1)}抽 (≤盈亏线), 🔑仅${k_per_roll}钥/抽免首付${f_mod}石`
+          };
+        }
+      });
+
+      return resolved;
+    }
+
+    evaluate_lock_candidate_cost(gear, lock_indices, action_type, resolved_locks = null) {
+      const lockSet = lock_indices instanceof Set ? lock_indices : new Set(lock_indices || []);
+      const num_locks = lockSet.size;
       const module_cost_per_roll = REROLL_MODULE_COST[Math.min(num_locks, 2)] || 1;
-
-      let key_cost_per_roll = 0;
-      if (this.lock_mode === "key") {
-        if (num_locks === 1) key_cost_per_roll = CUSTOM_LOCK_KEY_COST[1];
-        else if (num_locks >= 2) key_cost_per_roll = CUSTOM_LOCK_KEY_COST[1] + CUSTOM_LOCK_KEY_COST[2];
-      }
-
-      let perm_module_lock_cost = 0;
-      if (this.lock_mode === "module") {
-        if (num_locks === 1) perm_module_lock_cost = CUSTOM_MODULE_PERM_LOCK_COST[1];
-        else if (num_locks >= 2) perm_module_lock_cost = CUSTOM_MODULE_PERM_LOCK_COST[1] + CUSTOM_MODULE_PERM_LOCK_COST[2];
-      }
+      const ordered_locks = Array.from(lockSet).sort((a, b) => {
+        const permA = gear.lines[a].lock_type === "module" ? 1 : 0;
+        const permB = gear.lines[b].lock_type === "module" ? 1 : 0;
+        if (permB !== permA) return permB - permA;
+        const priA = (gear.lines[a].attribute && gear.lines[a].attribute in this.target_attrs) ? 1 : 0;
+        const priB = (gear.lines[b].attribute && gear.lines[b].attribute in this.target_attrs) ? 1 : 0;
+        if (priB !== priA) return priB - priA;
+        return this._slot_potential(b, gear.lines[b]).score - this._slot_potential(a, gear.lines[a]).score;
+      });
 
       if (this.is_target_satisfied(gear)) {
         return {
           stage1_modules: 0.0, stage1_keys: 0,
           stage2_modules: 0.0, stage2_keys: 0,
           expected_modules: 0.0, expected_keys: 0,
-          formula_modules: "0 + 0 = 0",
-          formula_keys: "0 + 0 = 0"
+          formula_modules: "0.0 + 0.0 = 0.0",
+          formula_keys: "0 + 0 = 0",
+          next_milestone_modules: 0.0,
+          key_cost_per_roll: 0,
+          perm_module_lock_cost: 0,
+          lock_details: {}
         };
       }
 
       if (action_type === "reset_attributes") {
-        const unmet_slots = [];
-        for (let idx = 0; idx < 3; idx++) {
-          const line = gear.lines[idx];
-          if (line.attribute && line.attribute in this.target_attrs) {
-            if (line.tier < this.target_attrs[line.attribute]) {
-              unmet_slots.push(idx);
-            }
-          }
-        }
-
-        if (unmet_slots.length === 0) {
+        const s2_data = this._compute_stage2_markov(gear, lockSet);
+        const s2_rolls = s2_data.expected_rolls;
+        if (s2_rolls <= 0) {
           return {
             stage1_modules: 0.0, stage1_keys: 0,
             stage2_modules: 0.0, stage2_keys: 0,
             expected_modules: 0.0, expected_keys: 0,
-            formula_modules: "0 + 0 = 0",
-            formula_keys: "0 + 0 = 0"
+            formula_modules: "0.0 + 0.0 = 0.0",
+            formula_keys: "0 + 0 = 0",
+            next_milestone_modules: 0.0,
+            key_cost_per_roll: 0,
+            perm_module_lock_cost: 0,
+            lock_details: {}
           };
         }
 
-        const expected_rolls_per_slot = [];
-        for (const slot_idx of unmet_slots) {
-          const line = gear.lines[slot_idx];
-          const target_min_t = this.target_attrs[line.attribute];
-          const cond_probs = get_conditional_tier_probs(line.tier);
-          let p_success = 0;
-          for (let t = target_min_t - 1; t < cond_probs.length; t++) {
-            p_success += cond_probs[t];
-          }
-          p_success = Math.max(0.01, p_success);
-          expected_rolls_per_slot.push(1.0 / p_success);
-        }
+        const lock_map = resolved_locks || this.resolve_slot_lock_types(gear, ordered_locks, "reset_attributes", 0.0, s2_rolls);
+        const perm_fee = Object.values(lock_map).reduce((s, info) => s + info.perm_module_fee, 0);
+        const key_per_roll_0 = Object.values(lock_map).reduce((s, info) => s + info.key_per_roll, 0);
 
-        const avg_reset_rolls = (expected_rolls_per_slot.length === 1)
-          ? Math.max(...expected_rolls_per_slot)
-          : (expected_rolls_per_slot.reduce((a, b) => a + b, 0) * 0.75);
-
-        const stage2_mods = perm_module_lock_cost + avg_reset_rolls * module_cost_per_roll;
-        const stage2_keys = avg_reset_rolls * key_cost_per_roll;
-
-        const x_mod = 0.0, x_key = 0;
-        const y_mod = Math.round(stage2_mods * 10) / 10;
-        const y_key = Math.round(stage2_keys);
-        const z_mod = Math.round((x_mod + y_mod) * 10) / 10;
+        const x_mod = 0.0;
+        const x_key = 0;
+        const y_mod = Number((perm_fee + s2_data.expected_modules_rolls).toFixed(1));
+        const y_key = Math.round(s2_rolls * key_per_roll_0 + s2_data.extra_keys_rolls);
+        const z_mod = Number((x_mod + y_mod).toFixed(1));
         const z_key = x_key + y_key;
 
         return {
@@ -707,42 +1456,25 @@
           stage2_modules: y_mod, stage2_keys: y_key,
           expected_modules: z_mod, expected_keys: z_key,
           formula_modules: `${x_mod.toFixed(1)} + ${y_mod.toFixed(1)} = ${z_mod.toFixed(1)}`,
-          formula_keys: `${x_key} + ${y_key} = ${z_key}`
+          formula_keys: `${x_key} + ${y_key} = ${z_key}`,
+          next_milestone_modules: y_mod,
+          key_cost_per_roll: key_per_roll_0,
+          perm_module_lock_cost: perm_fee,
+          lock_details: lock_map
         };
       }
 
-      // Case 3: Change Effects action
       const locked_attrs = new Set();
-      for (const i of lock_indices_set) {
-        if (gear.lines[i].attribute) locked_attrs.add(gear.lines[i].attribute);
+      for (const i of lockSet) {
+        if (gear.lines[i] && gear.lines[i].attribute) locked_attrs.add(gear.lines[i].attribute);
       }
-      const needed_attrs = new Set(this.target_keys.filter(k => !locked_attrs.has(k)));
-      const unlocked_slots = [0, 1, 2].filter(i => !lock_indices_set.has(i));
+      const needed_primary = new Set(this.target_keys.filter(a => !locked_attrs.has(a)));
+      const unlocked_slots = [0, 1, 2].filter(i => !lockSet.has(i));
 
-      if (needed_attrs.size === 0 || unlocked_slots.length === 0) {
-        return {
-          stage1_modules: 0.0, stage1_keys: 0,
-          stage2_modules: 0.0, stage2_keys: 0,
-          expected_modules: 0.0, expected_keys: 0,
-          formula_modules: "0 + 0 = 0",
-          formula_keys: "0 + 0 = 0"
-        };
-      }
+      const s1_dp = this._compute_stage1_dp(gear, lockSet);
+      const stage1_rolls = s1_dp.expected_rolls;
 
-      let target_slots = unlocked_slots;
-      if (num_locks === 0 && this.strategy_mode === "ceiling") {
-        const post_slots = unlocked_slots.filter(s => s > 0);
-        if (post_slots.length > 0) target_slots = post_slots;
-      }
-
-      let p_hit_next = compute_prob_hitting_any_target(needed_attrs, target_slots, locked_attrs);
-      p_hit_next = Math.max(0.01, p_hit_next);
-      const expected_rolls_stage1 = 1.0 / p_hit_next;
-
-      const x_mod = Math.round((perm_module_lock_cost + expected_rolls_stage1 * module_cost_per_roll) * 10) / 10;
-      const x_key = Math.round(expected_rolls_stage1 * key_cost_per_roll);
-
-      const target_count = this.target_keys.length;
+      const target_count = this.target_keys.length + this.secondary_needed;
       const stage2_locks = Math.min(2, Math.max(0, target_count - 1));
       const s2_mod_cost = REROLL_MODULE_COST[stage2_locks] || 2;
       let s2_key_cost = 0;
@@ -752,37 +1484,58 @@
       }
 
       const substandard_locked_attrs = [];
-      for (const i of lock_indices_set) {
-        const l = gear.lines[i];
-        if (l.attribute && l.tier < (this.target_attrs[l.attribute] || 11)) {
-          substandard_locked_attrs.push(l.attribute);
+      for (const i of lockSet) {
+        const line = gear.lines[i];
+        if (line && line.attribute && line.attribute in this.target_attrs && line.tier < this.target_attrs[line.attribute]) {
+          substandard_locked_attrs.push(line.attribute);
         }
       }
 
       let stage2_reset_modules = 0.0;
       let stage2_reset_keys = 0.0;
+      let total_s2_rolls = 0.0;
 
-      const attrs_to_check = Array.from(needed_attrs).concat(substandard_locked_attrs);
-      for (const attr of attrs_to_check) {
-        const min_t = this.target_attrs[attr] || 11;
+      for (const attr of [...needed_primary, ...substandard_locked_attrs]) {
+        const min_t = this.target_attrs[attr];
         if (min_t > 1) {
-          let p_tier_ok = 0;
-          for (let t = min_t - 1; t < TIER_WEIGHTS.length; t++) {
-            p_tier_ok += TIER_WEIGHTS[t];
-          }
-          const prob_needs_reset = needed_attrs.has(attr) ? (1.0 - p_tier_ok) : 1.0;
-          let cond_p = p_tier_ok / (1.0 - 0.10);
-          cond_p = Math.max(0.02, Math.min(1.0, cond_p));
-          const exp_resets = 1.0 / cond_p;
-
-          stage2_reset_modules += prob_needs_reset * exp_resets * s2_mod_cost;
-          stage2_reset_keys += prob_needs_reset * exp_resets * s2_key_cost;
+          const p_tier_ok = TIER_WEIGHTS.slice(min_t - 1).reduce((a, b) => a + b, 0);
+          const prob_needs_reset = needed_primary.has(attr) ? (1.0 - p_tier_ok) : 1.0;
+          const cond_p = Math.max(0.02, Math.min(1.0, p_tier_ok / 0.90));
+          const exp_resets = prob_needs_reset * (1.0 / cond_p);
+          total_s2_rolls += exp_resets;
+          stage2_reset_modules += exp_resets * s2_mod_cost;
+          stage2_reset_keys += exp_resets * s2_key_cost;
         }
       }
 
-      const y_mod = Math.round(stage2_reset_modules * 10) / 10;
+      const lock_map = resolved_locks || this.resolve_slot_lock_types(gear, ordered_locks, "change_effects", stage1_rolls, total_s2_rolls);
+      const perm_fee = Object.values(lock_map).reduce((s, info) => s + info.perm_module_fee, 0);
+      const key_per_roll_0 = Object.values(lock_map).reduce((s, info) => s + info.key_per_roll, 0);
+
+      const x_mod_raw = perm_fee + s1_dp.roll_modules_total;
+      const x_key_raw = (stage1_rolls * key_per_roll_0) + s1_dp.roll_keys_extra;
+
+      let roi_slots;
+      if (num_locks === 0 && this.strategy_mode === "ceiling") {
+        const filtered = unlocked_slots.filter(s => s > 0);
+        roi_slots = filtered.length > 0 ? filtered : unlocked_slots;
+      } else {
+        roi_slots = unlocked_slots;
+      }
+      const needed_for_roi = new Set(needed_primary);
+      if (needed_for_roi.size === 0 && this.secondary_needed > 0) {
+        for (const sa of this.secondary_pool) {
+          if (!locked_attrs.has(sa)) needed_for_roi.add(sa);
+        }
+      }
+      const p_next_roi = Math.max(0.01, compute_prob_hitting_any_target(needed_for_roi, roi_slots, locked_attrs));
+      const next_milestone_mods = perm_fee + (1.0 / p_next_roi) * module_cost_per_roll;
+
+      const x_mod = Number(x_mod_raw.toFixed(1));
+      const x_key = Math.round(x_key_raw);
+      const y_mod = Number(stage2_reset_modules.toFixed(1));
       const y_key = Math.round(stage2_reset_keys);
-      const z_mod = Math.round((x_mod + y_mod) * 10) / 10;
+      const z_mod = Number((x_mod + y_mod).toFixed(1));
       const z_key = x_key + y_key;
 
       return {
@@ -790,7 +1543,11 @@
         stage2_modules: y_mod, stage2_keys: y_key,
         expected_modules: z_mod, expected_keys: z_key,
         formula_modules: `${x_mod.toFixed(1)} + ${y_mod.toFixed(1)} = ${z_mod.toFixed(1)}`,
-        formula_keys: `${x_key} + ${y_key} = ${z_key}`
+        formula_keys: `${x_key} + ${y_key} = ${z_key}`,
+        next_milestone_modules: Number(next_milestone_mods.toFixed(1)),
+        key_cost_per_roll: key_per_roll_0,
+        perm_module_lock_cost: perm_fee,
+        lock_details: lock_map
       };
     }
 
@@ -801,105 +1558,50 @@
           stage1_modules: 0.0, stage1_keys: 0,
           stage2_modules: 0.0, stage2_keys: 0,
           expected_modules: 0.0, expected_keys: 0,
-          formula_modules: "0 + 0 = 0",
+          formula_modules: "0.0 + 0.0 = 0.0",
           formula_keys: "0 + 0 = 0",
+          next_milestone_modules: 0.0,
           recommended_action: "none",
           lock_indices: [],
+          lock_types: {},
+          lock_details: {},
           cost_per_roll: 0,
+          key_cost_per_roll: 0,
+          perm_module_lock_cost: 0,
           rationale: "该部位已达成目标要求，无需继续洗练。"
         };
       }
 
-      const all_attrs_present = this.are_attributes_present(gear);
-      const keeper_lines = [];
+      const act = this.are_attributes_present(gear) ? "reset_attributes" : "change_effects";
+      const ranked_locks = this._rank_keeper_lines(gear, act);
+      const locks_set = new Set(ranked_locks);
 
-      gear.lines.forEach((line, idx) => {
-        if (line.lock_type === "module") {
-          if (!keeper_lines.includes(idx)) keeper_lines.push(idx);
-          return;
-        }
-        if (line.attribute && line.attribute in this.target_attrs) {
-          const min_t = this.target_attrs[line.attribute];
-          const lock_threshold = (idx === 0) ? Math.max(min_t, 12) : 1;
-          if (line.tier >= lock_threshold) {
-            keeper_lines.push(idx);
-          }
-        }
-      });
-
-      const actions = all_attrs_present ? ["reset_attributes"] : ["change_effects"];
-      let best_cost = Infinity;
-      let best_plan = null;
-
-      for (const act of actions) {
-        let candidate_locks = [];
-        if (act === "reset_attributes") {
-          const auto_locks = new Set();
-          gear.lines.forEach((line, idx) => {
-            if (line.lock_type === "module") auto_locks.add(idx);
-            else if (line.attribute in this.target_attrs && line.tier >= this.target_attrs[line.attribute]) {
-              auto_locks.add(idx);
-            }
-          });
-          candidate_locks = [auto_locks];
-        } else {
-          if (keeper_lines.length === 0) candidate_locks = [new Set()];
-          else if (keeper_lines.length === 1) candidate_locks = [new Set([keeper_lines[0]])];
-          else candidate_locks = [new Set([keeper_lines[0], keeper_lines[1]])];
-        }
-
-        for (const locks of candidate_locks) {
-          const cost_data = this.evaluate_lock_candidate_cost(gear, locks, act);
-          let effective_cost = cost_data.expected_modules;
-
-          if (act === "reset_attributes") {
-            effective_cost *= 0.7;
-          }
-
-          if (this.strategy_mode === "ceiling") {
-            if (locks.has(2)) {
-              const attr3 = gear.lines[2].attribute;
-              const prio3 = (ATTRIBUTE_PRIORITIES[attr3] || 10) / 100.0;
-              effective_cost *= (0.6 - 0.2 * prio3);
-            }
-            if (locks.has(1)) effective_cost *= 0.8;
-            if (locks.has(0) && !locks.has(2)) effective_cost *= 1.4;
-          }
-
-          if (effective_cost < best_cost) {
-            best_cost = effective_cost;
-            best_plan = {
-              is_satisfied: false,
-              stage1_modules: cost_data.stage1_modules,
-              stage1_keys: cost_data.stage1_keys,
-              stage2_modules: cost_data.stage2_modules,
-              stage2_keys: cost_data.stage2_keys,
-              expected_modules: cost_data.expected_modules,
-              expected_keys: cost_data.expected_keys,
-              formula_modules: cost_data.formula_modules,
-              formula_keys: cost_data.formula_keys,
-              recommended_action: act,
-              lock_indices: Array.from(locks).sort((a, b) => a - b),
-              cost_per_roll: REROLL_MODULE_COST[Math.min(locks.size, 2)] || 1
-            };
-          }
-        }
+      const cost_data = this.evaluate_lock_candidate_cost(gear, locks_set, act);
+      const lock_details = cost_data.lock_details || {};
+      const lock_types = {};
+      for (const [idxStr, info] of Object.entries(lock_details)) {
+        lock_types[Number(idxStr)] = info.lock_type;
       }
 
-      if (!best_plan) {
-        best_plan = {
-          is_satisfied: false,
-          stage1_modules: 4.0, stage1_keys: 0,
-          stage2_modules: 0.0, stage2_keys: 0,
-          expected_modules: 4.0, expected_keys: 0,
-          formula_modules: "4.0 + 0.0 = 4.0", formula_keys: "0 + 0 = 0",
-          recommended_action: "change_effects",
-          lock_indices: [],
-          cost_per_roll: 1
-        };
-      }
-
-      return best_plan;
+      return {
+        is_satisfied: false,
+        stage1_modules: cost_data.stage1_modules,
+        stage1_keys: cost_data.stage1_keys,
+        stage2_modules: cost_data.stage2_modules,
+        stage2_keys: cost_data.stage2_keys,
+        expected_modules: cost_data.expected_modules,
+        expected_keys: cost_data.expected_keys,
+        formula_modules: cost_data.formula_modules,
+        formula_keys: cost_data.formula_keys,
+        next_milestone_modules: cost_data.next_milestone_modules,
+        recommended_action: act,
+        lock_indices: Array.from(locks_set).sort((a, b) => a - b),
+        lock_types,
+        lock_details,
+        cost_per_roll: REROLL_MODULE_COST[Math.min(locks_set.size, 2)] || 1,
+        key_cost_per_roll: cost_data.key_cost_per_roll,
+        perm_module_lock_cost: cost_data.perm_module_lock_cost
+      };
     }
   }
 
@@ -908,13 +1610,25 @@
   // =========================================================================
 
   class OverloadOptimizer {
-    constructor(gear_set, target_counts, min_tiers = null, lock_mode = "key", strategy_mode = "speed", secondary_attrs = null, secondary_min_tier = 11) {
+    constructor(
+      gear_set,
+      target_counts,
+      min_tiers = null,
+      lock_mode = "smart",
+      strategy_mode = "speed",
+      secondary_attrs = null,
+      secondary_min_tier = 11,
+      inventory_modules = null,
+      inventory_keys = null
+    ) {
       let targets = target_counts;
       let minT = min_tiers;
       let lockM = lock_mode;
       let stratM = strategy_mode;
       let secAttrs = secondary_attrs;
       let secTier = secondary_min_tier;
+      let invMods = inventory_modules;
+      let invKeys = inventory_keys;
 
       if (target_counts && typeof target_counts === "object" && ("target_counts" in target_counts || "targets" in target_counts)) {
         targets = target_counts.target_counts || target_counts.targets || {};
@@ -923,6 +1637,13 @@
         stratM = target_counts.strategy_mode || strategy_mode;
         secAttrs = target_counts.secondary_attrs || secondary_attrs;
         secTier = target_counts.secondary_min_tier || secondary_min_tier;
+        if (target_counts.inventory) {
+          invMods = target_counts.inventory.modules;
+          invKeys = target_counts.inventory.keys;
+        } else {
+          if ("inventory_modules" in target_counts) invMods = target_counts.inventory_modules;
+          if ("inventory_keys" in target_counts) invKeys = target_counts.inventory_keys;
+        }
       }
 
       this.gear_set = {};
@@ -938,7 +1659,6 @@
         }
       }
 
-      // Primary targets error-tolerance: sum cannot exceed physical 12 slots
       const rawCounts = {};
       let totalReq = 0;
       for (const [k, v] of Object.entries(targets || {})) {
@@ -967,13 +1687,15 @@
       for (const k of Object.keys(this.target_counts)) {
         if (!(k in this.min_tiers)) this.min_tiers[k] = 11;
       }
-      this.lock_mode = lockM;
-      this.strategy_mode = stratM;
+      this.lock_mode = ["smart", "key", "module"].includes(lockM) ? lockM : "smart";
+      this.strategy_mode = stratM || "speed";
+      this.inventory_modules = invMods;
+      this.inventory_keys = invKeys;
 
       const totalPrimary = Object.values(this.target_counts).reduce((a, b) => a + b, 0);
       const cleanSec = (secAttrs || []).filter(a => a in ATTRIBUTE_NAMES_CN && !(a in this.target_counts));
       this.secondary_attrs = cleanSec;
-      this.secondary_min_tier = secTier || 11;
+      this.secondary_min_tier = Math.max(1, Math.min(15, parseInt(secTier, 10) || 11));
       this.is_secondary_enabled = (totalPrimary < 12 && this.secondary_attrs.length > 0);
       this.secondary_capacity = this.is_secondary_enabled ? Math.max(0, 12 - totalPrimary) : 0;
     }
@@ -991,9 +1713,7 @@
         for (const line of gear.lines) {
           if (line.attribute && line.attribute in this.target_counts) {
             const min_t = this.min_tiers[line.attribute] || 11;
-            if (line.tier >= min_t) {
-              counts[line.attribute]++;
-            }
+            if (line.tier >= min_t) counts[line.attribute]++;
             sums[line.attribute] += line.value;
           }
         }
@@ -1006,16 +1726,19 @@
 
       for (const [attr, req_cnt] of Object.entries(this.target_counts)) {
         const min_t = this.min_tiers[attr] || 11;
-        const t_val = (TIER_VALUES[attr] || [])[min_t - 1] || 0.0;
-        const t_sum = Math.round(req_cnt * t_val * 100) / 100;
+        const t_val = (TIER_VALUES[attr] || Array(15).fill(0.0))[min_t - 1];
+        const t_sum = Number((req_cnt * t_val).toFixed(2));
         target_sums[attr] = t_sum;
 
-        const curr_sum = Math.round(sums[attr] * 100) / 100;
+        const curr_sum = Number((sums[attr] || 0.0).toFixed(2));
         const is_sat = curr_sum >= (t_sum - 1e-4);
         satisfied_by_sum[attr] = is_sat;
 
-        sum_deficits[attr] = is_sat ? 0.0 : Math.max(0.0, Math.round((t_sum - curr_sum) * 100) / 100);
-        count_deficits[attr] = is_sat ? 0 : Math.max(0, req_cnt - counts[attr]);
+        const s_def = is_sat ? 0.0 : Math.max(0.0, Number((t_sum - curr_sum).toFixed(2)));
+        sum_deficits[attr] = s_def;
+
+        const curr_cnt = counts[attr] || 0;
+        count_deficits[attr] = is_sat ? 0 : Math.max(0, req_cnt - curr_cnt);
       }
 
       const is_primary_satisfied = Object.keys(satisfied_by_sum).length > 0
@@ -1023,14 +1746,11 @@
         : true;
 
       const sec_counts = {};
+      for (const k of this.secondary_attrs) sec_counts[k] = 0;
       let total_sec_count = 0;
-      for (const a of this.secondary_attrs) {
-        sec_counts[a] = 0;
-      }
       if (this.is_secondary_enabled) {
         for (const p of PIECES) {
-          const gear = this.gear_set[p];
-          for (const line of gear.lines) {
+          for (const line of this.gear_set[p].lines) {
             if (line.attribute && this.secondary_attrs.includes(line.attribute)) {
               if (line.tier >= this.secondary_min_tier) {
                 sec_counts[line.attribute] = (sec_counts[line.attribute] || 0) + 1;
@@ -1042,18 +1762,21 @@
       }
 
       const sec_satisfied = this.is_secondary_enabled ? (total_sec_count >= this.secondary_capacity) : true;
-      const is_all_satisfied = is_primary_satisfied && sec_satisfied;
+      const is_all_satisfied = Object.keys(this.target_counts).length > 0 ? (is_primary_satisfied && sec_satisfied) : false;
+
+      const rounded_sums = {};
+      for (const [k, v] of Object.entries(sums)) rounded_sums[k] = Number(v.toFixed(2));
 
       return {
         current_counts: counts,
         target_counts: this.target_counts,
         target_tiers: this.min_tiers,
-        target_sums: target_sums,
-        total_sums: Object.fromEntries(Object.entries(sums).map(([k, v]) => [k, Math.round(v * 100) / 100])),
-        sum_deficits: sum_deficits,
+        target_sums,
+        total_sums: rounded_sums,
+        sum_deficits,
         deficits: count_deficits,
-        satisfied_by_sum: satisfied_by_sum,
-        is_primary_satisfied: is_primary_satisfied,
+        satisfied_by_sum,
+        is_primary_satisfied,
         secondary_attrs: this.secondary_attrs,
         secondary_min_tier: this.secondary_min_tier,
         is_secondary_enabled: this.is_secondary_enabled,
@@ -1061,18 +1784,97 @@
         secondary_counts: sec_counts,
         total_secondary_count: total_sec_count,
         secondary_satisfied: sec_satisfied,
-        is_all_satisfied: is_all_satisfied
+        is_all_satisfied
       };
+    }
+
+    _get_attr_urgencies(global_stats) {
+      const urgencies = {};
+      const satisfied_by_sum = global_stats.satisfied_by_sum || {};
+      for (const attr of Object.keys(this.target_counts)) {
+        if (satisfied_by_sum[attr]) urgencies[attr] = 0.85;
+        else if ((ATTRIBUTE_WEIGHTS[attr] ?? 12) === 10) urgencies[attr] = 1.15;
+        else urgencies[attr] = 1.05;
+      }
+      return urgencies;
+    }
+
+    compute_piece_potentials(global_stats = null) {
+      const stats = global_stats || this.get_global_stats();
+      const urgencies = this._get_attr_urgencies(stats);
+      const primary_list = Object.keys(this.target_counts);
+      const sec_list = this.is_secondary_enabled ? this.secondary_attrs : [];
+      const potentials = {};
+
+      for (const p of PIECES) {
+        const gear = this.gear_set[p];
+        let total_s = 0.0;
+        const slot_details = [];
+        let has_inversion = false;
+        let pri_on_s2 = false;
+        let pri_on_s3 = false;
+
+        gear.lines.forEach((line, idx) => {
+          const attr = line.attribute;
+          let min_t = 11;
+          if (attr && attr in this.min_tiers) min_t = this.min_tiers[attr];
+          else if (attr && sec_list.includes(attr)) min_t = this.secondary_min_tier;
+          const urg = (attr && attr in urgencies) ? urgencies[attr] : 1.0;
+
+          const pot = compute_slot_potential_score(idx, attr, line.tier, primary_list, sec_list, min_t, urg);
+          total_s += pot.score;
+          if (pot.inversion_penalty) has_inversion = true;
+          if (idx === 1 && pot.is_primary) pri_on_s2 = true;
+          if (idx === 2 && pot.is_primary) pri_on_s3 = true;
+
+          const chance_str = ["100%", "50%", "30%"][idx];
+          const attr_short = ATTRIBUTE_SHORT_CN[attr] || attr || "空槽";
+          let line_text;
+          if (!attr) line_text = `${idx + 1}槽(${chance_str}): 空 0分`;
+          else if (pot.inversion_penalty) line_text = `${idx + 1}槽(${chance_str}) ${attr_short} T${line.tier}: ${pot.score.toFixed(0)}分 ⚠️倒挂×0.35`;
+          else if (pot.score > 0) line_text = `${idx + 1}槽(${chance_str}) ${attr_short} T${line.tier}: ${pot.score.toFixed(0)}分`;
+          else line_text = `${idx + 1}槽(${chance_str}) ${attr_short} T${line.tier}: 0分 (非目标)`;
+
+          slot_details.push({
+            slot: idx,
+            attr,
+            attr_short,
+            tier: line.tier,
+            score: Number(pot.score.toFixed(1)),
+            is_primary: pot.is_primary,
+            is_secondary: pot.is_secondary,
+            inversion_penalty: pot.inversion_penalty,
+            text: line_text
+          });
+        });
+
+        const rear_bonus = (pri_on_s2 && pri_on_s3) ? REAR_DUAL_SYNERGY_BONUS : 0.0;
+        const final_score = Math.round(total_s + rear_bonus);
+        const [grade, grade_class] = get_potential_grade(final_score);
+
+        potentials[p] = {
+          piece: p,
+          piece_name: PIECE_NAMES_CN[p],
+          score: final_score,
+          grade,
+          grade_class,
+          rear_bonus,
+          has_inversion,
+          slots: slot_details
+        };
+      }
+
+      return potentials;
     }
 
     allocate_targets_to_pieces() {
       const global_stats = this.get_global_stats();
       const satisfied_by_sum = global_stats.satisfied_by_sum || {};
-      const is_primary_satisfied = global_stats.is_primary_satisfied || false;
+      const is_primary_satisfied = Boolean(global_stats.is_primary_satisfied);
+
       const piece_targets = { head: {}, torso: {}, arms: {}, legs: {} };
       const total_primary = Math.min(12, Object.values(this.target_counts).reduce((a, b) => a + b, 0));
 
-      // Step 1: Retain all existing primary target attributes present on pieces
       for (const p of PIECES) {
         const gear = this.gear_set[p];
         for (const line of gear.lines) {
@@ -1085,12 +1887,10 @@
         }
       }
 
-      // Step 1.5: Retain existing secondary attributes on rare slots if secondary is enabled
       if (this.is_secondary_enabled) {
         for (const p of PIECES) {
           const gear = this.gear_set[p];
-          for (let idx = 0; idx < gear.lines.length; idx++) {
-            const line = gear.lines[idx];
+          for (const line of gear.lines) {
             if (line.attribute && this.secondary_attrs.includes(line.attribute) && line.tier >= this.secondary_min_tier) {
               if (Object.keys(piece_targets[p]).length < 3 && !(line.attribute in piece_targets[p])) {
                 piece_targets[p][line.attribute] = this.secondary_min_tier;
@@ -1100,31 +1900,22 @@
         }
       }
 
-      // Step 2: Calculate remaining needed deficits for primary targets
       const remaining_needed = {};
       for (const [attr, count] of Object.entries(this.target_counts)) {
         if (satisfied_by_sum[attr]) {
           remaining_needed[attr] = 0;
         } else {
-          let present = 0;
-          for (const p of PIECES) {
-            if (attr in piece_targets[p]) present++;
-          }
+          const present = PIECES.filter(p => attr in piece_targets[p]).length;
           remaining_needed[attr] = Math.max(0, count - present);
         }
       }
 
-      // Step 3: Determine piece capacities (guarded against infinite while loop)
       const piece_capacity = {};
       for (const p of PIECES) {
         const claimed = Object.keys(piece_targets[p]).length;
-        if (total_primary <= 8) {
-          piece_capacity[p] = Math.max(claimed, 2);
-        } else if (total_primary < 12 && claimed >= 2) {
-          piece_capacity[p] = claimed;
-        } else {
-          piece_capacity[p] = 3;
-        }
+        if (total_primary <= 8) piece_capacity[p] = Math.max(claimed, 2);
+        else if (total_primary < 12 && claimed >= 2) piece_capacity[p] = claimed;
+        else piece_capacity[p] = 3;
       }
 
       let loop_guard = 12;
@@ -1141,24 +1932,20 @@
         if (!changed) break;
       }
 
-      // Step 4: Distribute remaining primary deficits
       for (const [attr, count] of Object.entries(remaining_needed)) {
         const min_t = this.min_tiers[attr] || 11;
-        for (let i = 0; i < count; i++) {
+        for (let iter = 0; iter < count; iter++) {
           const candidates = [];
           for (const p of PIECES) {
-            if (attr in piece_targets[p] || Object.keys(piece_targets[p]).length >= piece_capacity[p]) {
-              continue;
-            }
+            if (attr in piece_targets[p] || Object.keys(piece_targets[p]).length >= piece_capacity[p]) continue;
             const load = Object.keys(piece_targets[p]).length;
             const present_cnt = this.gear_set[p].lines.filter(l => l.attribute && l.attribute in this.target_counts).length;
-            candidates.push({ load, present_cnt, piece: p });
+            candidates.push({ load, present_cnt, p });
           }
 
           if (candidates.length > 0) {
             candidates.sort((a, b) => (a.load - b.load) || (a.present_cnt - b.present_cnt));
-            const best_p = candidates[0].piece;
-            piece_targets[best_p][attr] = min_t;
+            piece_targets[candidates[0].p][attr] = min_t;
           } else {
             const fallback = PIECES.filter(p => !(attr in piece_targets[p]) && Object.keys(piece_targets[p]).length < 3);
             if (fallback.length > 0) {
@@ -1169,13 +1956,18 @@
         }
       }
 
-      // Step 5: Secondary Filling Phase (when primary targets are all satisfied)
       if (is_primary_satisfied && this.is_secondary_enabled) {
-        for (const p of PIECES) {
-          if (Object.keys(piece_targets[p]).length < 3) {
-            for (const sec_attr of this.secondary_attrs) {
-              if (!(sec_attr in piece_targets[p]) && Object.keys(piece_targets[p]).length < 3) {
-                piece_targets[p][sec_attr] = this.secondary_min_tier;
+        let remaining_sec = Math.max(0, this.secondary_capacity - (global_stats.total_secondary_count || 0));
+        if (remaining_sec > 0) {
+          for (const p of PIECES) {
+            if (remaining_sec <= 0) break;
+            if (Object.keys(piece_targets[p]).length < 3) {
+              for (const sec_attr of this.secondary_attrs) {
+                if (!(sec_attr in piece_targets[p]) && Object.keys(piece_targets[p]).length < 3) {
+                  piece_targets[p][sec_attr] = this.secondary_min_tier;
+                  remaining_sec--;
+                  break;
+                }
               }
             }
           }
@@ -1185,7 +1977,140 @@
       return piece_targets;
     }
 
+    compute_effective_piece_targets(piece_targets, global_stats) {
+      const effective_tiers = { head: {}, torso: {}, arms: {}, legs: {} };
+      const target_details = { head: [], torso: [], arms: [], legs: [] };
+      const secondary_needed_by_piece = { head: 0, torso: 0, arms: 0, legs: 0 };
+
+      const total_sums = global_stats.total_sums || {};
+      const target_sums = global_stats.target_sums || {};
+      const satisfied_by_sum = global_stats.satisfied_by_sum || {};
+      const is_primary_satisfied = Boolean(global_stats.is_primary_satisfied);
+      const rem_sec_global = this.is_secondary_enabled
+        ? Math.max(0, this.secondary_capacity - (global_stats.total_secondary_count || 0))
+        : 0;
+
+      for (const p of PIECES) {
+        const gear = this.gear_set[p];
+        const raw_targets = piece_targets[p] || {};
+        const pri_targets_on_p = {};
+        const sec_assigned_on_p = [];
+
+        for (const [attr, base_t] of Object.entries(raw_targets)) {
+          const is_sec = this.secondary_attrs.includes(attr) && !(attr in this.target_counts);
+          if (is_sec) {
+            sec_assigned_on_p.push(attr);
+            continue;
+          }
+
+          const t_sum = target_sums[attr] || 0.0;
+          const glob_sum = total_sums[attr] || 0.0;
+          const base_val = (TIER_VALUES[attr] || Array(15).fill(0.0))[base_t - 1];
+          const matching_lines = gear.lines.filter(l => l.attribute === attr);
+          const curr_val = Number(matching_lines.reduce((s, l) => s + l.value, 0.0).toFixed(2));
+          const curr_tier = matching_lines.length > 0 ? Math.max(...matching_lines.map(l => l.tier)) : 0;
+
+          let eff_t;
+          let eff_val;
+          let status;
+          if (satisfied_by_sum[attr]) {
+            eff_t = matching_lines.length > 0 ? 1 : base_t;
+            eff_val = 0.0;
+            status = "satisfied";
+          } else {
+            const other_sum = Number((glob_sum - curr_val).toFixed(2));
+            const exact_rem_needed = Math.max(0.0, Number((t_sum - other_sum).toFixed(2)));
+            eff_val = Number(Math.min(base_val, exact_rem_needed).toFixed(2));
+            eff_t = eff_val > 0 ? min_tier_for_value(attr, eff_val) : 1;
+            if (matching_lines.length > 0) {
+              status = (curr_tier >= eff_t || curr_val >= eff_val - 1e-4) ? "satisfied" : "upgrade";
+            } else {
+              status = "missing";
+            }
+          }
+
+          pri_targets_on_p[attr] = eff_t;
+          effective_tiers[p][attr] = eff_t;
+          target_details[p].push({
+            attr,
+            attr_short: ATTRIBUTE_SHORT_CN[attr] || attr,
+            attr_name: ATTRIBUTE_NAMES_CN[attr] || attr,
+            min_tier: eff_t,
+            base_min_tier: base_t,
+            min_value: eff_val,
+            base_min_value: base_val,
+            current_tier: curr_tier,
+            current_value: curr_val,
+            status,
+            is_secondary: false,
+            is_reduced_by_sum: (eff_t < base_t && eff_val > 0)
+          });
+        }
+
+        if (this.is_secondary_enabled) {
+          const present_sec_met = gear.lines.filter(
+            l => l.attribute && this.secondary_attrs.includes(l.attribute) && !(l.attribute in this.target_counts) && l.tier >= this.secondary_min_tier
+          ).length;
+          const present_sec_any = gear.lines.filter(
+            l => l.attribute && this.secondary_attrs.includes(l.attribute) && !(l.attribute in this.target_counts)
+          ).length;
+
+          let need_sec_cnt = 0;
+          const pri_count = Object.keys(pri_targets_on_p).length;
+          if (is_primary_satisfied && rem_sec_global > 0 && pri_count < 3) {
+            const room = 3 - pri_count;
+            if (present_sec_any > present_sec_met) need_sec_cnt = Math.min(room, present_sec_any);
+            else if (sec_assigned_on_p.length > 0) need_sec_cnt = Math.min(room, Math.max(1, present_sec_met));
+            else need_sec_cnt = Math.min(room, present_sec_met + 1);
+          } else if (
+            !is_primary_satisfied &&
+            pri_count <= 2 &&
+            gear.lines[2] &&
+            gear.lines[2].attribute &&
+            this.secondary_attrs.includes(gear.lines[2].attribute) &&
+            !(gear.lines[2].attribute in this.target_counts) &&
+            gear.lines[2].tier >= this.secondary_min_tier
+          ) {
+            need_sec_cnt = 1;
+          }
+
+          secondary_needed_by_piece[p] = need_sec_cnt;
+          if (need_sec_cnt > 0) {
+            const sec_names = this.secondary_attrs.slice(0, 3).map(a => ATTRIBUTE_SHORT_CN[a] || a).join("/");
+            const sec_min_v = (TIER_VALUES[this.secondary_attrs[0]] || Array(15).fill(0.0))[this.secondary_min_tier - 1];
+            const matching_sec = gear.lines.filter(
+              l => l.attribute && this.secondary_attrs.includes(l.attribute) && !(l.attribute in this.target_counts)
+            );
+            const best_sec = matching_sec.length > 0
+              ? matching_sec.reduce((best, cur) => (cur.tier > best.tier ? cur : best), matching_sec[0])
+              : null;
+            let sec_status = "missing";
+            if (best_sec && best_sec.tier >= this.secondary_min_tier) sec_status = "satisfied";
+            else if (best_sec) sec_status = "upgrade";
+
+            target_details[p].push({
+              attr: "secondary_pool",
+              attr_short: `副(${sec_names})`,
+              attr_name: `副词条池 (${sec_names})`,
+              min_tier: this.secondary_min_tier,
+              base_min_tier: this.secondary_min_tier,
+              min_value: sec_min_v,
+              base_min_value: sec_min_v,
+              current_tier: best_sec ? best_sec.tier : 0,
+              current_value: best_sec ? best_sec.value : 0.0,
+              status: sec_status,
+              is_secondary: true,
+              is_reduced_by_sum: false
+            });
+          }
+        }
+      }
+
+      return [effective_tiers, target_details, secondary_needed_by_piece];
+    }
+
     compute_ceiling_analysis() {
+      const potentials = this.compute_piece_potentials();
       const analysis = {};
       let total_ceiling_score = 0.0;
 
@@ -1203,111 +2128,101 @@
           if (!line.attribute) {
             let desc = `${s_name} (${s_chance}): 空`;
             if (s_idx === 2) desc += " (待开核心后槽)";
-            slot_insights.push({
-              slot: s_idx,
-              slot_name: s_name,
-              text: desc,
-              status: "empty"
-            });
+            slot_insights.push({ slot: s_idx, slot_name: s_name, text: desc, status: "empty" });
             return;
           }
 
           const prio = ATTRIBUTE_PRIORITIES[line.attribute] || 10;
           const tier_mult = 1.0 + (line.tier - 11) * 0.15;
-          const line_score = s_mult * prio * Math.max(0.5, tier_mult);
-          score += line_score;
-
+          score += s_mult * prio * Math.max(0.5, tier_mult);
           const attr_short = ATTRIBUTE_SHORT_CN[line.attribute] || line.attribute;
 
           if (s_idx === 2) {
             if (prio >= 60) {
-              slot_insights.push({
-                slot: s_idx,
-                slot_name: s_name,
-                text: `${s_name} (${s_chance}): ${attr_short} T${line.tier} 🏆 极品后置 (必锁)`,
-                status: "god_tier"
-              });
+              slot_insights.push({ slot: s_idx, slot_name: s_name, text: `${s_name} (${s_chance}): ${attr_short} T${line.tier} 🏆 极品后置 (必锁)`, status: "god_tier" });
             } else {
-              slot_insights.push({
-                slot: s_idx,
-                slot_name: s_name,
-                text: `${s_name} (${s_chance}): ${attr_short} T${line.tier}`,
-                status: "good"
-              });
+              slot_insights.push({ slot: s_idx, slot_name: s_name, text: `${s_name} (${s_chance}): ${attr_short} T${line.tier}`, status: "good" });
             }
           } else if (s_idx === 1) {
             if (prio >= 60) {
-              slot_insights.push({
-                slot: s_idx,
-                slot_name: s_name,
-                text: `${s_name} (${s_chance}): ${attr_short} T${line.tier} 💎 优良可用`,
-                status: "good"
-              });
+              slot_insights.push({ slot: s_idx, slot_name: s_name, text: `${s_name} (${s_chance}): ${attr_short} T${line.tier} 💎 优良可用`, status: "good" });
             } else {
-              slot_insights.push({
-                slot: s_idx,
-                slot_name: s_name,
-                text: `${s_name} (${s_chance}): ${attr_short} T${line.tier}`,
-                status: "normal"
-              });
+              slot_insights.push({ slot: s_idx, slot_name: s_name, text: `${s_name} (${s_chance}): ${attr_short} T${line.tier}`, status: "normal" });
             }
           } else {
             if (prio >= 60 && line.tier < 12) {
               has_inversion_warning = true;
-              slot_insights.push({
-                slot: s_idx,
-                slot_name: s_name,
-                text: `${s_name} (${s_chance}): ${attr_short} T${line.tier} ⚠️ 白字勿锁 (防前置倒挂)`,
-                status: "inversion"
-              });
+              slot_insights.push({ slot: s_idx, slot_name: s_name, text: `${s_name} (${s_chance}): ${attr_short} T${line.tier} ⚠️ 白字勿锁 (防前置倒挂)`, status: "inversion" });
             } else if (line.tier >= 12) {
-              slot_insights.push({
-                slot: s_idx,
-                slot_name: s_name,
-                text: `${s_name} (${s_chance}): ${attr_short} T${line.tier} 🌟 蓝黑极品`,
-                status: "god_tier"
-              });
+              slot_insights.push({ slot: s_idx, slot_name: s_name, text: `${s_name} (${s_chance}): ${attr_short} T${line.tier} 🌟 蓝黑极品`, status: "god_tier" });
             } else {
-              slot_insights.push({
-                slot: s_idx,
-                slot_name: s_name,
-                text: `${s_name} (${s_chance}): ${attr_short} T${line.tier}`,
-                status: "normal"
-              });
+              slot_insights.push({ slot: s_idx, slot_name: s_name, text: `${s_name} (${s_chance}): ${attr_short} T${line.tier}`, status: "normal" });
             }
           }
         });
 
-        let grade = "C (待开胚子)";
-        if (score >= 350) grade = "SSS (天选毕业)";
-        else if (score >= 220) grade = "S (极品后置)";
-        else if (score >= 120) grade = "A (良好架构)";
-        else if (has_inversion_warning) grade = "B (前置倒挂警告)";
+        const pot_piece = potentials[p];
+        const gradeLabel = pot_piece.grade === "SSS"
+          ? "天选毕业"
+          : (pot_piece.grade === "S" || pot_piece.grade === "A") ? "潜力优良" : "待洗胚子";
 
         analysis[p] = {
           piece: p,
           piece_name: PIECE_NAMES_CN[p],
-          ceiling_score: Math.round(score * 10) / 10,
-          grade: grade,
-          has_inversion_warning: has_inversion_warning,
+          ceiling_score: Number(score.toFixed(1)),
+          potential_score: pot_piece.score,
+          grade: `${pot_piece.grade} (${gradeLabel})`,
+          grade_short: pot_piece.grade,
+          has_inversion_warning: has_inversion_warning || pot_piece.has_inversion,
           insights: slot_insights
         };
-        total_ceiling_score += score;
+        total_ceiling_score += pot_piece.score;
       }
 
-      return {
-        total_score: Math.round(total_ceiling_score * 10) / 10,
-        pieces: analysis
-      };
-    }
-
-    recommend_next_action() {
-      return this.compute_next_best_action();
+      return { total_score: Number(total_ceiling_score.toFixed(1)), pieces: analysis };
     }
 
     compute_next_best_action() {
       const global_stats = this.get_global_stats();
+      const piece_potentials = this.compute_piece_potentials(global_stats);
       const ceiling_analysis = this.compute_ceiling_analysis();
+
+      if (Object.keys(this.target_counts).length === 0) {
+        return {
+          status: "no_targets",
+          recommended_piece: null,
+          recommended_piece_name: "请先设定目标",
+          action_type: "none",
+          action_name: "未设置主目标词条",
+          locks: [],
+          unlocks: [],
+          recommended_lock_map: {},
+          recommended_lock_details: [],
+          recommended_targets: [],
+          piece_targets_details: { head: [], torso: [], arms: [], legs: [] },
+          piece_potentials,
+          cost_per_roll: 0,
+          key_cost_per_roll: 0,
+          perm_module_lock_cost: 0,
+          stage1_modules: 0.0,
+          stage1_keys: 0,
+          stage2_modules: 0.0,
+          stage2_keys: 0,
+          expected_modules: 0.0,
+          expected_keys: 0,
+          total_remaining_modules: 0.0,
+          total_remaining_keys: 0,
+          formula_modules: "0.0 + 0.0 = 0.0",
+          formula_keys: "0 + 0 = 0",
+          lock_mode: this.lock_mode,
+          strategy_mode: this.strategy_mode,
+          rationale: "请先在【洗练目标】区域选择一个或多个主词条与条数，系统将立即为您推演最优路径。",
+          decision_tree: [],
+          global_stats,
+          ceiling_analysis,
+          pieces_analysis: {}
+        };
+      }
 
       if (global_stats.is_all_satisfied) {
         return {
@@ -1318,44 +2233,74 @@
           action_name: "已完成全部目标",
           locks: [],
           unlocks: [],
+          recommended_lock_map: {},
+          recommended_lock_details: [],
+          recommended_targets: [],
+          piece_targets_details: { head: [], torso: [], arms: [], legs: [] },
+          piece_potentials,
           cost_per_roll: 0,
+          key_cost_per_roll: 0,
+          perm_module_lock_cost: 0,
           stage1_modules: 0.0,
           stage1_keys: 0,
           stage2_modules: 0.0,
           stage2_keys: 0,
           expected_modules: 0.0,
           expected_keys: 0,
-          formula_modules: "0 + 0 = 0",
+          total_remaining_modules: 0.0,
+          total_remaining_keys: 0,
+          formula_modules: "0.0 + 0.0 = 0.0",
           formula_keys: "0 + 0 = 0",
+          lock_mode: this.lock_mode,
           strategy_mode: this.strategy_mode,
           rationale: "恭喜！您设定的所有装备词条目标均已全部达成，无需继续消耗模块与钥匙。",
           decision_tree: [],
-          global_stats: global_stats,
-          ceiling_analysis: ceiling_analysis,
+          global_stats,
+          ceiling_analysis,
           pieces_analysis: {}
         };
       }
 
       const piece_targets = this.allocate_targets_to_pieces();
+      const [eff_targets_map, target_details_map, sec_needed_map] = this.compute_effective_piece_targets(piece_targets, global_stats);
+      const urgencies = this._get_attr_urgencies(global_stats);
+      const sec_pool = this.is_secondary_enabled ? this.secondary_attrs : [];
+
       const pieces_analysis = {};
+      let total_rem_mods = 0.0;
+      let total_rem_keys = 0;
 
       for (const p of PIECES) {
         const gear = this.gear_set[p];
-        const targets_for_p = piece_targets[p];
-        const solver = new SingleGearDPSolver(targets_for_p, this.lock_mode, this.strategy_mode);
+        const targets_for_p = eff_targets_map[p];
+        const sec_needed_p = sec_needed_map[p];
+
+        const solver = new SingleGearDPSolver(
+          targets_for_p,
+          this.lock_mode,
+          this.strategy_mode,
+          sec_pool,
+          sec_needed_p,
+          this.secondary_min_tier,
+          this.inventory_modules,
+          this.inventory_keys,
+          urgencies
+        );
         const plan = solver.get_best_action_for_gear(gear);
 
         const curr_sat = solver.count_satisfied_targets(gear);
-        const target_sat = Object.keys(targets_for_p).length;
+        const target_sat = Object.keys(targets_for_p).length + sec_needed_p;
         let needed_gain = Math.max(0, target_sat - curr_sat);
 
         let piece_val_gain = 0.0;
         let piece_weighted_val_gain = 0.0;
-        for (const [t_attr, min_t] of Object.entries(targets_for_p)) {
-          const t_val = (TIER_VALUES[t_attr] || [])[min_t - 1] || 0.0;
-          const curr_attr_val = gear.lines.filter(l => l.attribute === t_attr).reduce((a, b) => a + b.value, 0.0);
+        for (const td of target_details_map[p]) {
+          if (td.is_secondary) continue;
+          const t_attr = td.attr;
+          const t_val = td.min_value;
+          const curr_attr_val = td.current_value;
           const glob_def = global_stats.sum_deficits[t_attr] || 0.0;
-          if (glob_def > 0) {
+          if (glob_def > 0 && t_val > 0) {
             const val_gap = Math.min(glob_def, Math.max(0.0, t_val - curr_attr_val));
             const attr_w = (ATTRIBUTE_PRIORITIES[t_attr] || 50) / 100.0;
             piece_val_gain += val_gap;
@@ -1363,11 +2308,14 @@
           }
         }
 
-        if (needed_gain === 0 && piece_weighted_val_gain > 0.1) {
+        if (needed_gain === 0 && piece_weighted_val_gain > 0.1 && plan.recommended_action !== "none") {
           needed_gain = 1;
         }
 
-        const eff_cost = (plan.recommended_action === "change_effects") ? plan.stage1_modules : plan.stage2_modules;
+        const eff_cost = plan.next_milestone_modules !== undefined
+          ? plan.next_milestone_modules
+          : (plan.recommended_action === "change_effects" ? plan.stage1_modules : plan.stage2_modules);
+
         let roi = 0.0;
         if (this.strategy_mode === "ceiling" && piece_weighted_val_gain > 0) {
           roi = piece_weighted_val_gain / Math.max(0.5, eff_cost);
@@ -1375,39 +2323,45 @@
           roi = needed_gain / Math.max(0.5, eff_cost);
         }
 
+        if (needed_gain > 0 && plan.recommended_action !== "none") {
+          total_rem_mods += plan.expected_modules;
+          total_rem_keys += plan.expected_keys;
+        }
+
         pieces_analysis[p] = {
           piece: p,
           piece_name: PIECE_NAMES_CN[p],
           assigned_targets: targets_for_p,
+          target_details: target_details_map[p],
+          potential: piece_potentials[p],
           currently_satisfied: curr_sat,
-          needed_gain: needed_gain,
-          piece_val_gain: Math.round(piece_val_gain * 100) / 100,
-          piece_weighted_val_gain: Math.round(piece_weighted_val_gain * 100) / 100,
-          plan: plan,
-          roi: roi
+          needed_gain,
+          piece_val_gain: Number(piece_val_gain.toFixed(2)),
+          piece_weighted_val_gain: Number(piece_weighted_val_gain.toFixed(2)),
+          plan,
+          roi
         };
       }
 
-      const pieces_with_sub2_satisfied = PIECES.filter(p => {
-        const assigned_cnt = Object.keys(pieces_analysis[p].assigned_targets).length;
-        return pieces_analysis[p].currently_satisfied < Math.min(2, assigned_cnt);
-      });
+      const pieces_with_sub2_satisfied = PIECES.filter(
+        p => pieces_analysis[p].currently_satisfied < Math.min(2, Object.keys(pieces_analysis[p].assigned_targets).length)
+      );
 
       let best_p = null;
       let best_score = -9999.0;
 
       for (const p of PIECES) {
         const analysis = pieces_analysis[p];
-        if (analysis.needed_gain === 0) continue;
+        if (analysis.needed_gain === 0 || analysis.plan.recommended_action === "none") continue;
 
         const plan = analysis.plan;
         const gear = this.gear_set[p];
+
         const present_target_count = gear.lines.filter(l => l.attribute && l.attribute in this.target_counts).length;
         const is_blank_piece = (present_target_count === 0);
-        const blank_pieces_exist = PIECES.some(other_p => {
-          if (other_p === p) return false;
-          return this.gear_set[other_p].lines.filter(l => l.attribute && l.attribute in this.target_counts).length === 0;
-        });
+        const blank_pieces_exist = PIECES.some(
+          other_p => other_p !== p && this.gear_set[other_p].lines.filter(l => l.attribute && l.attribute in this.target_counts).length === 0
+        );
 
         let washes_away_target = false;
         let washes_away_satisfied_attr = false;
@@ -1417,11 +2371,7 @@
             if (line.attribute && line.attribute in this.target_counts) {
               if (!plan.lock_indices.includes(l_idx)) {
                 washes_away_target = true;
-                const curr_tot = global_stats.total_sums[line.attribute] || 0.0;
-                const t_tot = global_stats.target_sums[line.attribute] || 0.0;
-                if (curr_tot >= t_tot - 1e-4) {
-                  washes_away_satisfied_attr = true;
-                }
+                if (global_stats.satisfied_by_sum[line.attribute]) washes_away_satisfied_attr = true;
               }
             } else if (line.attribute && this.is_secondary_enabled && this.secondary_attrs.includes(line.attribute)) {
               if (line.tier >= this.secondary_min_tier && !plan.lock_indices.includes(l_idx)) {
@@ -1431,58 +2381,43 @@
           });
         }
 
-        const needed_primary_on_p = Object.keys(analysis.assigned_targets).filter(a => a in this.target_counts && !gear.lines.some(l => l.attribute === a)).length;
+        const needed_primary_on_p = Object.keys(analysis.assigned_targets).filter(
+          a => (a in this.target_counts) && !gear.lines.some(l => l.attribute === a)
+        ).length;
 
-        let score = 0.0;
+        let score;
         if (this.strategy_mode === "speed") {
           score = analysis.roi * 100.0;
-
           const is_two_lock_fishing = (
             plan.recommended_action === "change_effects" &&
             plan.lock_indices.length === 2 &&
             !plan.lock_indices.includes(2)
           );
-          if (is_two_lock_fishing && pieces_with_sub2_satisfied.length > 0) {
-            score -= 500.0;
-          }
-
+          if (is_two_lock_fishing && pieces_with_sub2_satisfied.length > 0) score -= 500.0;
           if (plan.recommended_action === "reset_attributes") score += 35.0;
           if (plan.lock_indices.includes(1)) score += 35.0;
           else if (plan.lock_indices.includes(2)) score += 50.0;
 
-          // 1-lock slot 3 secondary preservation bonus
           if (plan.lock_indices.includes(2) && this.is_secondary_enabled) {
-            if (this.secondary_attrs.includes(gear.lines[2].attribute)) {
-              score += 35.0;
-            }
+            if (this.secondary_attrs.includes(gear.lines[2].attribute)) score += 35.0;
           }
-
-          // Anti-crowding inversion: do not lock slot 2 secondary to force primary into 3-slot
-          if (plan.lock_indices.includes(1) &&
-              this.is_secondary_enabled &&
-              this.secondary_attrs.includes(gear.lines[1].attribute) &&
-              !plan.lock_indices.includes(2) &&
-              needed_primary_on_p > 0) {
+          if (
+            plan.lock_indices.includes(1) &&
+            this.secondary_attrs.includes(gear.lines[1].attribute) &&
+            !plan.lock_indices.includes(2) &&
+            needed_primary_on_p > 0
+          ) {
             score -= 250.0;
           }
-
           if (is_blank_piece) score += 80.0;
-          else if (plan.recommended_action === "change_effects" && plan.lock_indices.length === 0) {
-            score += 10.0;
-          }
+          else if (plan.recommended_action === "change_effects" && plan.lock_indices.length === 0) score += 10.0;
         } else {
           score = analysis.roi * 50.0;
-
           if (plan.lock_indices.includes(2)) score += 80.0;
           if (plan.lock_indices.includes(1)) score += 45.0;
           if (plan.lock_indices.includes(0) && !plan.lock_indices.includes(2)) score -= 60.0;
-
-          if ("elemental_damage" in analysis.assigned_targets && !gear.lines.some(l => l.attribute === "elemental_damage")) {
-            score += 40.0;
-          } else if ("atk" in analysis.assigned_targets && !gear.lines.some(l => l.attribute === "atk")) {
-            score += 20.0;
-          }
-
+          if ("elemental_damage" in analysis.assigned_targets && !gear.lines.some(l => l.attribute === "elemental_damage")) score += 40.0;
+          else if ("atk" in analysis.assigned_targets && !gear.lines.some(l => l.attribute === "atk")) score += 20.0;
           if (is_blank_piece) score += 60.0;
 
           const is_two_lock_fishing = (
@@ -1490,10 +2425,7 @@
             plan.lock_indices.length === 2 &&
             !plan.lock_indices.includes(2)
           );
-          if (is_two_lock_fishing && pieces_with_sub2_satisfied.length > 0) {
-            score -= 600.0;
-          }
-
+          if (is_two_lock_fishing && pieces_with_sub2_satisfied.length > 0) score -= 600.0;
           if (plan.recommended_action === "reset_attributes") score += 40.0;
         }
 
@@ -1508,81 +2440,102 @@
       }
 
       if (!best_p) {
-        for (const p of PIECES) {
-          if (pieces_analysis[p].needed_gain > 0) {
-            best_p = p;
-            break;
-          }
-        }
+        best_p = PIECES.find(p => pieces_analysis[p].needed_gain > 0) || PIECES[0];
       }
 
       const best_analysis = pieces_analysis[best_p];
       const best_plan = best_analysis.plan;
       const chosen_gear = this.gear_set[best_p];
 
-      const recommended_locks = best_plan.lock_indices.slice();
+      const recommended_locks = [...best_plan.lock_indices];
+      const lock_types_raw = Object.assign({}, best_plan.lock_types || {});
+      const lock_details_raw = Object.assign({}, best_plan.lock_details || {});
+
       chosen_gear.lines.forEach((line, idx) => {
-        if (line.lock_type === "module" && !recommended_locks.includes(idx)) {
-          recommended_locks.push(idx);
+        if (line.lock_type === "module") {
+          if (!recommended_locks.includes(idx)) recommended_locks.push(idx);
+          lock_types_raw[idx] = "module";
+          if (!(idx in lock_details_raw)) {
+            lock_details_raw[idx] = {
+              lock_type: "module",
+              existing_perm: true,
+              lock_pos: recommended_locks.length,
+              perm_module_fee: 0,
+              key_per_roll: 0,
+              n_hold: 0.0,
+              reason: "已有🔷永久锁 (0新增成本)"
+            };
+          }
         }
       });
       recommended_locks.sort((a, b) => a - b);
 
       const recommended_unlocks = [];
       chosen_gear.lines.forEach((line, idx) => {
-        if (!recommended_locks.includes(idx) && line.is_locked) {
-          if (line.lock_type !== "module") {
-            recommended_unlocks.push(idx);
-          }
+        if (!recommended_locks.includes(idx) && line.is_locked && line.lock_type !== "module") {
+          recommended_unlocks.push(idx);
         }
       });
 
-      const action_name = (best_plan.recommended_action === "change_effects")
+      const recommended_lock_map = {};
+      const recommended_lock_details = [];
+      for (const idx of recommended_locks) {
+        const line = chosen_gear.lines[idx];
+        const info = lock_details_raw[idx] || {};
+        const ltype = info.lock_type || lock_types_raw[idx] || "key";
+        recommended_lock_map[String(idx)] = ltype;
+        recommended_lock_details.push({
+          slot: idx,
+          attr: line.attribute,
+          attr_short: ATTRIBUTE_SHORT_CN[line.attribute] || line.attribute || "空槽",
+          tier: line.tier,
+          lock_type: ltype,
+          existing_perm: Boolean(info.existing_perm),
+          perm_module_fee: info.perm_module_fee || 0,
+          key_per_roll: info.key_per_roll || 0,
+          n_hold: info.n_hold || 0.0,
+          reason: info.reason || ""
+        });
+      }
+
+      const action_name = best_plan.recommended_action === "change_effects"
         ? "【变更效果】(Change Effects)"
         : "【重新设置数值】(Reset Attributes)";
-
       const cost_per_roll = best_plan.cost_per_roll;
-      const num_locks = recommended_locks.length;
-      let key_cost_per_roll = 0;
-      if (num_locks === 1) key_cost_per_roll = CUSTOM_LOCK_KEY_COST[1];
-      else if (num_locks >= 2) key_cost_per_roll = CUSTOM_LOCK_KEY_COST[1] + CUSTOM_LOCK_KEY_COST[2];
+      const key_cost_per_roll = best_plan.key_cost_per_roll || 0;
+      const module_perm_fee = best_plan.perm_module_lock_cost || 0;
 
-      let module_perm_fee = 0;
-      if (num_locks === 1) module_perm_fee = CUSTOM_MODULE_PERM_LOCK_COST[1];
-      else if (num_locks >= 2) module_perm_fee = CUSTOM_MODULE_PERM_LOCK_COST[1] + CUSTOM_MODULE_PERM_LOCK_COST[2];
-
-      const target_names_str = Object.keys(best_analysis.assigned_targets).map(k => ATTRIBUTE_SHORT_CN[k] || k).join("、");
-      const mode_title = (this.strategy_mode === "speed") ? "🚀 **速成达标**" : "👑 **极限上限**";
+      const mode_title = this.strategy_mode === "speed" ? "🚀 **速成达标**" : "👑 **极限上限**";
+      const action_short = best_plan.recommended_action === "change_effects" ? "变更效果" : "重设数值";
       const rationale_lines = [
-        `${mode_title}：【${PIECE_NAMES_CN[best_p]}】承载目标 [${target_names_str}]。`
+        `${mode_title}：当前最推荐洗练【${PIECE_NAMES_CN[best_p]}】执行 **${action_short}**。`
       ];
 
       if (global_stats.is_primary_satisfied && !global_stats.is_all_satisfied) {
-        rationale_lines.push(`✨ **副词条补充阶段**：全部主词条已达成！当前正在为【${PIECE_NAMES_CN[best_p]}】补充圈选副词条以冲刺 12 词条满配。`);
+        rationale_lines.push(`✨ **副词条补充阶段**：主词条总和已全部达成！正在为【${PIECE_NAMES_CN[best_p]}】补充副词条冲刺 12 词条。`);
       }
 
       if (best_plan.recommended_action === "reset_attributes") {
-        rationale_lines.push("✨ **策略建议**：词条种类已集齐，直接【重新设置数值】冲高阶（新机制不重阶，无洗掉词条风险）。");
+        rationale_lines.push("🎯 **直接洗数值**：该件目标词条已齐，重设数值不重阶且无洗掉词条风险。");
+        if (recommended_lock_details.length > 0) {
+          const descs = recommended_lock_details.map(ld => `${ld.slot + 1}槽 ${ld.attr_short}T${ld.tier} ➔ ${ld.lock_type === "module" ? "🔷模块锁" : "🔑钥匙锁"} (${ld.reason})`);
+          rationale_lines.push(`🔒 **EV 混锁建议**：${descs.join("；")}。`);
+        }
       } else {
-        if (num_locks > 0) {
-          const locked_names = recommended_locks.map(i => `第${i+1}栏 (${ATTRIBUTE_SHORT_CN[chosen_gear.lines[i].attribute] || ''} T${chosen_gear.lines[i].tier})`);
-          rationale_lines.push(`🔒 **锁定方案**：锁定 ${locked_names.join(", ")}，洗剩余栏位成本最低。`);
-          if (recommended_locks.includes(1) && !recommended_locks.includes(0)) {
-            const slot2_attr = ATTRIBUTE_SHORT_CN[chosen_gear.lines[1].attribute] || '';
-            const slot2_t = chosen_gear.lines[1].tier;
-            rationale_lines.push(`💎 **保留2槽锁洗1槽**：第 2 栏【${slot2_attr} T${slot2_t}】出现率仅 50% 极其珍贵，果断锁定保护！利用 1 槽 100% 天然必出特性，以 2 模块/抽超低成本定向洗出 1 槽目标词条。`);
-          }
+        if (recommended_lock_details.length > 0) {
+          const descs = recommended_lock_details.map(ld => `${ld.slot + 1}槽 ${ld.attr_short}T${ld.tier} ➔ ${ld.lock_type === "module" ? "🔷模块锁" : "🔑钥匙锁"} (${ld.reason})`);
+          rationale_lines.push(`🔒 **智能锁位分配**：${descs.join("；")}。`);
         } else {
-          rationale_lines.push("⚡ **洗练建议**：保持 **0 锁直接洗**（每次 1 模块），优先出 2/3 槽目标词条。");
-          if (chosen_gear.lines[0].attribute in best_analysis.assigned_targets && chosen_gear.lines[0].tier < 12) {
-            const slot1_attr_name = ATTRIBUTE_SHORT_CN[chosen_gear.lines[0].attribute] || '';
-            const slot1_tier = chosen_gear.lines[0].tier;
-            rationale_lines.push(`💡 **1 槽暂不锁**：当前 1 槽【${slot1_attr_name} T${slot1_tier}】为白字。1 槽天然必出，白字不值得锁；留 0 锁抽后槽，并保留未来冲击 T12+ 蓝黑极品空间。`);
+          rationale_lines.push("⚡ **0 锁直接洗**：仅 1 石/抽，利用 2/3 槽稀缺位置出高价值词条再锁。");
+          if ((chosen_gear.lines[0].attribute in best_analysis.assigned_targets) && chosen_gear.lines[0].tier < 12) {
+            const s1_attr = ATTRIBUTE_SHORT_CN[chosen_gear.lines[0].attribute] || "";
+            const s1_t = chosen_gear.lines[0].tier;
+            rationale_lines.push(`💡 **1 槽白字不锁**：1 槽【${s1_attr} T${s1_t}】100% 必出，白字不值得浪费锁资源。`);
           }
         }
       }
 
-      if (this.lock_mode === "key" && best_plan.expected_keys > 0) {
+      if (best_plan.expected_keys > 0) {
         rationale_lines.push(
           `📊 **花费拆解**：洗词条阶段 **~${best_plan.stage1_modules} 颗石头** (${best_plan.stage1_keys} 把钥匙) + 单独洗数值阶段 **~${best_plan.stage2_modules} 颗石头** (${best_plan.stage2_keys} 把钥匙) = 总计 **~${best_plan.expected_modules} 颗石头** (${best_plan.expected_keys} 把钥匙)。`
         );
@@ -1592,36 +2545,23 @@
         );
       }
 
-      const progress_items = [];
-      for (const [attr, t_sum] of Object.entries(global_stats.target_sums)) {
-        const c_sum = global_stats.total_sums[attr] || 0.0;
-        const attr_name = ATTRIBUTE_SHORT_CN[attr] || attr;
-        if (c_sum >= t_sum - 1e-4) {
-          progress_items.append ? progress_items.push(`${attr_name} ${c_sum.toFixed(2)}% (≥${t_sum.toFixed(2)}% ✓达标)`) : progress_items.push(`${attr_name} ${c_sum.toFixed(2)}% (≥${t_sum.toFixed(2)}% ✓达标)`);
-        } else {
-          progress_items.push(`${attr_name} ${c_sum.toFixed(2)}%/${t_sum.toFixed(2)}% (缺${(t_sum - c_sum).toFixed(2)}%)`);
-        }
-      }
-      if (progress_items.length > 0) {
-        rationale_lines.push(`🎯 **综合数值进度**：${progress_items.join("，")}。`);
-      }
-
-      if (this.strategy_mode === "ceiling") {
-        rationale_lines.push("👑 **上限导向**：核心词条后置（2/3 槽锁死），1 槽保留 100% 必出特性用于后续冲极品黑字。");
-      }
-
-      const decision_tree = this._build_decision_tree(best_p, chosen_gear, best_plan, best_analysis.assigned_targets);
+      const decision_tree = this._build_decision_tree(best_p, chosen_gear, best_plan, best_analysis.target_details, recommended_locks);
 
       return {
         status: "ready",
         recommended_piece: best_p,
         recommended_piece_name: PIECE_NAMES_CN[best_p],
         action_type: best_plan.recommended_action,
-        action_name: action_name,
+        action_name,
         locks: recommended_locks,
         unlocks: recommended_unlocks,
-        cost_per_roll: cost_per_roll,
-        key_cost_per_roll: key_cost_per_roll,
+        recommended_lock_map,
+        recommended_lock_details,
+        recommended_targets: best_analysis.target_details,
+        piece_targets_details: target_details_map,
+        piece_potentials,
+        cost_per_roll,
+        key_cost_per_roll,
         perm_module_lock_cost: module_perm_fee,
         stage1_modules: best_plan.stage1_modules,
         stage1_keys: best_plan.stage1_keys,
@@ -1629,56 +2569,61 @@
         stage2_keys: best_plan.stage2_keys,
         expected_modules: best_plan.expected_modules,
         expected_keys: best_plan.expected_keys,
+        total_remaining_modules: Number(total_rem_mods.toFixed(1)),
+        total_remaining_keys: Math.round(total_rem_keys),
         formula_modules: best_plan.formula_modules,
         formula_keys: best_plan.formula_keys,
         lock_mode: this.lock_mode,
         strategy_mode: this.strategy_mode,
         rationale: rationale_lines.join("\n\n"),
-        decision_tree: decision_tree,
-        global_stats: global_stats,
-        ceiling_analysis: ceiling_analysis,
-        pieces_analysis: pieces_analysis
+        decision_tree,
+        global_stats,
+        ceiling_analysis,
+        pieces_analysis
       };
     }
 
-    _build_decision_tree(piece, gear, plan, assigned_targets) {
+    _build_decision_tree(piece, gear, plan, target_details, recommended_locks) {
       const tree = [];
-      const target_keys = Object.keys(assigned_targets);
-
       if (plan.recommended_action === "reset_attributes") {
-        tree.push({
-          condition: "若数值阶级跃迁至期望标准 (T12+ 蓝黑字)",
-          action: "果断【应用新数值】，该部位正式达标。",
-          type: "success"
-        });
-        tree.push({
-          condition: "若新数值未达标",
-          action: "选择【维持原数值】，继续重设数值。",
-          type: "retry"
-        });
-      } else {
-        const missing_attrs = target_keys.filter(a => !gear.lines.some(l => l.attribute === a));
-        if (missing_attrs.length > 0) {
-          const sample_attr_name = ATTRIBUTE_SHORT_CN[missing_attrs[0]] || missing_attrs[0];
-          tree.push({
-            condition: `若下一抽洗出目标词条【${sample_attr_name}】`,
-            action: "选择【应用新效果】并转锁，继续洗其余空位。",
-            type: "success"
-          });
+        const unmet_td = target_details.filter(td => td.status !== "satisfied");
+        let cond_hit = "若待提阶词条跃迁至达标线";
+        if (unmet_td.length > 0) {
+          const req_strs = unmet_td.slice(0, 2).map(td => (
+            td.is_reduced_by_sum ? `${td.attr_short} ≥${td.min_value.toFixed(1)}% (T${td.min_tier}+)` : `${td.attr_short} T${td.min_tier}+`
+          ));
+          cond_hit = `若洗出 ${req_strs.join(" / ")}`;
         }
-        tree.push({
-          condition: "若出现其他目标词条（如攻击/装弹等）",
-          action: "保留并根据全局 4 件套缺口评估是否转洗其他部位。",
-          type: "pivot"
-        });
-        tree.push({
-          condition: "若全为无效词条或空槽",
-          action: "选择【维持原效果】，继续洗练。",
-          type: "retry"
-        });
-      }
+        tree.push({ tag: "达标", condition: cond_hit, action: "【应用新数值】，达标位转锁/毕业", type: "success" });
+        tree.push({ tag: "小涨", condition: "若主力槽升阶但未满当前线", action: "应用保底不重阶阶位再续洗", type: "pivot" });
+        tree.push({ tag: "未升", condition: "若总阶降低或无效持平", action: "【维持原数值】绝不覆盖", type: "retry" });
+      } else {
+        const missing_td = target_details.filter(td => td.status === "missing");
+        const pri_missing = missing_td.filter(td => !td.is_secondary);
+        const open_slot_cnt = 3 - recommended_locks.length;
 
-      return tree;
+        if (pri_missing.length > 0) {
+          const m0 = pri_missing[0];
+          const req_suffix = m0.is_reduced_by_sum ? ` (需≥${m0.min_value.toFixed(1)}%/T${m0.min_tier}+)` : "";
+          const other_names = pri_missing.slice(0, 2).map(td => td.attr_short).join("、");
+          if (open_slot_cnt <= 1) {
+            tree.push({ tag: "命中", condition: `若空位洗出 ${other_names}${req_suffix}`, action: "【应用新效果】，视阶决定毕业或微调", type: "success" });
+          } else {
+            tree.push({ tag: "命中", condition: `若 2/3 槽洗出 ${other_names}${req_suffix}`, action: "【应用并转锁】稀有后槽，续洗余位", type: "success" });
+          }
+        } else {
+          tree.push({ tag: "命中", condition: "若 2/3 槽出现候选副词条", action: "【应用并锁后槽】补齐 12 词条", type: "success" });
+        }
+
+        if (!recommended_locks.includes(0) && pri_missing.length > 0) {
+          tree.push({ tag: "1槽", condition: `若仅 1 槽出 ${pri_missing[0].attr_short} 白字 (<T12)`, action: "留待收尾再取或 T12+ 再锁，防锁死 1 槽", type: "pivot" });
+        } else {
+          tree.push({ tag: "副池", condition: "若后槽出现暴击/暴伤等通用强词条", action: "视本件锁位富余与否决定转洗他件", type: "pivot" });
+        }
+
+        tree.push({ tag: "未中", condition: "若全为无关杂词条或少于现有有效条数", action: "【维持原效果】不退步，继续洗", type: "retry" });
+      }
+      return tree.slice(0, 3);
     }
   }
 
@@ -2172,6 +3117,13 @@
     ATTRIBUTE_SHORT_CN,
     ATTRIBUTE_PRIORITIES,
     SLOT_POSITION_VALUES,
+    SLOT_POTENTIAL_WEIGHTS,
+    BASE_PRIMARY_POTENTIAL,
+    SECONDARY_POOL_POTENTIAL,
+    REAR_DUAL_SYNERGY_BONUS,
+    DEFAULT_KEY_PER_MODULE_RATE,
+    SECONDARY_CANDIDATE_ATTRIBUTES,
+    DEFAULT_SECONDARY_ATTRIBUTES,
     TIER_WEIGHTS,
     TIER_VALUES,
     CUSTOM_LOCK_KEY_COST,
@@ -2183,6 +3135,11 @@
     get_tier_color_type,
     get_tier_label,
     value_to_closest_tier,
+    min_tier_for_value,
+    get_potential_grade,
+    compute_slot_potential_score,
+    compute_effective_exchange_rate,
+    compute_erlang_cdf,
     get_template_by_id,
 
     LineState,

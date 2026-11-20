@@ -3,7 +3,8 @@ Constants and data tables for NIKKE Overload Gear System.
 Reference: https://nikke.gg/overload-equipment/ and in-game specifications.
 """
 
-from typing import Dict, List, Tuple
+import math
+from typing import Any, Dict, List, Optional, Tuple
 
 # Equipment pieces
 PIECES = ["head", "torso", "arms", "legs"]
@@ -205,3 +206,172 @@ def value_to_closest_tier(attr_key: str, value: float) -> int:
             min_diff = diff
             closest_tier = idx
     return closest_tier
+
+
+# =========================================================================
+# v3 Potential Score & Smart EV Hybrid Lock Constants / Helpers
+# =========================================================================
+
+# Scarcity weights for slots 1/2/3 corresponding to 100% / 50% / 30% appearance rates
+SLOT_POTENTIAL_WEIGHTS: List[float] = [1.00, 1.85, 3.20]
+
+# Minimum baseline weight for user-selected primary attributes & scarcity benchmark
+BASE_PRIMARY_POTENTIAL: float = 72.0
+SECONDARY_POOL_POTENTIAL: float = 28.0
+REAR_DUAL_SYNERGY_BONUS: float = 25.0
+
+# Kraken weekly benchmark: 1 Custom Module ~= 30 Keys => N* = 3.0 rolls break-even
+DEFAULT_KEY_PER_MODULE_RATE: float = 30.0
+
+
+def min_tier_for_value(attr_key: str, min_value: float) -> int:
+    """Return the minimum Tier (1-15) whose value >= min_value."""
+    if min_value <= 0:
+        return 1
+    if attr_key not in TIER_VALUES:
+        return 11
+    tiers = TIER_VALUES[attr_key]
+    for idx, t_val in enumerate(tiers, start=1):
+        if t_val >= min_value - 1e-6:
+            return idx
+    return 15
+
+
+def get_potential_grade(score: float) -> Tuple[str, str]:
+    """Map piece potential score to (grade_label, grade_tier_class)."""
+    if score >= 680:
+        return ("SSS", "sss")
+    if score >= 500:
+        return ("S", "s")
+    if score >= 340:
+        return ("A", "a")
+    if score >= 180:
+        return ("B", "b")
+    return ("C", "c")
+
+
+def compute_slot_potential_score(
+    slot_idx: int,
+    attr_key: Optional[str],
+    tier: int,
+    primary_targets: Optional[List[str]] = None,
+    secondary_pool: Optional[List[str]] = None,
+    min_tier: int = 11,
+    urgency: float = 1.0,
+) -> Dict[str, Any]:
+    """
+    Compute target-aware potential score for a single gear slot.
+    S_slot(i, a, t) = W_slot(i) * P_attr(a) * U(a) * M_tier(i, t, t_min)
+    """
+    if not attr_key or attr_key not in ATTRIBUTE_WEIGHTS:
+        return {
+            "score": 0.0,
+            "is_primary": False,
+            "is_secondary": False,
+            "inversion_penalty": False,
+            "tier_mult": 0.0,
+        }
+
+    primary_set = set(primary_targets or [])
+    secondary_set = set(secondary_pool or [])
+    is_primary = attr_key in primary_set
+    is_secondary = (not is_primary) and (attr_key in secondary_set)
+
+    if not is_primary and not is_secondary:
+        return {
+            "score": 0.0,
+            "is_primary": False,
+            "is_secondary": False,
+            "inversion_penalty": False,
+            "tier_mult": 0.0,
+        }
+
+    w_slot = SLOT_POTENTIAL_WEIGHTS[slot_idx] if 0 <= slot_idx < len(SLOT_POTENTIAL_WEIGHTS) else 1.0
+
+    if is_primary:
+        base_prio = float(ATTRIBUTE_PRIORITIES.get(attr_key, 10))
+        p_attr = max(base_prio, BASE_PRIMARY_POTENTIAL)
+        if ATTRIBUTE_WEIGHTS.get(attr_key, 12) == 10:
+            p_attr *= 1.08
+    else:
+        p_attr = SECONDARY_POOL_POTENTIAL
+
+    t = max(1, min(15, int(tier or 1)))
+    t_min = max(1, min(15, int(min_tier or 11)))
+    inversion_penalty = False
+
+    if t >= 15:
+        m_tier = 1.65
+    elif t == 14:
+        m_tier = 1.45
+    elif t == 13:
+        m_tier = 1.32
+    elif t == 12:
+        m_tier = 1.20
+    elif t >= t_min:
+        m_tier = 1.00 + 0.02 * (t - t_min)
+    else:
+        m_tier = 0.78 + 0.02 * t
+        if slot_idx == 0:
+            # Slot 1 white (< min_tier and < 12) inversion penalty: 100% base appearance makes locking bad
+            m_tier *= 0.35
+            inversion_penalty = True
+
+    score = w_slot * p_attr * max(0.5, float(urgency)) * m_tier
+    return {
+        "score": round(score, 2),
+        "is_primary": is_primary,
+        "is_secondary": is_secondary,
+        "inversion_penalty": inversion_penalty,
+        "tier_mult": round(m_tier, 3),
+    }
+
+
+def compute_effective_exchange_rate(
+    inventory_modules: Optional[int] = None,
+    inventory_keys: Optional[int] = None,
+    expected_rolls: float = 0.0,
+) -> float:
+    """
+    Dynamically adjust effective Keys-per-Module rate around benchmark 30.0 ([18.0, 48.0])
+    based on current user inventory scarcity.
+    """
+    rate = DEFAULT_KEY_PER_MODULE_RATE
+    if inventory_modules is None or inventory_keys is None:
+        return rate
+    inv_m = max(0, int(inventory_modules))
+    inv_k = max(0, int(inventory_keys))
+    if inv_m == 0 and inv_k == 0:
+        return rate
+
+    half_expected_keys = max(60.0, expected_rolls * 15.0)
+    if inv_k < 60 or (expected_rolls > 0 and inv_k < half_expected_keys and inv_m >= 5):
+        scarcity = 1.0 - min(1.0, inv_k / 60.0)
+        rate = max(18.0, DEFAULT_KEY_PER_MODULE_RATE - 12.0 * scarcity)
+    elif inv_m < 15 and inv_k >= 200:
+        mod_scarcity = 1.0 - min(1.0, inv_m / 15.0)
+        rate = min(48.0, DEFAULT_KEY_PER_MODULE_RATE + 18.0 * mod_scarcity)
+    return round(rate, 2)
+
+
+def compute_erlang_cdf(available: float, expected_mean: float, steps_shape: float = 2.0) -> float:
+    """
+    Compute Erlang-k cumulative probability P(Cost <= available) for mean expected cost `expected_mean`.
+    Approximates sum of `k` geometric/exponential roll milestones cleanly without external dependencies.
+    """
+    if expected_mean <= 0:
+        return 1.0
+    if available <= 0:
+        return 0.0
+    k = max(1, min(12, int(round(steps_shape))))
+    x = (k * float(available)) / float(expected_mean)
+    if x >= 500.0:
+        return 0.999
+    term = 1.0
+    tail_sum = 1.0
+    for j in range(1, k):
+        term *= x / j
+        tail_sum += term
+    cdf = 1.0 - math.exp(-x) * tail_sum
+    return round(max(0.01, min(0.999, cdf)), 4)
+

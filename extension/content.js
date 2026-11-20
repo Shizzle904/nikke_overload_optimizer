@@ -524,8 +524,8 @@
                 const m = txt.match(/(\d+(?:\.\d+)?)\s*%/);
                 const val = m ? parseFloat(m[1]) : 0;
                 const tier = getClosestTierFromVal(foundKey, val);
-                const isLocked = !!row.querySelector("[class*='lock'], svg") || !!row.closest("[class*='lock']");
-                slots.push({ attribute: foundKey, value: val, tier: tier, lock_type: isLocked ? 'module' : 'none', is_locked: isLocked });
+                // BlablaLink does not expose in-game lock state; default to 'none' cleanly
+                slots.push({ attribute: foundKey, value: val, tier: tier, lock_type: 'none', is_locked: false });
               }
             } else {
               // Line text fallback

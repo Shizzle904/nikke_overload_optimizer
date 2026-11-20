@@ -200,8 +200,13 @@ class ApiHandler(SimpleHTTPRequestHandler):
         gear_data = data.get("gear_set", {})
         target_counts = data.get("targets", {})
         min_tiers = data.get("min_tiers", {})
-        lock_mode = data.get("lock_mode", "key")  # "key" or "module"
+        lock_mode = data.get("lock_mode", "smart")  # "smart", "key" or "module"
         strategy_mode = data.get("strategy_mode", "speed")  # "speed" or "ceiling"
+        secondary_attrs = data.get("secondary_attrs")
+        secondary_min_tier = data.get("secondary_min_tier", 11)
+        inventory = data.get("inventory") or {}
+        inv_modules = inventory.get("modules")
+        inv_keys = inventory.get("keys")
 
         gear_set: Dict[str, GearState] = {}
         for p in PIECES:
@@ -215,7 +220,11 @@ class ApiHandler(SimpleHTTPRequestHandler):
             target_counts=target_counts,
             min_tiers=min_tiers,
             lock_mode=lock_mode,
-            strategy_mode=strategy_mode
+            strategy_mode=strategy_mode,
+            secondary_attrs=secondary_attrs,
+            secondary_min_tier=secondary_min_tier,
+            inventory_modules=inv_modules,
+            inventory_keys=inv_keys,
         )
         res = optimizer.compute_next_best_action()
         self.send_json_response(res)
