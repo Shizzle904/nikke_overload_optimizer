@@ -334,6 +334,109 @@ class TestV3Algorithms(unittest.TestCase):
             if os.path.exists(probe_path):
                 os.remove(probe_path)
 
+    def test_neon_secondary_slot_present_below_tier_status(self):
+        """
+        Regression test for user-reported Neon screenshot bug:
+        11 primary targets (1 secondary slot capacity), Arms Slot 2 has crit_rate T6 while secondary
+        pool is [crit_damage, crit_rate] @ T8+. Must report present_secondary_count=1, slots_remaining=0,
+        upgrade_needed=1, and UI must show '已有 1/1 槽 (待升至 T8+)' instead of '剩余 1 槽空间待补足'.
+        """
+        neon_gear = {
+            "head": GearState([LineState("charge_speed", 9), LineState("atk", 9), LineState("elemental_damage", 10)]),
+            "torso": GearState([LineState("charge_speed", 14), LineState("elemental_damage", 9), LineState("max_ammo", 10)]),
+            "arms": GearState([LineState("charge_speed", 15), LineState("crit_rate", 6), LineState("elemental_damage", 10)]),
+            "legs": GearState([LineState("charge_speed", 11), LineState("elemental_damage", 11), LineState("atk", 1)]),
+        }
+        opt = OverloadOptimizer(
+            gear_set=neon_gear,
+            target_counts={"elemental_damage": 4, "atk": 2, "charge_speed": 4, "max_ammo": 1},
+            min_tiers={"elemental_damage": 11, "atk": 11, "charge_speed": 12, "max_ammo": 11},
+            secondary_attrs=["crit_damage", "crit_rate"],
+            secondary_min_tier=8,
+            lock_mode="smart",
+        )
+        g = opt.get_global_stats()
+        self.assertEqual(g["secondary_capacity"], 1)
+        self.assertEqual(g["present_secondary_count"], 1)
+        self.assertEqual(g["total_secondary_count"], 0)
+        self.assertEqual(g["secondary_slots_remaining"], 0)
+        self.assertEqual(g["secondary_upgrade_needed"], 1)
+        self.assertFalse(g["secondary_satisfied"])
+
+        if not os.path.exists(CHROME_PATH):
+            self.skipTest("Chrome executable not found")
+
+        html_path = os.path.join(PROJECT_ROOT, "extension", "sidepanel.html")
+        probe_path = os.path.join(PROJECT_ROOT, "extension", "_tmp_neon_sec_test.html")
+        try:
+            with open(html_path, "r", encoding="utf-8") as f:
+                src_html = f.read()
+
+            probe_js = """
+            <script>
+              window.addEventListener('load', () => {
+                setTimeout(() => {
+                  const s = window.sidepanelState;
+                  s.gearSet = {
+                    head: { lines: [{ attribute: 'charge_speed', tier: 9, value: 4.33, lock_type: 'none' }, { attribute: 'atk', tier: 9, value: 10.4, lock_type: 'none' }, { attribute: 'elemental_damage', tier: 10, value: 22.15, lock_type: 'none' }] },
+                    torso: { lines: [{ attribute: 'charge_speed', tier: 14, value: 5.8, lock_type: 'none' }, { attribute: 'elemental_damage', tier: 9, value: 20.75, lock_type: 'none' }, { attribute: 'max_ammo', tier: 10, value: 64.82, lock_type: 'none' }] },
+                    arms: { lines: [{ attribute: 'charge_speed', tier: 15, value: 6.09, lock_type: 'none' }, { attribute: 'crit_rate', tier: 6, value: 4.0, lock_type: 'none' }, { attribute: 'elemental_damage', tier: 10, value: 22.15, lock_type: 'none' }] },
+                    legs: { lines: [{ attribute: 'charge_speed', tier: 11, value: 4.92, lock_type: 'none' }, { attribute: 'elemental_damage', tier: 11, value: 23.56, lock_type: 'none' }, { attribute: 'atk', tier: 1, value: 4.77, lock_type: 'none' }] }
+                  };
+                  s.targetCounts = { elemental_damage: 4, atk: 2, charge_speed: 4, max_ammo: 1 };
+                  s.minTiers = { elemental_damage: 11, atk: 11, charge_speed: 12, max_ammo: 11 };
+                  s.secondaryAttrs = ['crit_damage', 'crit_rate'];
+                  const sel = document.getElementById('secondary-min-tier-select');
+                  sel.value = '8';
+                  sel.dispatchEvent(new Event('change', { bubbles: true }));
+
+                  const out = {};
+                  out.t8Quota = document.getElementById('secondary-quota-badge').innerText;
+                  out.t8Badges = document.getElementById('target-badges-container').innerText;
+                  out.t8Present = s.optimizationResult.global_stats.present_secondary_count;
+                  out.t8Rem = s.optimizationResult.global_stats.secondary_slots_remaining;
+
+                  sel.value = '6';
+                  sel.dispatchEvent(new Event('change', { bubbles: true }));
+                  out.t6Quota = document.getElementById('secondary-quota-badge').innerText;
+                  out.t6Sat = s.optimizationResult.global_stats.secondary_satisfied;
+
+                  const d = document.createElement('div');
+                  d.id = 'neon-probe-json';
+                  d.textContent = JSON.stringify(out);
+                  document.body.appendChild(d);
+                }, 200);
+              });
+            </script>
+            """
+            with open(probe_path, "w", encoding="utf-8") as f:
+                f.write(src_html.replace("</body>", probe_js + "\n</body>"))
+
+            file_url = "file:///" + probe_path.replace("\\", "/")
+            res = subprocess.run(
+                [CHROME_PATH, "--headless=new", "--disable-gpu", "--window-size=600,900", "--virtual-time-budget=2000", "--dump-dom", file_url],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=20,
+            )
+            self.assertEqual(res.returncode, 0)
+            import re
+            m = re.search(r'<div id="neon-probe-json">(.*?)</div>', res.stdout)
+            self.assertIsNotNone(m, "neon probe output missing")
+            p = json.loads(m.group(1))
+            self.assertEqual(p["t8Present"], 1)
+            self.assertEqual(p["t8Rem"], 0)
+            self.assertIn("已有 1/1 槽", p["t8Quota"])
+            self.assertIn("T8+", p["t8Quota"])
+            self.assertNotIn("剩余 1 槽空间待补足", p["t8Quota"])
+            self.assertIn("已有1条", p["t8Badges"])
+            self.assertIn("已补满 1/1 槽", p["t6Quota"])
+            self.assertTrue(p["t6Sat"])
+        finally:
+            if os.path.exists(probe_path):
+                os.remove(probe_path)
+
 
 if __name__ == "__main__":
     unittest.main()

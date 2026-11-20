@@ -128,19 +128,44 @@ class OverloadOptimizer:
             all(satisfied_by_sum.values()) if satisfied_by_sum else True
         )
 
-        # Secondary attribute statistics (counting non-primary lines matching secondary pool)
+        # Secondary attribute statistics (counting met vs present at any tier)
         sec_counts: Dict[str, int] = {k: 0 for k in self.secondary_attrs}
+        present_sec_counts: Dict[str, int] = {k: 0 for k in self.secondary_attrs}
         total_sec_count = 0
+        present_sec_count = 0
+        sec_items: List[Dict[str, Any]] = []
         if self.is_secondary_enabled:
             for piece_name, gear in self.gear_set.items():
-                for line in gear.lines:
-                    if line.attribute and line.attribute in self.secondary_attrs:
-                        if line.tier >= self.secondary_min_tier:
-                            sec_counts[line.attribute] = (
-                                sec_counts.get(line.attribute, 0) + 1
-                            )
+                for s_idx, line in enumerate(gear.lines):
+                    if line.attribute and line.attribute in self.secondary_attrs and line.attribute not in self.target_counts:
+                        present_sec_counts[line.attribute] = present_sec_counts.get(line.attribute, 0) + 1
+                        present_sec_count += 1
+                        is_met = line.tier >= self.secondary_min_tier
+                        if is_met:
+                            sec_counts[line.attribute] = sec_counts.get(line.attribute, 0) + 1
                             total_sec_count += 1
+                        sec_items.append(
+                            {
+                                "piece": piece_name,
+                                "piece_name": PIECE_NAMES_CN.get(piece_name, piece_name),
+                                "slot": s_idx + 1,
+                                "attr": line.attribute,
+                                "attr_short": ATTRIBUTE_SHORT_CN.get(line.attribute, line.attribute),
+                                "tier": line.tier,
+                                "met": is_met,
+                            }
+                        )
 
+        sec_slots_remaining = (
+            max(0, self.secondary_capacity - present_sec_count)
+            if self.is_secondary_enabled
+            else 0
+        )
+        sec_upgrade_needed = (
+            max(0, min(self.secondary_capacity, present_sec_count) - total_sec_count)
+            if self.is_secondary_enabled
+            else 0
+        )
         sec_satisfied = (
             total_sec_count >= self.secondary_capacity
             if self.is_secondary_enabled
@@ -168,6 +193,11 @@ class OverloadOptimizer:
             "secondary_capacity": self.secondary_capacity,
             "secondary_counts": sec_counts,
             "total_secondary_count": total_sec_count,
+            "present_secondary_counts": present_sec_counts,
+            "present_secondary_count": present_sec_count,
+            "secondary_items": sec_items,
+            "secondary_slots_remaining": sec_slots_remaining,
+            "secondary_upgrade_needed": sec_upgrade_needed,
             "secondary_satisfied": sec_satisfied,
             "is_all_satisfied": is_all_satisfied,
         }

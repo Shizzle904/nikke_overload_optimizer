@@ -1746,21 +1746,41 @@
         : true;
 
       const sec_counts = {};
-      for (const k of this.secondary_attrs) sec_counts[k] = 0;
+      const present_sec_counts = {};
+      for (const k of this.secondary_attrs) {
+        sec_counts[k] = 0;
+        present_sec_counts[k] = 0;
+      }
       let total_sec_count = 0;
+      let present_sec_count = 0;
+      const sec_items = [];
       if (this.is_secondary_enabled) {
         for (const p of PIECES) {
-          for (const line of this.gear_set[p].lines) {
-            if (line.attribute && this.secondary_attrs.includes(line.attribute)) {
-              if (line.tier >= this.secondary_min_tier) {
+          this.gear_set[p].lines.forEach((line, s_idx) => {
+            if (line.attribute && this.secondary_attrs.includes(line.attribute) && !(line.attribute in this.target_counts)) {
+              present_sec_counts[line.attribute] = (present_sec_counts[line.attribute] || 0) + 1;
+              present_sec_count++;
+              const is_met = line.tier >= this.secondary_min_tier;
+              if (is_met) {
                 sec_counts[line.attribute] = (sec_counts[line.attribute] || 0) + 1;
                 total_sec_count++;
               }
+              sec_items.push({
+                piece: p,
+                piece_name: PIECE_NAMES_CN[p] || p,
+                slot: s_idx + 1,
+                attr: line.attribute,
+                attr_short: ATTRIBUTE_SHORT_CN[line.attribute] || line.attribute,
+                tier: line.tier,
+                met: is_met
+              });
             }
-          }
+          });
         }
       }
 
+      const sec_slots_remaining = this.is_secondary_enabled ? Math.max(0, this.secondary_capacity - present_sec_count) : 0;
+      const sec_upgrade_needed = this.is_secondary_enabled ? Math.max(0, Math.min(this.secondary_capacity, present_sec_count) - total_sec_count) : 0;
       const sec_satisfied = this.is_secondary_enabled ? (total_sec_count >= this.secondary_capacity) : true;
       const is_all_satisfied = Object.keys(this.target_counts).length > 0 ? (is_primary_satisfied && sec_satisfied) : false;
 
@@ -1783,6 +1803,11 @@
         secondary_capacity: this.secondary_capacity,
         secondary_counts: sec_counts,
         total_secondary_count: total_sec_count,
+        present_secondary_counts: present_sec_counts,
+        present_secondary_count: present_sec_count,
+        secondary_items: sec_items,
+        secondary_slots_remaining: sec_slots_remaining,
+        secondary_upgrade_needed: sec_upgrade_needed,
         secondary_satisfied: sec_satisfied,
         is_all_satisfied
       };

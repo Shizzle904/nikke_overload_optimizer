@@ -2185,6 +2185,13 @@ select, input, button {
   border-color: rgba(16, 185, 129, 0.4);
   background: rgba(16, 185, 129, 0.08);
 }
+.target-badge.badge-partial {
+  border-color: rgba(245, 158, 11, 0.45);
+  background: rgba(245, 158, 11, 0.08);
+}
+.target-badge.badge-partial .badge-ratio {
+  color: #f59e0b;
+}
 .target-badge .badge-title {
   font-weight: 600;
   color: var(--text-primary);

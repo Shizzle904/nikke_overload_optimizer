@@ -1713,7 +1713,7 @@
     }
   }
 
-  function renderSecondaryTargetsUI() {
+  function renderSecondaryTargetsUI(optRes = null) {
     const container = document.getElementById("secondary-targets-container");
     const pillsContainer = document.getElementById("secondary-pills-container");
     const quotaBadge = document.getElementById("secondary-quota-badge");
@@ -1726,14 +1726,70 @@
       if (quotaBadge) {
         quotaBadge.innerText = "已满 12 主词条 (无需副词条)";
         quotaBadge.style.color = "var(--text-muted)";
+        quotaBadge.title = "";
       }
       pillsContainer.innerHTML = `<span style="font-size:11px; color:var(--text-muted); line-height:1.5;">主词条已达 12 槽物理上限，算法将全力冲刺主词条。</span>`;
       return;
     }
 
     if (quotaBadge) {
-      quotaBadge.innerText = `剩余 ${remainingSlots} 槽空间待补足`;
-      quotaBadge.style.color = "var(--accent-primary)";
+      const gStats = optRes && optRes.global_stats;
+      const secTierMin = (gStats && gStats.secondary_min_tier) || state.secondaryMinTier || 11;
+      let present = 0;
+      let met = 0;
+      let secItems = [];
+
+      if (gStats && typeof gStats.present_secondary_count === "number") {
+        present = gStats.present_secondary_count;
+        met = gStats.total_secondary_count || 0;
+        secItems = gStats.secondary_items || [];
+      } else {
+        const activeSecSet = new Set(state.secondaryAttrs.filter(a => !(a in state.targetCounts)));
+        if (activeSecSet.size > 0) {
+          state.pieces.forEach(p => {
+            const lines = (state.gearSet[p] && state.gearSet[p].lines) || [];
+            lines.forEach((line, sIdx) => {
+              if (line.attribute && activeSecSet.has(line.attribute)) {
+                present += 1;
+                const isMet = (line.tier || 1) >= secTierMin;
+                if (isMet) met += 1;
+                secItems.push({
+                  piece: p,
+                  piece_name: state.pieceNames[p] || p,
+                  slot: sIdx + 1,
+                  attr_short: state.attributeShort[line.attribute] || state.attributes[line.attribute] || line.attribute,
+                  tier: line.tier || 1,
+                  met: isMet
+                });
+              }
+            });
+          });
+        }
+      }
+
+      const unfilled = Math.max(0, remainingSlots - present);
+      const activePool = state.secondaryAttrs.filter(a => !(a in state.targetCounts));
+
+      if (activePool.length === 0) {
+        quotaBadge.innerText = `可配 ${remainingSlots} 槽 (未选副词条)`;
+        quotaBadge.style.color = "var(--text-muted)";
+      } else if (met >= remainingSlots) {
+        quotaBadge.innerText = `✓ 已补满 ${remainingSlots}/${remainingSlots} 槽 (≥T${secTierMin})`;
+        quotaBadge.style.color = "var(--accent-green)";
+      } else if (unfilled === 0) {
+        quotaBadge.innerText = `已有 ${Math.min(present, remainingSlots)}/${remainingSlots} 槽 (待升至 T${secTierMin}+)`;
+        quotaBadge.style.color = "var(--accent-gold)";
+      } else if (present > 0) {
+        quotaBadge.innerText = `已有 ${present}/${remainingSlots} 槽 (${met}达标) · 尚缺 ${unfilled} 槽`;
+        quotaBadge.style.color = "var(--accent-cyan)";
+      } else {
+        quotaBadge.innerText = `尚缺 ${unfilled}/${remainingSlots} 槽待洗`;
+        quotaBadge.style.color = "var(--accent-primary)";
+      }
+
+      quotaBadge.title = secItems.length > 0
+        ? "已识别副词条:\n" + secItems.map(it => `${it.piece_name} #${it.slot} ${it.attr_short} T${it.tier}${it.met ? ' ✓达标' : ` (低于门槛 T${secTierMin}+)`}`).join("\n")
+        : `主词条外共有 ${remainingSlots} 槽空余，尚未洗出已选副词条`;
     }
 
     const candidates = (window.NIKKE_CORE && window.NIKKE_CORE.SECONDARY_CANDIDATE_ATTRIBUTES) || [
@@ -1990,12 +2046,30 @@
     if (gStats && gStats.is_secondary_enabled) {
       const secCur = gStats.total_secondary_count || 0;
       const secCap = gStats.secondary_capacity || 0;
+      const secPresent = typeof gStats.present_secondary_count === "number" ? gStats.present_secondary_count : secCur;
       const secDone = Boolean(gStats.secondary_satisfied);
+      const minSecTier = gStats.secondary_min_tier || state.secondaryMinTier;
+      const secItems = gStats.secondary_items || [];
+      const secTitle = secItems.length > 0
+        ? secItems.map(it => `${it.piece_name} #${it.slot} ${it.attr_short} T${it.tier}${it.met ? ' ✓' : ` (<T${minSecTier})`}`).join(" / ")
+        : "尚未洗出已选副词条";
+
+      let ratioText = `${secCur}/${secCap}条`;
+      let sumText = `(≥T${minSecTier})`;
+      let clsState = "";
+      if (secDone) {
+        clsState = "badge-done";
+      } else if (secPresent > secCur) {
+        clsState = "badge-partial";
+        ratioText = `${secCur}/${secCap}达标`;
+        sumText = `(已有${secPresent}条·待升T${minSecTier}+)`;
+      }
+
       badgesHtml += `
-        <div class="target-badge target-badge-sec ${secDone ? 'badge-done' : ''}">
+        <div class="target-badge target-badge-sec ${clsState}" title="${secTitle}">
           <span class="badge-title">✨ 副词条池</span>
-          <span class="badge-ratio">${secCur}/${secCap}条</span>
-          <span class="badge-sum">(≥T${gStats.secondary_min_tier || state.secondaryMinTier})</span>
+          <span class="badge-ratio">${ratioText}</span>
+          <span class="badge-sum">${sumText}</span>
           ${secDone ? '<span class="badge-check">✓ 满配</span>' : ''}
         </div>
       `;
@@ -2021,6 +2095,7 @@
   function triggerOptimize() {
     if (!window.NIKKE_CORE || !window.NIKKE_CORE.OverloadOptimizer) {
       renderTargetSummary(null);
+      renderSecondaryTargetsUI(null);
       console.warn("NIKKE_CORE not available yet");
       return;
     }
@@ -2040,11 +2115,13 @@
       state.optimizationResult = res;
 
       renderTargetSummary(res);
+      renderSecondaryTargetsUI(res);
       renderGearCards();
       renderRecommendation(res);
     } catch (e) {
       console.error("Optimization failed:", e);
       renderTargetSummary(null);
+      renderSecondaryTargetsUI(null);
     }
   }
 
