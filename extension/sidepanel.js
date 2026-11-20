@@ -1105,6 +1105,8 @@
     if (!c) return;
 
     state.gearSet = JSON.parse(JSON.stringify(c.gear_set || DEFAULT_CLEAN_GEAR));
+    state.rollHistory = [];
+    state.simStats = { rolls: 0, modules: 0, keys: 0 };
     state.activeTemplateId = c.template_id || "standard_dps";
     state.targetCounts = JSON.parse(JSON.stringify(c.target_counts || { elemental_damage: 4, atk: 4, max_ammo: 2 }));
     state.minTiers = JSON.parse(JSON.stringify(c.min_tiers || { elemental_damage: 11, atk: 11, max_ammo: 11 }));
@@ -1206,6 +1208,8 @@
   function resetCurrentGear() {
     if (!confirm("确定要一键清空当前角色全部 4 件装备的词条吗？")) return;
     state.gearSet = JSON.parse(JSON.stringify(DEFAULT_CLEAN_GEAR));
+    state.rollHistory = [];
+    state.simStats = { rolls: 0, modules: 0, keys: 0 };
     renderGearCards();
     triggerOptimize();
     saveCurrentCharacterData();
@@ -2433,11 +2437,11 @@
 
     const activeLocks = gear.lines.filter(l => l.lock_type && l.lock_type !== "none");
     const lockedCount = Math.min(2, activeLocks.length);
-    const keyLocksCount = activeLocks.filter(l => l.lock_type === "key" || l.lock_type === "locked").length;
+    const modLocksCount = activeLocks.filter(l => l.lock_type === "module").length;
     const modSpent = (window.NIKKE_CORE && window.NIKKE_CORE.REROLL_MODULE_COST && window.NIKKE_CORE.REROLL_MODULE_COST[lockedCount]) || (1 + lockedCount);
     const keyTable = (window.NIKKE_CORE && window.NIKKE_CORE.CUSTOM_LOCK_KEY_COST) || [0, 20, 30, 40];
     let keySpent = 0;
-    for (let kIdx = 1; kIdx <= Math.min(2, keyLocksCount); kIdx++) {
+    for (let kIdx = modLocksCount + 1; kIdx <= lockedCount; kIdx++) {
       keySpent += keyTable[kIdx] || 0;
     }
 
@@ -2581,6 +2585,50 @@
     } catch (e) {
       alert("JSON 格式错误，请确认粘贴的是合法的 JSON 数据！");
       return;
+    }
+
+    // Support full multi-character account backup restore (exported via exportAccountBackupJson)
+    if (
+      json &&
+      typeof json === "object" &&
+      !Array.isArray(json) &&
+      json.characters &&
+      typeof json.characters === "object" &&
+      !Array.isArray(json.characters)
+    ) {
+      const charKeys = Object.keys(json.characters).filter(
+        k => json.characters[k] && typeof json.characters[k] === "object"
+      );
+      if (charKeys.length > 0) {
+        state.characters = JSON.parse(JSON.stringify(json.characters));
+        state.activeCharacterId =
+          json.activeCharacterId && state.characters[json.activeCharacterId]
+            ? json.activeCharacterId
+            : charKeys[0];
+        if (json.strategyMode === "speed" || json.strategyMode === "ceiling") {
+          state.strategyMode = json.strategyMode;
+        }
+        if (["smart", "key", "module"].includes(json.lockMode)) {
+          state.lockMode = json.lockMode;
+        }
+        if (json.calcScope === "global" || json.calcScope === "piece") {
+          state.calcScope = json.calcScope;
+        }
+        if (typeof json.rationaleOpen === "boolean") {
+          state.rationaleOpen = json.rationaleOpen;
+        }
+        if (json.inventory && typeof json.inventory === "object") {
+          state.inventory = json.inventory;
+        }
+        updateModeButtons();
+        loadCharacter(state.activeCharacterId, true);
+        renderCharacterSelect();
+        StorageManager.save();
+        closeImportModal();
+        input.value = "";
+        showToast(`✅ 已成功恢复全角色备份（共 ${charKeys.length} 名角色）！`);
+        return;
+      }
     }
 
     // Auto-normalize various formats

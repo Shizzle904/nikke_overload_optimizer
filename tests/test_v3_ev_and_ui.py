@@ -438,5 +438,342 @@ class TestV3Algorithms(unittest.TestCase):
                 os.remove(probe_path)
 
 
+    def test_marian_reset_attributes_prefers_cheaper_higher_gain_head_over_arms(self):
+        """
+        Regression test for user-reported 玛丽安：女王 screenshot:
+        head [atk 6, ele 12, hit 6] vs arms [ele 14, atk 8, crit_dmg 5] under ceiling + smart,
+        with target {ele:4@11, atk:4@11, max_ammo:2@10} and secondary ['crit_damage'] @ T1+.
+        Engine must pick cheaper, higher-gain head (reset_attributes locking [1] ele T12),
+        and arms must NOT waste a lock on crit_damage T5 when secondary_min_tier == 1.
+        """
+        gear_set = {
+            "head": GearState([
+                LineState("atk", 6),
+                LineState("elemental_damage", 12),
+                LineState("hit_rate", 6),
+            ]),
+            "torso": GearState([
+                LineState("atk", 11),
+                LineState("elemental_damage", 10),
+                LineState("max_ammo", 10),
+            ]),
+            "arms": GearState([
+                LineState("elemental_damage", 14),
+                LineState("atk", 8),
+                LineState("crit_damage", 5),
+            ]),
+            "legs": GearState([
+                LineState("elemental_damage", 10),
+                LineState("atk", 10),
+                LineState("max_ammo", 10),
+            ]),
+        }
+        opt = OverloadOptimizer(
+            gear_set=gear_set,
+            target_counts={"elemental_damage": 4, "atk": 4, "max_ammo": 2},
+            min_tiers={"elemental_damage": 11, "atk": 11, "max_ammo": 10},
+            secondary_attrs=["crit_damage"],
+            secondary_min_tier=1,
+            strategy_mode="ceiling",
+            lock_mode="smart",
+        )
+        res = opt.compute_next_best_action()
+        self.assertEqual(res["status"], "ready")
+        self.assertEqual(res["action_type"], "reset_attributes")
+        self.assertEqual(res["recommended_piece"], "head")
+        self.assertEqual(res["locks"], [1])
+        self.assertLessEqual(res["cost_per_roll"], 2)
+
+        arms_plan = res["pieces_analysis"]["arms"]["plan"]
+        self.assertEqual(arms_plan["recommended_action"], "reset_attributes")
+        self.assertEqual(arms_plan["lock_indices"], [0])
+
+        # Verify JS core parity in headless Chrome as well
+        if os.path.exists(CHROME_PATH):
+            probe_path = os.path.join(PROJECT_ROOT, "extension", "_tmp_marian_parity.html")
+            core_js = os.path.join(PROJECT_ROOT, "extension", "shared", "core.js").replace("\\", "/")
+            try:
+                html = f"""<!DOCTYPE html><html><head><meta charset="utf-8">
+                <script src="file:///{core_js}"></script></head><body><pre id="out"></pre>
+                <script>
+                  const gSet = {{
+                    head: {{ lines: [{{attribute:'atk',tier:6,lock_type:'none'}}, {{attribute:'elemental_damage',tier:12,lock_type:'none'}}, {{attribute:'hit_rate',tier:6,lock_type:'none'}}] }},
+                    torso: {{ lines: [{{attribute:'atk',tier:11,lock_type:'none'}}, {{attribute:'elemental_damage',tier:10,lock_type:'none'}}, {{attribute:'max_ammo',tier:10,lock_type:'none'}}] }},
+                    arms: {{ lines: [{{attribute:'elemental_damage',tier:14,lock_type:'none'}}, {{attribute:'atk',tier:8,lock_type:'none'}}, {{attribute:'crit_damage',tier:5,lock_type:'none'}}] }},
+                    legs: {{ lines: [{{attribute:'elemental_damage',tier:10,lock_type:'none'}}, {{attribute:'atk',tier:10,lock_type:'none'}}, {{attribute:'max_ammo',tier:10,lock_type:'none'}}] }}
+                  }};
+                  const opt = new window.NIKKE_CORE.OverloadOptimizer(gSet, {{
+                    target_counts: {{elemental_damage: 4, atk: 4, max_ammo: 2}},
+                    min_tiers: {{elemental_damage: 11, atk: 11, max_ammo: 10}},
+                    secondary_attrs: ['crit_damage'],
+                    secondary_min_tier: 1,
+                    strategy_mode: 'ceiling',
+                    lock_mode: 'smart'
+                  }});
+                  const res = opt.compute_next_best_action();
+                  document.getElementById('out').textContent = JSON.stringify({{
+                    piece: res.recommended_piece,
+                    action: res.action_type,
+                    locks: res.locks,
+                    armsLocks: res.pieces_analysis.arms.plan.lock_indices
+                  }});
+                </script></body></html>"""
+                with open(probe_path, "w", encoding="utf-8") as f:
+                    f.write(html)
+                url = "file:///" + probe_path.replace("\\", "/")
+                proc = subprocess.run(
+                    [CHROME_PATH, "--headless", "--disable-gpu", "--dump-dom", url],
+                    capture_output=True, text=True, timeout=20,
+                )
+                marker_s = '<pre id="out">'
+                s_idx = proc.stdout.find(marker_s)
+                e_idx = proc.stdout.find("</pre>", s_idx)
+                js_out = json.loads(proc.stdout[s_idx + len(marker_s):e_idx])
+                self.assertEqual(js_out["piece"], "head")
+                self.assertEqual(js_out["action"], "reset_attributes")
+                self.assertEqual(js_out["locks"], [1])
+                self.assertEqual(js_out["armsLocks"], [0])
+            finally:
+                if os.path.exists(probe_path):
+                    os.remove(probe_path)
+
+    def test_secondary_budget_no_double_counting(self):
+        """
+        Verify:
+        1. Remaining global secondary budget (rem_sec_budget) is NOT double-counted across multiple open pieces,
+           prioritizing pieces that already hold an unmet secondary attribute.
+        2. floor_safe_attrs prevents locking white (< T12) lines during reset_attributes when T1 still keeps global sum satisfied.
+        3. washes_away_satisfied_attr does NOT penalize rolling away a redundant primary attribute if other pieces still cover the target sum.
+        """
+        # 1. rem_sec_budget cap + unmet secondary priority:
+        #    total_primary=10 -> capacity=2. legs has 1 met secondary (crit_rate T12) => rem_sec_global=1.
+        #    Both head (room=1, 0 sec) and arms (room=1, crit_damage T5 < T8) compete for the 1 remaining slot.
+        gear_sec = {
+            "head": GearState([LineState("elemental_damage", 12), LineState("atk", 14)]),
+            "torso": GearState([LineState("elemental_damage", 12), LineState("atk", 14), LineState("max_ammo", 10)]),
+            "arms": GearState([LineState("elemental_damage", 12), LineState("atk", 14), LineState("crit_damage", 5)]),
+            "legs": GearState([LineState("elemental_damage", 12), LineState("max_ammo", 10), LineState("crit_rate", 12)]),
+        }
+        opt_sec = OverloadOptimizer(
+            gear_set=gear_sec,
+            target_counts={"elemental_damage": 4, "atk": 4, "max_ammo": 2},
+            min_tiers={"elemental_damage": 11, "atk": 6, "max_ammo": 10},
+            secondary_attrs=["crit_damage", "crit_rate"],
+            secondary_min_tier=8,
+            strategy_mode="speed",
+            lock_mode="smart",
+        )
+        g_stats = opt_sec.get_global_stats()
+        self.assertTrue(g_stats["is_primary_satisfied"])
+        piece_targets = opt_sec.allocate_targets_to_pieces()
+        _, details_sec, sec_needed_map = opt_sec.compute_effective_piece_targets(piece_targets, g_stats)
+        self.assertEqual(sum(sec_needed_map.values()), g_stats["secondary_capacity"])
+        self.assertEqual(sec_needed_map["arms"], 1)
+        self.assertEqual(sec_needed_map["legs"], 1)
+        self.assertEqual(sec_needed_map["head"], 0)
+        unmet_sec_entries = [
+            d
+            for p in details_sec
+            for d in details_sec[p]
+            if d.get("is_secondary") and d.get("status") != "satisfied"
+        ]
+        self.assertEqual(len(unmet_sec_entries), 1)
+        self.assertFalse(any(d.get("is_secondary") for d in details_sec["head"]))
+
+        # 2. floor_safe_attrs skips white (< T12) ele T10 on head when other 3 pieces + T1 >= 4*T8 (77.36%)
+        gear_floor = {
+            "head": GearState([LineState("elemental_damage", 10), LineState("atk", 5)]),
+            "torso": GearState([LineState("elemental_damage", 14), LineState("atk", 11)]),
+            "arms": GearState([LineState("elemental_damage", 14), LineState("atk", 11)]),
+            "legs": GearState([LineState("elemental_damage", 14), LineState("atk", 11)]),
+        }
+        opt_floor = OverloadOptimizer(
+            gear_set=gear_floor,
+            target_counts={"elemental_damage": 4, "atk": 4},
+            min_tiers={"elemental_damage": 8, "atk": 11},
+            lock_mode="smart",
+        )
+        res_floor = opt_floor.compute_next_best_action()
+        self.assertEqual(res_floor["recommended_piece"], "head")
+        self.assertEqual(res_floor["action_type"], "reset_attributes")
+        self.assertEqual(res_floor["locks"], [])
+
+        # 3. washes_away_satisfied_attr allows washing redundant max_ammo T1 on head when torso+legs cover 2*T10 (129.64%)
+        gear_surplus = {
+            "head": GearState([LineState("max_ammo", 1), LineState("def", 5), LineState("hit_rate", 5)]),
+            "torso": GearState([LineState("elemental_damage", 12), LineState("max_ammo", 10)]),
+            "arms": GearState([LineState("elemental_damage", 12)]),
+            "legs": GearState([LineState("elemental_damage", 12), LineState("max_ammo", 10)]),
+        }
+        opt_surplus = OverloadOptimizer(
+            gear_set=gear_surplus,
+            target_counts={"elemental_damage": 4, "max_ammo": 2},
+            min_tiers={"elemental_damage": 11, "max_ammo": 10},
+            lock_mode="smart",
+        )
+        res_surplus = opt_surplus.compute_next_best_action()
+        self.assertEqual(res_surplus["recommended_piece"], "head")
+        self.assertEqual(res_surplus["action_type"], "change_effects")
+        self.assertEqual(res_surplus["locks"], [])
+
+    def test_backup_export_reimport_and_char_switch_clears_undo(self):
+        """
+        Verify in headless Chrome sidepanel UI:
+        1. Full multi-character backup JSON (exportAccountBackupJson schema) restores via importFromModalJson().
+        2. Hybrid lock simulateRoll() with 1 module lock + 1 key lock bills 30 keys (not 20).
+        3. Switching characters & resetting current gear clears undo history (rollHistory) and simStats.
+        """
+        if not os.path.exists(CHROME_PATH):
+            self.skipTest("Chrome executable not found")
+
+        html_path = os.path.join(PROJECT_ROOT, "extension", "sidepanel.html")
+        probe_path = os.path.join(PROJECT_ROOT, "extension", "_tmp_v3_backup_test.html")
+        try:
+            with open(html_path, "r", encoding="utf-8") as f:
+                src_html = f.read()
+
+            backup_payload = {
+                "schema": "nikke_overload_backup_v1",
+                "activeCharacterId": "char_hybrid",
+                "strategyMode": "ceiling",
+                "lockMode": "smart",
+                "characters": {
+                    "char_hybrid": {
+                        "id": "char_hybrid",
+                        "name": "测试角色甲",
+                        "template_id": "custom",
+                        "target_counts": {"elemental_damage": 4, "atk": 4, "max_ammo": 1},
+                        "min_tiers": {"elemental_damage": 11, "atk": 11, "max_ammo": 11},
+                        "secondary_attrs": [],
+                        "secondary_min_tier": 11,
+                        "gear_set": {
+                            "head": {
+                                "lines": [
+                                    {"attribute": "elemental_damage", "tier": 12, "value": 24.92, "lock_type": "module", "is_locked": True},
+                                    {"attribute": "atk", "tier": 11, "value": 11.81, "lock_type": "key", "is_locked": True},
+                                    {"attribute": "max_ammo", "tier": 5, "value": 44.28, "lock_type": "none", "is_locked": False},
+                                ]
+                            },
+                            "torso": {
+                                "lines": [
+                                    {"attribute": "elemental_damage", "tier": 12, "value": 24.92, "lock_type": "none", "is_locked": False},
+                                    {"attribute": "atk", "tier": 11, "value": 11.81, "lock_type": "none", "is_locked": False},
+                                    {"attribute": None, "tier": 11, "value": 0, "lock_type": "none", "is_locked": False},
+                                ]
+                            },
+                            "arms": {
+                                "lines": [
+                                    {"attribute": "elemental_damage", "tier": 12, "value": 24.92, "lock_type": "none", "is_locked": False},
+                                    {"attribute": "atk", "tier": 11, "value": 11.81, "lock_type": "none", "is_locked": False},
+                                    {"attribute": None, "tier": 11, "value": 0, "lock_type": "none", "is_locked": False},
+                                ]
+                            },
+                            "legs": {
+                                "lines": [
+                                    {"attribute": "elemental_damage", "tier": 12, "value": 24.92, "lock_type": "none", "is_locked": False},
+                                    {"attribute": "atk", "tier": 11, "value": 11.81, "lock_type": "none", "is_locked": False},
+                                    {"attribute": None, "tier": 11, "value": 0, "lock_type": "none", "is_locked": False},
+                                ]
+                            },
+                        },
+                    },
+                    "char_second": {
+                        "id": "char_second",
+                        "name": "测试角色乙",
+                        "template_id": "custom",
+                        "target_counts": {"elemental_damage": 1},
+                        "min_tiers": {"elemental_damage": 11},
+                        "secondary_attrs": [],
+                        "secondary_min_tier": 11,
+                        "gear_set": {
+                            "head": {"lines": [{"attribute": "def", "tier": 3, "value": 6.18, "lock_type": "none", "is_locked": False}, {"attribute": None, "tier": 11, "value": 0, "lock_type": "none", "is_locked": False}, {"attribute": None, "tier": 11, "value": 0, "lock_type": "none", "is_locked": False}]},
+                            "torso": {"lines": [{"attribute": None, "tier": 11, "value": 0, "lock_type": "none", "is_locked": False}, {"attribute": None, "tier": 11, "value": 0, "lock_type": "none", "is_locked": False}, {"attribute": None, "tier": 11, "value": 0, "lock_type": "none", "is_locked": False}]},
+                            "arms": {"lines": [{"attribute": None, "tier": 11, "value": 0, "lock_type": "none", "is_locked": False}, {"attribute": None, "tier": 11, "value": 0, "lock_type": "none", "is_locked": False}, {"attribute": None, "tier": 11, "value": 0, "lock_type": "none", "is_locked": False}]},
+                            "legs": {"lines": [{"attribute": None, "tier": 11, "value": 0, "lock_type": "none", "is_locked": False}, {"attribute": None, "tier": 11, "value": 0, "lock_type": "none", "is_locked": False}, {"attribute": None, "tier": 11, "value": 0, "lock_type": "none", "is_locked": False}]},
+                        },
+                    },
+                },
+            }
+            payload_json = json.dumps(backup_payload, ensure_ascii=False)
+
+            probe_script = f"""
+            <script>
+              window.addEventListener('load', () => {{
+                setTimeout(() => {{
+                  const out = {{}};
+                  try {{
+                    window.confirm = () => true;
+                    const input = document.getElementById('modal-json-input');
+                    const confirmBtn = document.getElementById('btn-confirm-import');
+                    input.value = {json.dumps(payload_json)};
+                    confirmBtn.click();
+
+                    const sel = document.getElementById('character-select');
+                    out.charCount = sel ? sel.options.length : 0;
+                    out.activeChar = sel ? sel.value : null;
+
+                    // Simulate roll on hybrid (1 module + 1 key) lock -> 3 modules / 30 keys
+                    const simBtn = document.querySelector('.btn-simulate-roll');
+                    if (simBtn) simBtn.click();
+                    const pill = document.querySelector('.sim-counter-pill');
+                    out.simPillText = pill ? pill.textContent.trim() : null;
+                    const undoBefore = document.querySelector('.btn-undo-roll');
+                    out.undoTextAfterRoll = undoBefore ? undoBefore.textContent.trim() : '';
+
+                    // Switch to char_second -> clears simStats & rollHistory
+                    sel.value = 'char_second';
+                    sel.dispatchEvent(new Event('change'));
+                    out.simPillAfterSwitch = Boolean(document.querySelector('.sim-counter-pill'));
+                    const undoAfterSwitch = document.querySelector('.btn-undo-roll');
+                    out.undoTextAfterSwitch = undoAfterSwitch ? undoAfterSwitch.textContent.trim() : '';
+
+                    // Roll once on char_second then click #btn-reset-gear -> clears simStats & rollHistory
+                    const simBtn2 = document.querySelector('.btn-simulate-roll');
+                    if (simBtn2) simBtn2.click();
+                    out.simPillBeforeReset = Boolean(document.querySelector('.sim-counter-pill'));
+                    document.getElementById('btn-reset-gear').click();
+                    out.simPillAfterReset = Boolean(document.querySelector('.sim-counter-pill'));
+                    const undoAfterReset = document.querySelector('.btn-undo-roll');
+                    out.undoTextAfterReset = undoAfterReset ? undoAfterReset.textContent.trim() : '';
+                  }} catch (err) {{
+                    out.error = String(err);
+                  }}
+                  const resDiv = document.createElement('div');
+                  resDiv.id = 'backup-test-result';
+                  resDiv.textContent = JSON.stringify(out);
+                  document.body.appendChild(resDiv);
+                }}, 250);
+              }});
+            </script>
+            """
+            with open(probe_path, "w", encoding="utf-8") as f:
+                f.write(src_html.replace("</body>", probe_script + "</body>"))
+
+            probe_url = "file:///" + probe_path.replace("\\", "/")
+            proc = subprocess.run(
+                [CHROME_PATH, "--headless=new", "--disable-gpu", "--window-size=600,900", "--virtual-time-budget=2000", "--dump-dom", probe_url],
+                capture_output=True, text=True, timeout=20,
+            )
+            marker_s = '<div id="backup-test-result">'
+            s_idx = proc.stdout.find(marker_s)
+            self.assertNotEqual(s_idx, -1, "Missing #backup-test-result in headless DOM")
+            e_idx = proc.stdout.find("</div>", s_idx)
+            out = json.loads(proc.stdout[s_idx + len(marker_s):e_idx])
+            self.assertNotIn("error", out)
+            self.assertEqual(out["charCount"], 2)
+            self.assertEqual(out["activeChar"], "char_hybrid")
+            self.assertIsNotNone(out["simPillText"])
+            self.assertIn("3石/30钥", out["simPillText"])
+            self.assertEqual(out["undoTextAfterRoll"], "↩️ 撤回(1)")
+            self.assertFalse(out["simPillAfterSwitch"])
+            self.assertEqual(out["undoTextAfterSwitch"], "↩️ 撤回")
+            self.assertTrue(out["simPillBeforeReset"])
+            self.assertFalse(out["simPillAfterReset"])
+            self.assertEqual(out["undoTextAfterReset"], "↩️ 撤回")
+        finally:
+            if os.path.exists(probe_path):
+                os.remove(probe_path)
+
+
 if __name__ == "__main__":
     unittest.main()

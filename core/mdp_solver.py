@@ -131,6 +131,7 @@ class SingleGearDPSolver:
         inventory_modules: Optional[int] = None,
         inventory_keys: Optional[int] = None,
         attr_urgencies: Optional[Dict[str, float]] = None,
+        floor_safe_attrs: Optional[Set[str]] = None,
     ):
         self.target_attrs = dict(target_attrs)  # Primary targets: {attr: min_tier}
         self.target_keys = list(self.target_attrs.keys())
@@ -144,6 +145,7 @@ class SingleGearDPSolver:
         self.inventory_modules = inventory_modules
         self.inventory_keys = inventory_keys
         self.attr_urgencies = dict(attr_urgencies or {})
+        self.floor_safe_attrs: Set[str] = set(floor_safe_attrs or ())
 
     def _present_secondary_hits(self, gear: GearState, require_tier: bool = False) -> int:
         if self.secondary_needed <= 0 or not self.secondary_pool:
@@ -251,9 +253,11 @@ class SingleGearDPSolver:
                 if is_perm:
                     keep = True
                 elif is_pri and line.tier >= self.target_attrs[attr]:
-                    keep = True
+                    if attr not in self.floor_safe_attrs or line.tier >= 12:
+                        keep = True
                 elif is_sec and self.secondary_needed > 0 and line.tier >= self.secondary_min_tier:
-                    keep = True
+                    if self.secondary_min_tier > 1 or line.tier >= 12:
+                        keep = True
                 if keep:
                     scored_candidates.append(
                         ((is_perm, is_pri, pot["score"], idx), idx)

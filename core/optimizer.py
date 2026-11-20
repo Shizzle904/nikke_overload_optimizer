@@ -583,7 +583,89 @@ class OverloadOptimizer:
                         }
                     )
 
+        if self.is_secondary_enabled and is_primary_satisfied and rem_sec_global > 0:
+            sec_candidates = []
+            already_met_map = {}
+            delta_map = {}
+            for p in PIECES:
+                gear = self.gear_set[p]
+                room_p = max(0, 3 - len(effective_tiers[p]))
+                present_met_p = sum(
+                    1
+                    for l in gear.lines
+                    if l.attribute
+                    and l.attribute in self.secondary_attrs
+                    and l.attribute not in self.target_counts
+                    and l.tier >= self.secondary_min_tier
+                )
+                present_any_p = sum(
+                    1
+                    for l in gear.lines
+                    if l.attribute
+                    and l.attribute in self.secondary_attrs
+                    and l.attribute not in self.target_counts
+                )
+                already_met = min(room_p, present_met_p)
+                already_met_map[p] = already_met
+                delta = max(0, secondary_needed_by_piece[p] - already_met)
+                delta_map[p] = delta
+                if delta > 0:
+                    has_unmet = 1 if present_any_p > present_met_p else 0
+                    has_assigned = 1 if any(
+                        a in self.secondary_attrs and a not in self.target_counts
+                        for a in piece_targets.get(p, {})
+                    ) else 0
+                    sec_candidates.append((has_unmet, has_assigned, room_p, PIECES.index(p), p))
+
+            if sec_candidates:
+                sec_candidates.sort(key=lambda item: (-item[0], -item[1], -item[2], item[3]))
+                rem_budget = rem_sec_global
+                for _, _, _, _, p in sec_candidates:
+                    give = min(rem_budget, delta_map[p])
+                    rem_budget -= give
+                    new_need = already_met_map[p] + give
+                    if new_need != secondary_needed_by_piece[p]:
+                        secondary_needed_by_piece[p] = new_need
+                        if new_need <= 0:
+                            target_details[p] = [
+                                d for d in target_details[p] if not d.get("is_secondary")
+                            ]
+
         return effective_tiers, target_details, secondary_needed_by_piece
+
+    def compute_floor_safe_attrs(
+        self,
+        piece_targets: Dict[str, Dict[str, int]],
+        global_stats: Dict[str, Any],
+    ) -> Dict[str, Set[str]]:
+        """
+        Identify primary attributes per piece whose aggregate global target remains satisfied
+        even if this piece's attribute rolls down to Tier 1 (lowest possible reset value).
+        """
+        total_sums = global_stats.get("total_sums", {})
+        target_sums = global_stats.get("target_sums", {})
+        satisfied_by_sum = global_stats.get("satisfied_by_sum", {})
+        floor_safe: Dict[str, Set[str]] = {p: set() for p in PIECES}
+
+        for p in PIECES:
+            gear = self.gear_set[p]
+            raw_targets = piece_targets.get(p, {})
+            for attr in raw_targets:
+                if attr in self.secondary_attrs and attr not in self.target_counts:
+                    continue
+                if not satisfied_by_sum.get(attr, False):
+                    continue
+                t_sum = target_sums.get(attr, 0.0)
+                glob_sum = total_sums.get(attr, 0.0)
+                curr_val = round(
+                    sum(l.value for l in gear.lines if l.attribute == attr), 2
+                )
+                other_sum = round(glob_sum - curr_val, 2)
+                floor_val = TIER_VALUES.get(attr, [0.0] * 15)[0]
+                if other_sum + floor_val >= t_sum - 1e-4:
+                    floor_safe[p].add(attr)
+
+        return floor_safe
 
     def compute_ceiling_analysis(self) -> Dict[str, Any]:
         """
@@ -791,6 +873,7 @@ class OverloadOptimizer:
         eff_targets_map, target_details_map, sec_needed_map = (
             self.compute_effective_piece_targets(piece_targets, global_stats)
         )
+        floor_safe_map = self.compute_floor_safe_attrs(piece_targets, global_stats)
         urgencies = self._get_attr_urgencies(global_stats)
         sec_pool = self.secondary_attrs if self.is_secondary_enabled else []
 
@@ -813,6 +896,7 @@ class OverloadOptimizer:
                 inventory_modules=self.inventory_modules,
                 inventory_keys=self.inventory_keys,
                 attr_urgencies=urgencies,
+                floor_safe_attrs=floor_safe_map[p],
             )
             plan = solver.get_best_action_for_gear(gear)
 
@@ -914,7 +998,10 @@ class OverloadOptimizer:
                         if l_idx not in plan["lock_indices"]:
                             washes_away_target = True
                             if global_stats["satisfied_by_sum"].get(line.attribute, False):
-                                washes_away_satisfied_attr = True
+                                t_sum = global_stats.get("target_sums", {}).get(line.attribute, 0.0)
+                                glob_total = global_stats.get("total_sums", {}).get(line.attribute, 0.0)
+                                if (glob_total - line.value) < t_sum - 1e-4:
+                                    washes_away_satisfied_attr = True
                     elif (
                         line.attribute
                         and self.is_secondary_enabled
@@ -930,7 +1017,14 @@ class OverloadOptimizer:
                 and not any(l.attribute == a for l in gear.lines)
             )
 
-            if self.strategy_mode == "speed":
+            if plan["recommended_action"] == "reset_attributes":
+                mode_bonus = 35.0 if self.strategy_mode == "speed" else 40.0
+                score = (
+                    analysis["roi"] * 100.0
+                    + mode_bonus
+                    + analysis["piece_val_gain"] * 0.5
+                )
+            elif self.strategy_mode == "speed":
                 score = analysis["roi"] * 100.0
 
                 is_two_lock_fishing = (
@@ -940,9 +1034,6 @@ class OverloadOptimizer:
                 )
                 if is_two_lock_fishing and len(pieces_with_sub2_satisfied) > 0:
                     score -= 500.0
-
-                if plan["recommended_action"] == "reset_attributes":
-                    score += 35.0
 
                 if 1 in plan["lock_indices"]:
                     score += 35.0
@@ -996,9 +1087,6 @@ class OverloadOptimizer:
                 )
                 if is_two_lock_fishing and len(pieces_with_sub2_satisfied) > 0:
                     score -= 600.0
-
-                if plan["recommended_action"] == "reset_attributes":
-                    score += 40.0
 
             if washes_away_satisfied_attr:
                 score -= 1000.0

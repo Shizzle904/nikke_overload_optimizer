@@ -733,7 +733,8 @@
       secondary_min_tier = 11,
       inventory_modules = null,
       inventory_keys = null,
-      attr_urgencies = null
+      attr_urgencies = null,
+      floor_safe_attrs = null
     ) {
       this.target_attrs = Object.assign({}, target_attrs || {});
       this.target_keys = Object.keys(this.target_attrs);
@@ -745,6 +746,7 @@
       this.inventory_modules = inventory_modules;
       this.inventory_keys = inventory_keys;
       this.attr_urgencies = Object.assign({}, attr_urgencies || {});
+      this.floor_safe_attrs = new Set(floor_safe_attrs || []);
     }
 
     _present_secondary_hits(gear, require_tier = false) {
@@ -839,8 +841,11 @@
         if (action_type === "reset_attributes") {
           let keep = false;
           if (is_perm) keep = true;
-          else if (is_pri && line.tier >= this.target_attrs[attr]) keep = true;
-          else if (is_sec && this.secondary_needed > 0 && line.tier >= this.secondary_min_tier) keep = true;
+          else if (is_pri && line.tier >= this.target_attrs[attr]) {
+            if (!this.floor_safe_attrs.has(attr) || line.tier >= 12) keep = true;
+          } else if (is_sec && this.secondary_needed > 0 && line.tier >= this.secondary_min_tier) {
+            if (this.secondary_min_tier > 1 || line.tier >= 12) keep = true;
+          }
           if (keep) scored.push({ tuple: [is_perm, is_pri, pot.score, idx], idx });
         } else {
           let keep = false;
@@ -2131,7 +2136,85 @@
         }
       }
 
+      if (this.is_secondary_enabled && is_primary_satisfied && rem_sec_global > 0) {
+        const secCandidates = [];
+        const alreadyMetMap = {};
+        const deltaMap = {};
+        PIECES.forEach((p, orderIdx) => {
+          const gear = this.gear_set[p];
+          const roomP = Math.max(0, 3 - Object.keys(effective_tiers[p]).length);
+          const presentMetP = gear.lines.filter(
+            l => l.attribute && this.secondary_attrs.includes(l.attribute) && !(l.attribute in this.target_counts) && l.tier >= this.secondary_min_tier
+          ).length;
+          const presentAnyP = gear.lines.filter(
+            l => l.attribute && this.secondary_attrs.includes(l.attribute) && !(l.attribute in this.target_counts)
+          ).length;
+          const alreadyMet = Math.min(roomP, presentMetP);
+          alreadyMetMap[p] = alreadyMet;
+          const delta = Math.max(0, secondary_needed_by_piece[p] - alreadyMet);
+          deltaMap[p] = delta;
+          if (delta > 0) {
+            const hasUnmet = presentAnyP > presentMetP ? 1 : 0;
+            const rawTargets = piece_targets[p] || {};
+            const hasAssigned = Object.keys(rawTargets).some(
+              a => this.secondary_attrs.includes(a) && !(a in this.target_counts)
+            ) ? 1 : 0;
+            secCandidates.push({ has_unmet: hasUnmet, has_assigned: hasAssigned, room_p: roomP, order: orderIdx, p });
+          }
+        });
+
+        if (secCandidates.length > 0) {
+          secCandidates.sort((a, b) => (
+            (b.has_unmet - a.has_unmet) ||
+            (b.has_assigned - a.has_assigned) ||
+            (b.room_p - a.room_p) ||
+            (a.order - b.order)
+          ));
+          let remBudget = rem_sec_global;
+          for (const cand of secCandidates) {
+            const p = cand.p;
+            const give = Math.min(remBudget, deltaMap[p]);
+            remBudget -= give;
+            const newNeed = alreadyMetMap[p] + give;
+            if (newNeed !== secondary_needed_by_piece[p]) {
+              secondary_needed_by_piece[p] = newNeed;
+              if (newNeed <= 0) {
+                target_details[p] = target_details[p].filter(d => !d.is_secondary);
+              }
+            }
+          }
+        }
+      }
+
       return [effective_tiers, target_details, secondary_needed_by_piece];
+    }
+
+    compute_floor_safe_attrs(piece_targets, global_stats) {
+      const total_sums = global_stats.total_sums || {};
+      const target_sums = global_stats.target_sums || {};
+      const satisfied_by_sum = global_stats.satisfied_by_sum || {};
+      const floor_safe = { head: new Set(), torso: new Set(), arms: new Set(), legs: new Set() };
+
+      for (const p of PIECES) {
+        const gear = this.gear_set[p];
+        const raw_targets = piece_targets[p] || {};
+        for (const attr of Object.keys(raw_targets)) {
+          if (this.secondary_attrs.includes(attr) && !(attr in this.target_counts)) continue;
+          if (!satisfied_by_sum[attr]) continue;
+          const t_sum = target_sums[attr] || 0.0;
+          const glob_sum = total_sums[attr] || 0.0;
+          const curr_val = Number(
+            gear.lines.filter(l => l.attribute === attr).reduce((s, l) => s + l.value, 0.0).toFixed(2)
+          );
+          const other_sum = Number((glob_sum - curr_val).toFixed(2));
+          const floor_val = (TIER_VALUES[attr] || Array(15).fill(0.0))[0];
+          if (other_sum + floor_val >= t_sum - 1e-4) {
+            floor_safe[p].add(attr);
+          }
+        }
+      }
+
+      return floor_safe;
     }
 
     compute_ceiling_analysis() {
@@ -2288,6 +2371,7 @@
 
       const piece_targets = this.allocate_targets_to_pieces();
       const [eff_targets_map, target_details_map, sec_needed_map] = this.compute_effective_piece_targets(piece_targets, global_stats);
+      const floor_safe_map = this.compute_floor_safe_attrs(piece_targets, global_stats);
       const urgencies = this._get_attr_urgencies(global_stats);
       const sec_pool = this.is_secondary_enabled ? this.secondary_attrs : [];
 
@@ -2309,7 +2393,8 @@
           this.secondary_min_tier,
           this.inventory_modules,
           this.inventory_keys,
-          urgencies
+          urgencies,
+          floor_safe_map[p]
         );
         const plan = solver.get_best_action_for_gear(gear);
 
@@ -2396,7 +2481,13 @@
             if (line.attribute && line.attribute in this.target_counts) {
               if (!plan.lock_indices.includes(l_idx)) {
                 washes_away_target = true;
-                if (global_stats.satisfied_by_sum[line.attribute]) washes_away_satisfied_attr = true;
+                if (global_stats.satisfied_by_sum[line.attribute]) {
+                  const t_sum = (global_stats.target_sums || {})[line.attribute] || 0.0;
+                  const glob_total = (global_stats.total_sums || {})[line.attribute] || 0.0;
+                  if ((glob_total - line.value) < t_sum - 1e-4) {
+                    washes_away_satisfied_attr = true;
+                  }
+                }
               }
             } else if (line.attribute && this.is_secondary_enabled && this.secondary_attrs.includes(line.attribute)) {
               if (line.tier >= this.secondary_min_tier && !plan.lock_indices.includes(l_idx)) {
@@ -2411,7 +2502,10 @@
         ).length;
 
         let score;
-        if (this.strategy_mode === "speed") {
+        if (plan.recommended_action === "reset_attributes") {
+          const mode_bonus = this.strategy_mode === "speed" ? 35.0 : 40.0;
+          score = analysis.roi * 100.0 + mode_bonus + analysis.piece_val_gain * 0.5;
+        } else if (this.strategy_mode === "speed") {
           score = analysis.roi * 100.0;
           const is_two_lock_fishing = (
             plan.recommended_action === "change_effects" &&
@@ -2419,7 +2513,6 @@
             !plan.lock_indices.includes(2)
           );
           if (is_two_lock_fishing && pieces_with_sub2_satisfied.length > 0) score -= 500.0;
-          if (plan.recommended_action === "reset_attributes") score += 35.0;
           if (plan.lock_indices.includes(1)) score += 35.0;
           else if (plan.lock_indices.includes(2)) score += 50.0;
 
@@ -2451,7 +2544,6 @@
             !plan.lock_indices.includes(2)
           );
           if (is_two_lock_fishing && pieces_with_sub2_satisfied.length > 0) score -= 600.0;
-          if (plan.recommended_action === "reset_attributes") score += 40.0;
         }
 
         if (washes_away_satisfied_attr) score -= 1000.0;
