@@ -374,6 +374,28 @@ class OverloadOptimizer:
                 break
 
         # Step 4: Distribute remaining primary deficits
+        def _eviction_key(p_key: str, ex_attr: str):
+            gear = self.gear_set[p_key]
+            matching = [
+                (idx, l)
+                for idx, l in enumerate(gear.lines)
+                if l.attribute == ex_attr
+            ]
+            is_mod_locked = 1 if any(l.lock_type == "module" for _, l in matching) else 0
+            is_present = 1 if matching else 0
+            max_slot_idx = max((idx for idx, _ in matching), default=-1)
+            max_tier = max((l.tier for _, l in matching), default=0)
+            prio = ATTRIBUTE_PRIORITIES.get(ex_attr, 10)
+            return (
+                is_mod_locked,
+                is_present,
+                max_slot_idx,
+                max_tier,
+                prio,
+                PIECES.index(p_key),
+                ex_attr,
+            )
+
         for attr, count in remaining_needed.items():
             min_t = self.min_tiers.get(attr, 11)
             for _ in range(count):
@@ -394,15 +416,98 @@ class OverloadOptimizer:
                     candidates.sort()
                     best_p = candidates[0][1]
                     piece_targets[best_p][attr] = min_t
-                else:
-                    fallback = [
-                        p
-                        for p in PIECES
-                        if attr not in piece_targets[p] and len(piece_targets[p]) < 3
-                    ]
-                    if fallback:
-                        fallback.sort(key=lambda p: len(piece_targets[p]))
-                        piece_targets[fallback[0]][attr] = min_t
+                    continue
+
+                fallback = [
+                    p
+                    for p in PIECES
+                    if attr not in piece_targets[p] and len(piece_targets[p]) < 3
+                ]
+                if fallback:
+                    fallback.sort(key=lambda p: len(piece_targets[p]))
+                    piece_targets[fallback[0]][attr] = min_t
+                    continue
+
+                # Tier 1: Evict surplus primary attribute claimed beyond its global quota
+                tier1 = []
+                for p in PIECES:
+                    if attr in piece_targets[p]:
+                        continue
+                    for ex_attr in list(piece_targets[p].keys()):
+                        if ex_attr not in self.target_counts:
+                            continue
+                        claimed_cnt = sum(1 for q in PIECES if ex_attr in piece_targets[q])
+                        if claimed_cnt > self.target_counts[ex_attr]:
+                            tier1.append((_eviction_key(p, ex_attr), p, ex_attr))
+                if tier1:
+                    tier1.sort(key=lambda item: item[0])
+                    _, ev_p, ev_attr = tier1[0]
+                    del piece_targets[ev_p][ev_attr]
+                    piece_targets[ev_p][attr] = min_t
+                    continue
+
+                # Tier 2: Evict non-protected secondary claim to make room for primary target
+                tier2 = []
+                for p in PIECES:
+                    if attr in piece_targets[p]:
+                        continue
+                    gear = self.gear_set[p]
+                    s3 = gear.lines[2] if len(gear.lines) > 2 else None
+                    for sec_attr in list(piece_targets[p].keys()):
+                        if sec_attr not in self.secondary_attrs or sec_attr in self.target_counts:
+                            continue
+                        is_protected_s3 = bool(
+                            s3 is not None
+                            and s3.attribute == sec_attr
+                            and (s3.lock_type == "module" or s3.tier >= self.secondary_min_tier)
+                        )
+                        if not is_protected_s3:
+                            tier2.append((_eviction_key(p, sec_attr), p, sec_attr))
+                if tier2:
+                    tier2.sort(key=lambda item: item[0])
+                    _, ev_p, ev_sec = tier2[0]
+                    del piece_targets[ev_p][ev_sec]
+                    piece_targets[ev_p][attr] = min_t
+                    continue
+
+                # Tier 3: 1-step augmenting swap moving another primary target onto a <3 piece
+                tier3 = []
+                for p in PIECES:
+                    if attr in piece_targets[p]:
+                        continue
+                    for move_attr in list(piece_targets[p].keys()):
+                        if move_attr not in self.target_counts:
+                            continue
+                        for q in PIECES:
+                            if len(piece_targets[q]) < 3 and move_attr not in piece_targets[q]:
+                                tier3.append(
+                                    (
+                                        (_eviction_key(p, move_attr), len(piece_targets[q]), PIECES.index(q)),
+                                        p,
+                                        move_attr,
+                                        q,
+                                    )
+                                )
+                if tier3:
+                    tier3.sort(key=lambda item: item[0])
+                    _, sw_p, move_attr, sw_q = tier3[0]
+                    piece_targets[sw_q][move_attr] = piece_targets[sw_p].pop(move_attr)
+                    piece_targets[sw_p][attr] = min_t
+                    continue
+
+                # Tier 4: Last-resort eviction of any secondary claim (e.g. 12-primary targets)
+                tier4 = []
+                for p in PIECES:
+                    if attr in piece_targets[p]:
+                        continue
+                    for sec_attr in list(piece_targets[p].keys()):
+                        if sec_attr in self.secondary_attrs and sec_attr not in self.target_counts:
+                            tier4.append((_eviction_key(p, sec_attr), p, sec_attr))
+                if tier4:
+                    tier4.sort(key=lambda item: item[0])
+                    _, ev_p, ev_sec = tier4[0]
+                    del piece_targets[ev_p][ev_sec]
+                    piece_targets[ev_p][attr] = min_t
 
         # Step 5: Secondary filling phase (when primary targets are all satisfied)
         if is_primary_satisfied and self.is_secondary_enabled:
@@ -878,6 +983,8 @@ class OverloadOptimizer:
                 "unlocks": [],
                 "recommended_lock_map": {},
                 "recommended_lock_details": [],
+                "piece_lock_maps": {p: {} for p in PIECES},
+                "piece_actions": {p: "none" for p in PIECES},
                 "recommended_targets": [],
                 "piece_targets_details": {p: [] for p in PIECES},
                 "piece_potentials": piece_potentials,
@@ -922,6 +1029,8 @@ class OverloadOptimizer:
                 "unlocks": [],
                 "recommended_lock_map": {},
                 "recommended_lock_details": [],
+                "piece_lock_maps": {p: {} for p in PIECES},
+                "piece_actions": {p: "none" for p in PIECES},
                 "recommended_targets": [],
                 "piece_targets_details": {p: [] for p in PIECES},
                 "piece_potentials": piece_potentials,
@@ -965,6 +1074,8 @@ class OverloadOptimizer:
 
         pieces_analysis: Dict[str, Any] = {}
         piece_cost_budgets: Dict[str, Any] = {}
+        piece_lock_maps: Dict[str, Dict[str, str]] = {}
+        piece_actions: Dict[str, str] = {}
         total_rem_mods = 0.0
         total_rem_keys = 0
 
@@ -1038,6 +1149,37 @@ class OverloadOptimizer:
                 piece_cost_budgets[p] = self._default_piece_budget("satisfied")
             else:
                 piece_cost_budgets[p] = plan.get("cost_budget") or self._default_piece_budget("satisfied")
+
+            p_action = plan.get("recommended_action", "none")
+            piece_actions[p] = p_action
+            p_locks = list(plan.get("lock_indices") or [])
+            p_lock_types = dict(plan.get("lock_types") or {})
+            if p_action == "change_effects":
+                for idx, line in enumerate(gear.lines):
+                    if line.lock_type == "module":
+                        if idx not in p_locks:
+                            p_locks.append(idx)
+                        p_lock_types[idx] = "module"
+            p_locks.sort()
+            piece_lock_maps[p] = {
+                str(idx): p_lock_types.get(idx, "key") for idx in p_locks
+            }
+            kept_set = set(p_locks)
+            for td in target_details_map[p]:
+                if td.get("is_secondary") or td["attr"] == "secondary_pool":
+                    is_kept = any(
+                        gear.lines[idx].attribute
+                        and gear.lines[idx].attribute in self.secondary_attrs
+                        and gear.lines[idx].attribute not in self.target_counts
+                        for idx in kept_set
+                    )
+                else:
+                    is_kept = any(gear.lines[idx].attribute == td["attr"] for idx in kept_set)
+                td["is_unkept"] = bool(
+                    p_action == "change_effects"
+                    and td["status"] in ("upgrade", "satisfied")
+                    and not is_kept
+                )
 
             pieces_analysis[p] = {
                 "piece": p,
@@ -1380,6 +1522,8 @@ class OverloadOptimizer:
             "unlocks": recommended_unlocks,
             "recommended_lock_map": recommended_lock_map,
             "recommended_lock_details": recommended_lock_details,
+            "piece_lock_maps": piece_lock_maps,
+            "piece_actions": piece_actions,
             "recommended_targets": best_analysis["target_details"],
             "piece_targets_details": target_details_map,
             "piece_potentials": piece_potentials,

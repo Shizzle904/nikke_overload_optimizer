@@ -764,12 +764,12 @@ class TestV3Algorithms(unittest.TestCase):
             self.assertEqual(out["activeChar"], "char_hybrid")
             self.assertIsNotNone(out["simPillText"])
             self.assertIn("3石/30钥", out["simPillText"])
-            self.assertEqual(out["undoTextAfterRoll"], "↩️ 撤回(1)")
+            self.assertEqual(out["undoTextAfterRoll"], "撤回(1)")
             self.assertFalse(out["simPillAfterSwitch"])
-            self.assertEqual(out["undoTextAfterSwitch"], "↩️ 撤回")
+            self.assertEqual(out["undoTextAfterSwitch"], "撤回")
             self.assertTrue(out["simPillBeforeReset"])
             self.assertFalse(out["simPillAfterReset"])
-            self.assertEqual(out["undoTextAfterReset"], "↩️ 撤回")
+            self.assertEqual(out["undoTextAfterReset"], "撤回")
         finally:
             if os.path.exists(probe_path):
                 os.remove(probe_path)
@@ -782,7 +782,7 @@ class TestV3Algorithms(unittest.TestCase):
         1. Solver must NOT keep unmet module-locked lines in reset_attributes (avoiding fake 0.0 expected_modules & infinite ROI).
         2. Arms must lock [0, 2] (#1 atk T12 + #3 crit_damage T15) and leave #2 ele T4 unlocked for value resetting.
         3. Head must be recommended first (locking [2] max_ammo T5, unlocking [1] atk T2 to wash #1+#2 together).
-        4. Sidepanel UI renders '解🔷' badge and clicking '⚡ 同步' unlocks unmet module lock #2 while keeping met module lock #3.
+        4. Sidepanel UI renders '解·模块锁' badge and clicking '同步' unlocks unmet module lock #2 while keeping met module lock #3.
         """
         gear_set = {
             "head": GearState([
@@ -937,9 +937,9 @@ class TestV3Algorithms(unittest.TestCase):
             out = json.loads(proc.stdout[s_idx + len(marker_s):e_idx])
             self.assertNotIn("error", out)
             self.assertEqual(out["recPieceName"], "头部")
-            self.assertEqual(out["badgesBefore"], ["待洗值", "解🔷", "荐🔷锁"])
+            self.assertEqual(out["badgesBefore"], ["提值", "解·模块锁", "荐·模块锁"])
             self.assertTrue(out["unsyncedBefore"])
-            self.assertEqual(out["badgesAfter"], ["待洗值", "待洗值", "荐🔷锁"])
+            self.assertEqual(out["badgesAfter"], ["提值", "提值", "荐·模块锁"])
             self.assertFalse(out["unsyncedAfter"])
         finally:
             if os.path.exists(probe_path):

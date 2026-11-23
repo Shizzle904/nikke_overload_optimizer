@@ -39,6 +39,30 @@
     legs: { lines: [{ attribute: null, tier: 11, value: 0, lock_type: "none" }, { attribute: null, tier: 11, value: 0, lock_type: "none" }, { attribute: null, tier: 11, value: 0, lock_type: "none" }] }
   };
 
+  // Monochrome Inline SVG Icon Set (Linear Obsidian Aesthetic, Zero System Emojis)
+  const UI_SVGS = {
+    unlock: (cls = "ui-svg") =>
+      `<svg viewBox="0 0 16 16" fill="none" class="${cls}" aria-hidden="true"><rect x="3.2" y="7.2" width="9.6" height="6.6" rx="1.6" stroke="currentColor" stroke-width="1.4"/><path d="M5.4 7.2V5.1a2.6 2.6 0 0 1 4.8-1.35" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>`,
+    key: (cls = "ui-svg") =>
+      `<svg viewBox="0 0 16 16" fill="none" class="${cls}" aria-hidden="true"><circle cx="5.4" cy="8.2" r="2.6" stroke="currentColor" stroke-width="1.5"/><path d="M7.9 8.2h5.3M11.1 8.2v2.1M13.1 8.2v1.6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>`,
+    moduleLock: (cls = "ui-svg") =>
+      `<svg viewBox="0 0 16 16" fill="none" class="${cls}" aria-hidden="true"><polygon points="8,1.6 13.4,5.4 11.4,13.6 4.6,13.6 2.6,5.4" fill="currentColor" fill-opacity="0.22" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><polygon points="8,4.6 10.6,6.8 9.6,11 6.4,11 5.4,6.8" fill="currentColor"/></svg>`,
+    gem: (cls = "ui-svg-xs") =>
+      `<svg viewBox="0 0 16 16" fill="none" class="${cls}" aria-hidden="true"><polygon points="8,1.8 13.2,6.2 8,14.2 2.8,6.2" fill="currentColor" fill-opacity="0.24" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>`,
+    bolt: (cls = "ui-svg-xs") =>
+      `<svg viewBox="0 0 16 16" fill="none" class="${cls}" aria-hidden="true"><path d="M9.2 1.8 3.6 9.1h4.1l-0.9 5.1 5.6-7.3H8.3l0.9-5.1Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/></svg>`,
+    crown: (cls = "ui-svg-xs") =>
+      `<svg viewBox="0 0 16 16" fill="none" class="${cls}" aria-hidden="true"><path d="M2.2 12.2h11.6L14.4 5l-3.4 2.8L8 3.6 5 7.8 1.6 5l0.6 7.2Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/></svg>`,
+    warn: (cls = "ui-svg-xs") =>
+      `<svg viewBox="0 0 16 16" fill="none" class="${cls}" aria-hidden="true"><path d="M8 2.2 14.2 13H1.8L8 2.2Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="M8 6.3v3.3M8 11.3v.4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>`,
+    sync: (cls = "ui-svg-xs") =>
+      `<svg viewBox="0 0 16 16" fill="none" class="${cls}" aria-hidden="true"><path d="M13 5.2A5.3 5.3 0 0 0 3.7 4.4M3 10.8a5.3 5.3 0 0 0 9.3.8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><path d="M11.2 5.4h2.2V3.2M4.8 10.6H2.6v2.2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+    chevronUp: (cls = "ui-svg-sm") =>
+      `<svg viewBox="0 0 16 16" fill="none" class="${cls}" aria-hidden="true"><path d="M4 10l4-4 4 4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+    chevronDown: (cls = "ui-svg-sm") =>
+      `<svg viewBox="0 0 16 16" fill="none" class="${cls}" aria-hidden="true"><path d="M4 6l4 4 4-4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>`
+  };
+
   // State Management
   const state = {
     pieces: ["head", "torso", "arms", "legs"],
@@ -156,13 +180,13 @@
 
     const routeBadge = document.getElementById("route-summary-badge");
     if (routeBadge) {
-      const stratText = state.strategyMode === 'speed' ? '🚀 速成达标' : '👑 极限上限';
+      const stratText = state.strategyMode === "speed" ? "速成达标" : "极限上限";
       const warnTag = (state.optimizationResult && state.optimizationResult.speed_endgame_warning && state.optimizationResult.speed_endgame_warning.active)
-        ? ' ⚠️慎用'
-        : '';
-      const lockText = state.lockMode === 'smart'
-        ? '⚡ 智能混锁'
-        : (state.lockMode === 'module' ? '🔷 纯模块' : '🔑 纯钥匙');
+        ? " · 慎用"
+        : "";
+      const lockText = state.lockMode === "smart"
+        ? "智能混锁"
+        : (state.lockMode === "module" ? "纯模块" : "纯钥匙");
       routeBadge.innerText = `${stratText}${warnTag} · ${lockText}`;
     }
   }
@@ -180,7 +204,7 @@
     if (warnBanner) {
       warnBanner.style.display = isWarn ? "flex" : "none";
       if (isWarn && warnText && warn.reason) {
-        warnText.innerText = `⚠️ ${warn.total_primary_lines}条/均阶T${Number(warn.avg_target_tier).toFixed(1)}：【速成】易锁1槽或次优后槽，不利后期提阶`;
+        warnText.innerHTML = `${UI_SVGS.warn("ui-svg-xs")}<span>${warn.total_primary_lines}条/均阶T${Number(warn.avg_target_tier).toFixed(1)}：【速成】易锁1槽或次优后槽，不利后期提阶</span>`;
       }
     }
     updateHeaderSummaryBadges();
@@ -195,7 +219,7 @@
     }
     if (btnCollapseGear) {
       const icon = btnCollapseGear.querySelector(".collapse-icon");
-      if (icon) icon.innerText = state.collapseStates.gear ? "🔽" : "🔼";
+      if (icon) icon.innerHTML = state.collapseStates.gear ? UI_SVGS.chevronDown("ui-svg-sm") : UI_SVGS.chevronUp("ui-svg-sm");
       btnCollapseGear.title = state.collapseStates.gear ? "展开装备栏" : "折叠装备栏";
     }
     if (state.optimizationResult && state.activeGearTab && state.activeGearTab !== "all") {
@@ -210,7 +234,7 @@
     }
     if (btnCollapseTargets) {
       const icon = btnCollapseTargets.querySelector(".collapse-icon");
-      if (icon) icon.innerText = state.collapseStates.targets ? "🔽" : "🔼";
+      if (icon) icon.innerHTML = state.collapseStates.targets ? UI_SVGS.chevronDown("ui-svg-sm") : UI_SVGS.chevronUp("ui-svg-sm");
       btnCollapseTargets.title = state.collapseStates.targets ? "展开目标栏" : "折叠目标栏";
     }
 
@@ -221,7 +245,7 @@
       const btnCollapseDecision = decisionSection.querySelector(".btn-collapse-decision");
       if (btnCollapseDecision) {
         const icon = btnCollapseDecision.querySelector(".collapse-icon");
-        if (icon) icon.innerText = state.collapseStates.decision ? "🔽" : "🔼";
+        if (icon) icon.innerHTML = state.collapseStates.decision ? UI_SVGS.chevronDown("ui-svg-sm") : UI_SVGS.chevronUp("ui-svg-sm");
         btnCollapseDecision.title = state.collapseStates.decision ? "展开决策栏" : "折叠决策栏";
       }
     }
@@ -234,7 +258,7 @@
     }
     if (btnCollapseProfile) {
       const icon = btnCollapseProfile.querySelector(".collapse-icon");
-      if (icon) icon.innerText = state.collapseStates.profile ? "🔽" : "🔼";
+      if (icon) icon.innerHTML = state.collapseStates.profile ? UI_SVGS.chevronDown("ui-svg-sm") : UI_SVGS.chevronUp("ui-svg-sm");
       btnCollapseProfile.title = state.collapseStates.profile ? "展开角色栏" : "折叠角色栏";
     }
 
@@ -246,7 +270,7 @@
     }
     if (btnCollapseRoute) {
       const icon = btnCollapseRoute.querySelector(".collapse-icon");
-      if (icon) icon.innerText = state.collapseStates.route ? "🔽" : "🔼";
+      if (icon) icon.innerHTML = state.collapseStates.route ? UI_SVGS.chevronDown("ui-svg-sm") : UI_SVGS.chevronUp("ui-svg-sm");
       btnCollapseRoute.title = state.collapseStates.route ? "展开路线栏" : "折叠路线栏";
     }
 
@@ -1268,7 +1292,7 @@
     saveCurrentCharacterData();
     const payload = {
       exported_at: new Date().toISOString(),
-      version: "1.1.0",
+      version: "1.2.0",
       activeCharacterId: state.activeCharacterId,
       strategyMode: state.strategyMode,
       lockMode: state.lockMode,
@@ -1423,6 +1447,12 @@
     const reqPart = td.is_reduced_by_sum
       ? `≥${Number(td.min_value).toFixed(1)}%(T${td.min_tier}+)`
       : `T${td.min_tier}+`;
+    if (td.is_unkept) {
+      return {
+        cls: "chip-unkept",
+        text: `${td.attr_short} ${reqPart}`
+      };
+    }
     if (td.status === "satisfied") {
       return {
         cls: "chip-satisfied",
@@ -1519,17 +1549,17 @@
 
     // Reference vertical lines & non-overlapping top labels
     const rawMarkers = [
-      { key: "p50", val: p50, label: `P50:${p50}`, color: "#10b981", row: 0 },
-      { key: "ev", val: expM, label: `均:${expM}`, color: "#fbbf24", row: 1 },
+      { key: "p50", val: p50, label: `P50:${p50}`, color: "#8ec0a4", row: 0 },
+      { key: "ev", val: expM, label: `均:${expM}`, color: "#f59e0b", row: 1 },
       { key: "p90", val: p90, label: `P90:${p90}`, color: "#38bdf8", row: 0 },
-      { key: "p95", val: p95, label: `P95:${p95}`, color: "#fb923c", row: 1 }
+      { key: "p95", val: p95, label: `P95:${p95}`, color: "#8a909e", row: 1 }
     ];
     if (inventoryModules !== null && inventoryModules !== undefined && Number(inventoryModules) >= xMin && Number(inventoryModules) <= xMax) {
       rawMarkers.push({
         key: "inv",
         val: Number(inventoryModules),
         label: `库存:${Number(inventoryModules)}`,
-        color: "#c084fc",
+        color: "#a78bfa",
         row: 0
       });
     }
@@ -1547,7 +1577,7 @@
     }
     groupedMarkers.sort((a, b) => a.x - b.x);
     let lastRowX = [-999, -999];
-    const markersSvg = groupedMarkers.map((g, i) => {
+    const markersSvg = groupedMarkers.map((g) => {
       const rowIdx = Math.abs(g.x - lastRowX[g.row]) < 52 ? (1 - g.row) : g.row;
       let tx = Math.max(24, Math.min(W - 24, g.x));
       if (Math.abs(tx - lastRowX[rowIdx]) < 44) {
@@ -1568,28 +1598,27 @@
       const tx = mapX(val);
       const anchor = idx === 0 ? "start" : (idx === 4 ? "end" : "middle");
       const suffix = idx === 4 ? "石" : "";
-      return `<text x="${tx.toFixed(1)}" y="${H - 6}" fill="#94a3b8" font-size="8.5" text-anchor="${anchor}">${val}${suffix}</text>`;
+      return `<text x="${tx.toFixed(1)}" y="${H - 6}" fill="#8a909e" font-size="8.5" text-anchor="${anchor}">${val}${suffix}</text>`;
     }).join("");
 
     return `
       <svg class="cost-dist-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet" role="img" aria-label="单件模组消耗概率分布与累计曲线">
         <defs>
           <linearGradient id="${gradId}" x1="0%" y1="0%" x2="100%" y2="0%">
-            <stop offset="0%" stop-color="#10b981" stop-opacity="0.38" />
-            <stop offset="${pct50.toFixed(2)}%" stop-color="#38bdf8" stop-opacity="0.34" />
-            <stop offset="${pct90.toFixed(2)}%" stop-color="#f59e0b" stop-opacity="0.30" />
-            <stop offset="${pct95.toFixed(2)}%" stop-color="#f43f5e" stop-opacity="0.28" />
-            <stop offset="100%" stop-color="#f43f5e" stop-opacity="0.18" />
+            <stop offset="0%" stop-color="#8ec0a4" stop-opacity="0.32" />
+            <stop offset="${pct50.toFixed(2)}%" stop-color="#38bdf8" stop-opacity="0.28" />
+            <stop offset="${pct90.toFixed(2)}%" stop-color="#f59e0b" stop-opacity="0.24" />
+            <stop offset="${pct95.toFixed(2)}%" stop-color="#f43f5e" stop-opacity="0.20" />
+            <stop offset="100%" stop-color="#f43f5e" stop-opacity="0.14" />
           </linearGradient>
         </defs>
-        <line x1="${padL}" y1="${padT + plotH * 0.5}" x2="${W - padR}" y2="${padT + plotH * 0.5}" stroke="rgba(148,163,184,0.14)" stroke-width="0.8" stroke-dasharray="2,3" />
-        <line x1="${padL}" y1="${baseY}" x2="${W - padR}" y2="${baseY}" stroke="rgba(148,163,184,0.35)" stroke-width="1" />
+        <line x1="${padL}" y1="${padT + plotH * 0.5}" x2="${W - padR}" y2="${padT + plotH * 0.5}" stroke="rgba(138,144,158,0.14)" stroke-width="0.8" stroke-dasharray="2,3" />
+        <line x1="${padL}" y1="${baseY}" x2="${W - padR}" y2="${baseY}" stroke="rgba(138,144,158,0.32)" stroke-width="1" />
         <path d="${areaPath}" fill="url(#${gradId})" />
-        <path d="${linePath}" fill="none" stroke="#e2e8f0" stroke-width="1.6" stroke-linejoin="round" />
+        <path d="${linePath}" fill="none" stroke="#e5e7eb" stroke-width="1.5" stroke-linejoin="round" />
         <path d="${cdfPath}" fill="none" stroke="rgba(56, 189, 248, 0.72)" stroke-width="1.2" stroke-dasharray="3,2.5" />
         ${markersSvg}
         ${ticks}
-        <text x="${W - padR}" y="${padT + 6}" fill="rgba(56,189,248,0.85)" font-size="7.8" text-anchor="end">虚线: 累计达成率 0→100%</text>
       </svg>
     `;
   }
@@ -1614,7 +1643,7 @@
     if (!res || res.status === "no_targets" || !pieceBudget || pieceBudget.status === "no_targets") {
       detailPanel.innerHTML = `
         <div class="gcd-header">
-          <span class="gcd-title">📈 单件花费分布与详细预算</span>
+          <span class="gcd-title">单件花费分布与详细预算</span>
         </div>
         <div class="gcd-empty">本件当前暂无分配到的主目标词条，因此预期模组花费为 <strong>0 石</strong>；请在下方目标设置中添加词条或启用预设。</div>
       `;
@@ -1624,9 +1653,9 @@
     if (res.status === "completed" || pieceBudget.status === "satisfied") {
       detailPanel.innerHTML = `
         <div class="gcd-header">
-          <span class="gcd-title">📈 单件花费分布与详细预算</span>
+          <span class="gcd-title">单件花费分布与详细预算</span>
         </div>
-        <div class="gcd-satisfied">✅ 本件分配目标已全部达标（预期花费 <strong>0 石</strong> · 90% ≤ <strong>0 石</strong>），无需继续消耗模组或解锁重洗。</div>
+        <div class="gcd-satisfied">本件分配目标已全部达标（预期花费 <strong>0 石</strong> · 90% ≤ <strong>0 石</strong>），无需继续消耗模组或解锁重洗。</div>
       `;
       return;
     }
@@ -1643,7 +1672,7 @@
 
     if (!dist) {
       detailPanel.innerHTML = `
-        <div class="gcd-header"><span class="gcd-title">📈 单件花费分布与详细预算</span></div>
+        <div class="gcd-header"><span class="gcd-title">单件花费分布与详细预算</span></div>
         <div class="gcd-empty">短期 (${st.label || "词条成型"}): 期望 ${st.expected_modules ?? 0} 石 / 90% ≤ ${st.p90_modules ?? 0} 石；本件毕业: 期望 ${gr.expected_modules ?? 0} 石 / 90% ≤ ${gr.p90_modules ?? 0} 石。</div>
       `;
       return;
@@ -1654,13 +1683,13 @@
     const tabsHtml = canToggleCurve
       ? `
         <div class="gcd-tabs">
-          <button type="button" class="detail-curve-tab ${!useShort ? 'active' : ''}" data-curve="graduation" data-piece="${pieceKey}">🏆 ${gr.label || '本件毕业'}</button>
-          <button type="button" class="detail-curve-tab ${useShort ? 'active' : ''}" data-curve="short_term" data-piece="${pieceKey}">⚡ ${st.label || '词条成型'}</button>
+          <button type="button" class="detail-curve-tab ${!useShort ? 'active' : ''}" data-curve="graduation" data-piece="${pieceKey}">${UI_SVGS.crown("ui-svg-xs")} ${gr.label || '本件毕业'}</button>
+          <button type="button" class="detail-curve-tab ${useShort ? 'active' : ''}" data-curve="short_term" data-piece="${pieceKey}">${UI_SVGS.bolt("ui-svg-xs")} ${st.label || '词条成型'}</button>
         </div>
       `
       : (pieceBudget.status === "stage2" && !gr.same_as_short_term
-        ? `<span class="gcd-stage-tag">🏆 本件毕业曲线（下1条达标均值 ~${st.expected_modules} 石 · 90% ≤ ${st.p90_modules} 石）</span>`
-        : `<span class="gcd-stage-tag">🎯 仅余最后1项：短期与毕业分布重合</span>`);
+        ? `<span class="gcd-stage-tag">${UI_SVGS.crown("ui-svg-xs")} 本件毕业曲线（下1条达标均值 ~${st.expected_modules} 石 · 90% ≤ ${st.p90_modules} 石）</span>`
+        : `<span class="gcd-stage-tag">仅余最后1项：短期与毕业分布重合</span>`);
 
     const zonesHtml = (dist.zones || []).map(z => {
       let rangeTxt;
@@ -1709,22 +1738,22 @@
     }
 
     const invBannerHtml = (dist.inventory_cdf !== null && dist.inventory_cdf !== undefined)
-      ? `<div class="gcd-inv-banner">🎒 按当前背包 <strong>${invMods} 石</strong> 估算，达成【${activeScopeObj.label || "当前阶段"}】精确概率约为 <strong>${(dist.inventory_cdf * 100).toFixed(1)}%</strong></div>`
+      ? `<div class="gcd-inv-banner">${UI_SVGS.gem("ui-svg-xs")} 按当前背包 <strong>${invMods} 石</strong> 估算，达成【${activeScopeObj.label || "当前阶段"}】精确概率约为 <strong>${(dist.inventory_cdf * 100).toFixed(1)}%</strong></div>`
       : "";
 
     const speedWarn = res.speed_endgame_warning;
     const warnHtml = (speedWarn && speedWarn.active)
       ? `
         <div class="gcd-warn-box">
-          <span>⚠️ ${speedWarn.reason}</span>
-          <button type="button" class="btn-switch-ceiling">👑 改用极限</button>
+          <span>${UI_SVGS.warn("ui-svg-xs")} ${speedWarn.reason}</span>
+          <button type="button" class="btn-switch-ceiling">${UI_SVGS.crown("ui-svg-xs")} 改用极限</button>
         </div>
       `
       : "";
 
     detailPanel.innerHTML = `
       <div class="gcd-header">
-        <span class="gcd-title">📈 单件花费分布与详细预算</span>
+        <span class="gcd-title">单件花费分布与详细预算</span>
         ${tabsHtml}
       </div>
       <div class="gcd-kpi-grid">
@@ -1736,6 +1765,10 @@
       </div>
       ${invBannerHtml}
       <div class="gcd-chart-wrap">
+        <div class="gcd-chart-legend">
+          <span><i class="leg-solid"></i>概率密度</span>
+          <span><i class="leg-dash"></i>累计达成率 (0→100%)</span>
+        </div>
         ${buildCostDistributionSvg(dist, invMods, `gcd-grad-${pieceKey}`)}
       </div>
       <div class="gcd-zones-grid">
@@ -1762,12 +1795,10 @@
     const speedWarn = res && res.speed_endgame_warning;
     const isSpeedWarnActive = Boolean(speedWarn && speedWarn.active);
     const pieceBudget = res && res.piece_cost_budgets && res.piece_cost_budgets[pieceKey];
-    const isPieceDoneOrEmpty = Boolean(
-      !pieceBudget || pieceBudget.status === "satisfied" || pieceBudget.status === "no_targets"
-    );
-    card.classList.toggle("speed-warn-highlight", isSpeedWarnActive && !isPieceDoneOrEmpty);
+    card.classList.remove("speed-warn-highlight");
 
-    const recLockMap = isRec ? (res.recommended_lock_map || {}) : {};
+    const recLockMap = (res && res.piece_lock_maps && res.piece_lock_maps[pieceKey])
+      || (isRec ? (res.recommended_lock_map || {}) : {});
     const recLockDetailsMap = {};
     if (isRec && Array.isArray(res.recommended_lock_details)) {
       res.recommended_lock_details.forEach(ld => {
@@ -1798,7 +1829,7 @@
           potEl.className = `piece-potential-badge grade-${pot.grade_class}`;
           potEl.innerText = `潜分 ${pot.score} · ${pot.grade}`;
           const linesTip = (pot.slots || []).map(s => s.text).join("\n");
-          const bonusTip = pot.rear_bonus > 0 ? `\n✨ 后置2+3黄金协同: +${pot.rear_bonus}分` : "";
+          const bonusTip = pot.rear_bonus > 0 ? `\n后置2+3黄金协同: +${pot.rear_bonus}分` : "";
           potEl.title = `${pot.piece_name}潜在分数拆解:\n${linesTip}${bonusTip}`;
         } else {
           potEl.className = "piece-potential-badge grade-c";
@@ -1820,23 +1851,30 @@
       const recTargets = res.recommended_targets || [];
       const chipsHtml = recTargets.map(td => {
         const info = _formatTargetChipText(td);
-        return `<span class="rec-target-chip ${info.cls}">${info.text}</span>`;
+        const tip = td.is_unkept
+          ? "当前位于非保留槽位，重随词条时将直接洗掉，不计入保留目标位"
+          : (td.is_reduced_by_sum
+            ? `全局总和垫高后，本件需 ${td.attr_short} ≥${Number(td.min_value).toFixed(2)}% (T${td.min_tier}+)`
+            : `${td.attr_name}: 目标 T${td.min_tier}+`);
+        return `<span class="rec-target-chip ${info.cls}" title="${tip}">${info.text}</span>`;
       }).join("");
 
       const lockDetailsList = res.recommended_lock_details || [];
       const recUnlocks = res.unlocks || [];
-      let lockSummaryText = "推荐 0 锁直接洗 (1石/抽)";
+      let lockSummaryHtml = "推荐 0 锁直接洗 (1石/抽)";
       if (lockDetailsList.length > 0) {
-        lockSummaryText = "推荐锁: " + lockDetailsList.map(ld => {
-          const ic = ld.lock_type === "module" ? "🔷" : "🔑";
-          return `#${ld.slot + 1}${ic}`;
+        lockSummaryHtml = "推荐锁: " + lockDetailsList.map(ld => {
+          const ic = ld.lock_type === "module"
+            ? `<span class="rec-lock-ico mod">${UI_SVGS.moduleLock("ui-svg-xs")}</span>`
+            : `<span class="rec-lock-ico key">${UI_SVGS.key("ui-svg-xs")}</span>`;
+          return `<span class="rec-lock-item">#${ld.slot + 1}${ic}</span>`;
         }).join(" ");
       }
       if (recUnlocks.length > 0) {
-        lockSummaryText += ` · 先解 ${recUnlocks.map(i => `#${i + 1}`).join(" ")}`;
+        lockSummaryHtml += ` · 先解 ${recUnlocks.map(i => `#${i + 1}`).join(" ")}`;
       }
       const warnChip = isSpeedWarnActive
-        ? `<span class="rec-speed-warn-tag" title="${speedWarn.reason || ''}">⚠️ 速成慎用</span>`
+        ? `<span class="rec-speed-warn-tag" title="${speedWarn.reason || ''}">${UI_SVGS.warn("ui-svg-xs")} 速成慎用</span>`
         : "";
 
       recStrip.style.display = "";
@@ -1847,8 +1885,8 @@
           ${warnChip}
         </div>
         <div class="rec-strip-actions">
-          <span class="rec-strip-lock-summary">${lockSummaryText}</span>
-          <button type="button" class="btn-sync-rec-locks" data-piece="${pieceKey}" title="将右侧当前用户锁态一键同步对齐系统推荐方案（已达标的🔷永久锁保留，需洗数值的未达标锁自动解除）">⚡ 同步至当前态</button>
+          <span class="rec-strip-lock-summary">${lockSummaryHtml}</span>
+          <button type="button" class="btn-sync-rec-locks" data-piece="${pieceKey}" title="将右侧当前用户锁态一键同步对齐系统推荐方案（已达标的模块永久锁保留，需洗数值的未达标锁自动解除）">${UI_SVGS.sync("ui-svg-xs")} 同步至当前态</button>
         </div>
       `;
     } else {
@@ -1867,9 +1905,11 @@
     if (!isRec && res && res.status === "ready" && pieceTargetsList.length > 0) {
       const pChipsHtml = pieceTargetsList.map(td => {
         const info = _formatTargetChipText(td);
-        const tip = td.is_reduced_by_sum
-          ? `全局总和垫高后，本件需 ${td.attr_short} ≥${Number(td.min_value).toFixed(2)}% (T${td.min_tier}+)`
-          : `${td.attr_name}: 目标 T${td.min_tier}+`;
+        const tip = td.is_unkept
+          ? "当前位于非保留槽位，重随词条时将直接洗掉，不计入保留目标位"
+          : (td.is_reduced_by_sum
+            ? `全局总和垫高后，本件需 ${td.attr_short} ≥${Number(td.min_value).toFixed(2)}% (T${td.min_tier}+)`
+            : `${td.attr_name}: 目标 T${td.min_tier}+`);
         return `<span class="rec-target-chip ${info.cls}" title="${tip}">${info.text}</span>`;
       }).join("");
       allTargetsStrip.style.display = "";
@@ -1882,65 +1922,9 @@
       allTargetsStrip.innerHTML = "";
     }
 
-    // 2.5 Per-Piece Short-Term & Graduation Cost Budget Strip (hidden when collapsed)
-    let costStrip = card.querySelector(".gear-cost-strip");
-    if (!costStrip) {
-      costStrip = document.createElement("div");
-      costStrip.className = "gear-cost-strip";
-      card.insertBefore(costStrip, slotsContainer);
-    }
-    costStrip.classList.toggle("speed-warn-tint", isSpeedWarnActive && !isPieceDoneOrEmpty);
-
-    if (!res || res.status === "no_targets" || !pieceBudget || pieceBudget.status === "no_targets") {
-      costStrip.classList.remove("is-satisfied");
-      costStrip.classList.add("is-muted");
-      costStrip.title = "本件暂无分配到的待洗目标词条";
-      costStrip.innerHTML = `
-        <div class="cost-strip-row muted">
-          <span class="cs-tag">📊 预算</span>
-          <span class="cs-vals">本件暂无待洗目标</span>
-        </div>
-      `;
-    } else if (res.status === "completed" || pieceBudget.status === "satisfied") {
-      costStrip.classList.remove("is-muted");
-      costStrip.classList.add("is-satisfied");
-      costStrip.title = "该件分配目标已全部达标，无需继续消耗模组";
-      costStrip.innerHTML = `
-        <div class="cost-strip-row done">
-          <span class="cs-tag cs-done">✅ 已毕业</span>
-          <span class="cs-vals">期望 <strong>0</strong>石 · 90% ≤<strong>0</strong>石</span>
-        </div>
-      `;
-    } else {
-      costStrip.classList.remove("is-muted", "is-satisfied");
-      const st = pieceBudget.short_term || {};
-      const gr = pieceBudget.graduation || {};
-      const ns = pieceBudget.next_step || {};
-      const gradHtml = gr.same_as_short_term
-        ? `<span class="cs-vals cs-same">同短期 (仅余最后1项)</span>`
-        : `<span class="cs-vals">期望 <strong>${gr.expected_modules}</strong>石 · 90% ≤<strong>${gr.p90_modules}</strong>石</span>`;
-      const warnIcon = isSpeedWarnActive ? `<span class="cs-warn-dot" title="当前高配目标下使用速成路线可能不利于后期发展">⚠️</span>` : "";
-
-      costStrip.title = [
-        `⚡ 短期 (${st.label}): P50中位 ${st.p50_modules}石 | 期望 ${st.expected_modules}石 | 90% ≤${st.p90_modules}石 | 95% ≤${st.p95_modules}石` + (st.expected_keys > 0 ? ` (钥匙≈${st.expected_keys})` : ""),
-        `🏆 毕业 (${gr.label}): P50中位 ${gr.p50_modules}石 | 期望 ${gr.expected_modules}石 | 90% ≤${gr.p90_modules}石 | 95% ≤${gr.p95_modules}石` + (gr.expected_keys > 0 ? ` (钥匙≈${gr.expected_keys})` : ""),
-        `🎯 单步下1命中: 期望 ${ns.expected_modules ?? 0}石 (90% ≤${ns.p90_modules ?? 0}石)`
-      ].join("\n");
-
-      costStrip.innerHTML = `
-        <div class="cost-strip-row short">
-          <span class="cs-tag cs-short">⚡ 短期(${st.label})</span>
-          <span class="cs-vals">期望 <strong>${st.expected_modules}</strong>石 · 90% ≤<strong>${st.p90_modules}</strong>石 ${warnIcon}</span>
-        </div>
-        <div class="cost-strip-row grad">
-          <span class="cs-tag cs-grad">🏆 毕业(${gr.label})</span>
-          ${gradHtml}
-        </div>
-      `;
-    }
-
     // 3. Render Expanded Slots (with Drop Chances, Left Rec Badges, Right 3-State User Lock Button, & Deduped Selects)
     const slotChances = ["100%", "50%", "30%"];
+    const pieceAct = (res && res.piece_actions && res.piece_actions[pieceKey]) || (res ? res.action_type : "");
     slotsContainer.innerHTML = [0, 1, 2].map(slotIdx => {
       const line = gear.lines[slotIdx] || { attribute: null, tier: 11, value: 0, lock_type: "none" };
       const ltype = (line.lock_type === "locked" ? "key" : line.lock_type) || "none";
@@ -1967,10 +1951,10 @@
         let tag = `T${t}`;
         let optClass = "";
         if (t === 15) {
-          tag = `⭐ T15 极值`;
+          tag = `T15 极值`;
           optClass = "opt-tier-15";
         } else if (t >= 12) {
-          tag = `💎 T${t} 蓝字`;
+          tag = `T${t} 蓝字`;
           optClass = "opt-tier-blue";
         }
         tierOptions += `<option value="${t}" class="${optClass}" ${line.tier === t ? 'selected' : ''}>${tag}${valStr}</option>`;
@@ -1980,44 +1964,49 @@
       if (line.tier === 15) tierStyleClass = "tier-t15";
       else if (line.tier >= 12) tierStyleClass = "tier-blue";
 
-      let recBadgeHtml = "";
-      if (isRec) {
+      const isUnmetKeeperSlot = Boolean(
+        line.attribute && pieceTargetsList.some(td => td.attr === line.attribute && td.status === "upgrade" && !td.is_unkept)
+      );
+
+      const defaultPosColHtml = `<div class="slot-pos-col"><span class="slot-index slot-${slotIdx + 1}">#${slotIdx + 1}</span><span class="slot-chance-tag">${slotChances[slotIdx]}</span></div>`;
+      let posColHtml = defaultPosColHtml;
+      let slotRowExtraClass = "";
+      if (res && res.status === "ready") {
         const rType = recLockMap[String(slotIdx)];
         const ld = recLockDetailsMap[slotIdx];
-        const reasonTip = ld && ld.reason ? ld.reason : "";
+        const reasonTip = ld && ld.reason ? ld.reason : (pieceAct === "change_effects" ? "保留该目标词条继续洗出剩余槽位" : "已达标目标词条建议锁定");
+        const slotHint = `#${slotIdx + 1} (${slotChances[slotIdx]})`;
         if (rType === "module") {
-          recBadgeHtml = `<span class="slot-rec-badge rec-mod" title="系统推荐模块永久锁: ${reasonTip}">荐🔷锁</span>`;
+          slotRowExtraClass = "slot-rec-mod";
+          posColHtml = `<div class="slot-pos-col is-badge-slot"><span class="slot-rec-badge rec-mod" title="${slotHint} 系统推荐模块永久锁: ${reasonTip}">${UI_SVGS.moduleLock("ui-svg-xs")}<span>荐·模块锁</span></span></div>`;
         } else if (rType === "key") {
-          recBadgeHtml = `<span class="slot-rec-badge rec-key" title="系统推荐钥匙临时锁: ${reasonTip}">荐🔑锁</span>`;
-        } else if (ltype === "module" && (res.unlocks || []).includes(slotIdx)) {
-          recBadgeHtml = `<span class="slot-rec-badge rec-unlock" title="该词条尚未达标，需先解除模块永久锁才能洗数值">解🔷</span>`;
-        } else if (ltype === "key") {
-          recBadgeHtml = `<span class="slot-rec-badge rec-unlock" title="系统建议解锁此栏位">解🔑</span>`;
-        } else {
-          recBadgeHtml = `<span class="slot-rec-badge rec-roll" title="保留开放以继续洗练">${res.action_type === "reset_attributes" ? "待洗值" : "待洗"}</span>`;
+          slotRowExtraClass = "slot-rec-key";
+          posColHtml = `<div class="slot-pos-col is-badge-slot"><span class="slot-rec-badge rec-key" title="${slotHint} 系统推荐钥匙临时锁: ${reasonTip}">${UI_SVGS.key("ui-svg-xs")}<span>荐·钥匙锁</span></span></div>`;
+        } else if (isRec && ltype === "module" && (res.unlocks || []).includes(slotIdx)) {
+          posColHtml = `<div class="slot-pos-col is-badge-slot"><span class="slot-rec-badge rec-unlock" title="${slotHint} 该词条尚未达标，需先解除模块永久锁才能洗数值">${UI_SVGS.unlock("ui-svg-xs")}<span>解·模块锁</span></span></div>`;
+        } else if (isRec && ltype === "key") {
+          posColHtml = `<div class="slot-pos-col is-badge-slot"><span class="slot-rec-badge rec-unlock" title="${slotHint} 系统建议解锁此栏位">${UI_SVGS.unlock("ui-svg-xs")}<span>解·钥匙锁</span></span></div>`;
+        } else if (pieceAct === "reset_attributes" && isUnmetKeeperSlot) {
+          posColHtml = `<div class="slot-pos-col is-badge-slot is-upgrade-slot"><span class="slot-index slot-${slotIdx + 1}">#${slotIdx + 1}</span><span class="slot-rec-badge rec-upgrade" title="${slotHint} 保留词条但数值未达标，重设数值以提阶">提值</span></div>`;
         }
       }
 
       let lockBtnClass = "unlocked";
-      let lockIcon = "🔓";
-      let lockTitle = "当前未锁（点击依次切换: 🔓未锁 → 🔑钥匙锁 → 🔷模块永久锁）";
+      let lockIcon = UI_SVGS.unlock("ui-svg");
+      let lockTitle = "当前未锁（点击依次切换: 未锁 → 钥匙锁 → 模块永久锁）";
       if (ltype === "key") {
         lockBtnClass = "locked-key";
-        lockIcon = "🔑";
-        lockTitle = "当前实际锁态: 钥匙临时锁（点击切换为🔷模块永久锁）";
+        lockIcon = UI_SVGS.key("ui-svg");
+        lockTitle = "当前实际锁态: 钥匙临时锁（点击切换为模块永久锁）";
       } else if (ltype === "module") {
         lockBtnClass = "locked-module";
-        lockIcon = "🔷";
+        lockIcon = UI_SVGS.moduleLock("ui-svg");
         lockTitle = "当前实际锁态: 模块永久锁（点击解锁）";
       }
 
       return `
-        <div class="slot-row ${isRec ? 'has-rec-badge' : ''}" data-piece="${pieceKey}" data-slot="${slotIdx}">
-          <div class="slot-pos-col">
-            <span class="slot-index slot-${slotIdx + 1}">#${slotIdx + 1}</span>
-            <span class="slot-chance-tag">${slotChances[slotIdx]}</span>
-          </div>
-          ${recBadgeHtml}
+        <div class="slot-row ${slotRowExtraClass}" data-piece="${pieceKey}" data-slot="${slotIdx}">
+          ${posColHtml}
           <select class="slot-select slot-attr-select">
             ${attrOptions}
           </select>
@@ -2031,11 +2020,85 @@
       `;
     }).join("");
 
+    // 3.2 Compact 1-Line Card Budget Footer (placed BELOW slotsContainer; hidden in single-tab mode & collapsed mode)
+    let costStrip = card.querySelector(".gear-cost-strip");
+    if (!costStrip) {
+      costStrip = document.createElement("div");
+      costStrip.className = "gear-cost-strip";
+      slotsContainer.after(costStrip);
+    } else if (costStrip.previousElementSibling !== slotsContainer) {
+      slotsContainer.after(costStrip);
+    }
+    costStrip.classList.remove("speed-warn-tint");
+
+    if (!res || res.status === "no_targets" || !pieceBudget || pieceBudget.status === "no_targets") {
+      costStrip.classList.remove("is-satisfied");
+      costStrip.classList.add("is-muted");
+      costStrip.title = "本件暂无分配到的待洗目标词条";
+      costStrip.innerHTML = `<div class="cost-strip-single-line is-muted">${UI_SVGS.gem("ui-svg-xs")}<span class="cs-text">本件暂无待洗目标</span></div>`;
+    } else if (res.status === "completed" || pieceBudget.status === "satisfied") {
+      costStrip.classList.remove("is-muted");
+      costStrip.classList.add("is-satisfied");
+      costStrip.title = "该件分配目标已全部达标，无需继续消耗模组";
+      costStrip.innerHTML = `<div class="cost-strip-single-line is-done"><span class="cs-text">✓ 已毕业 · 期望 0 石</span></div>`;
+    } else {
+      costStrip.classList.remove("is-muted", "is-satisfied");
+      const st = pieceBudget.short_term || {};
+      const gr = pieceBudget.graduation || {};
+      const ns = pieceBudget.next_step || {};
+      const gradHtml = gr.same_as_short_term
+        ? `<span class="cs-same">仅余最后1项</span>`
+        : `<span>毕业 <strong>~${gr.expected_modules}</strong><small>(P90 ≤${gr.p90_modules})</small></span>`;
+
+      costStrip.title = [
+        `短期 (${st.label}): P50中位 ${st.p50_modules}石 | 期望 ${st.expected_modules}石 | 90% ≤${st.p90_modules}石 | 95% ≤${st.p95_modules}石` + (st.expected_keys > 0 ? ` (钥匙≈${st.expected_keys})` : ""),
+        `毕业 (${gr.label}): P50中位 ${gr.p50_modules}石 | 期望 ${gr.expected_modules}石 | 90% ≤${gr.p90_modules}石 | 95% ≤${gr.p95_modules}石` + (gr.expected_keys > 0 ? ` (钥匙≈${gr.expected_keys})` : ""),
+        `单步下1命中: 期望 ${ns.expected_modules ?? 0}石 (90% ≤${ns.p90_modules ?? 0}石)`
+      ].join("\n");
+
+      costStrip.innerHTML = `
+        <div class="cost-strip-single-line">
+          ${UI_SVGS.gem("ui-svg-xs")}
+          <span class="cs-item">短期 <strong>~${st.expected_modules}</strong><small>(P90 ≤${st.p90_modules})</small></span>
+          <span class="cs-sep">·</span>
+          <span class="cs-item">${gradHtml}</span>
+          <span class="cs-unit">石</span>
+        </div>
+      `;
+    }
+
     // 3.5. Single-Piece Expanded Distribution Curve & Detailed Budget Panel (Single-Tab Only)
     renderSinglePieceCostDetail(card, pieceKey, pieceBudget, res);
 
-    // 4. Compact Collapsed View (strictly NO drop chances or potential score)
+    // 3.8. Collapsed Highlighted Pending Strip (shown ONLY on .recommended-focus when collapsed)
     const compactContainer = card.querySelector(".gear-slots-compact");
+    let collapsedPending = card.querySelector(".gear-collapsed-pending");
+    if (!collapsedPending) {
+      collapsedPending = document.createElement("div");
+      collapsedPending.className = "gear-collapsed-pending";
+      card.insertBefore(collapsedPending, compactContainer || null);
+    }
+    if (isRec && res && res.status === "ready") {
+      const collapsedTargets = res.recommended_targets || [];
+      if (collapsedTargets.length > 0) {
+        const collapsedChipsHtml = collapsedTargets.map(td => {
+          const info = _formatTargetChipText(td);
+          const tip = td.is_unkept
+            ? "当前位于非保留槽位，重随词条时将直接洗掉，不计入保留目标位"
+            : (td.is_reduced_by_sum
+              ? `全局总和已由其他部位垫高，本件需 ${td.attr_short} ≥${Number(td.min_value).toFixed(2)}% (T${td.min_tier}+)`
+              : `${td.attr_name}: 目标 T${td.min_tier}+`);
+          return `<span class="rec-target-chip ${info.cls}" title="${tip}">${info.text}</span>`;
+        }).join("");
+        collapsedPending.innerHTML = `<span class="cp-label">目标:</span><div class="cp-chips">${collapsedChipsHtml}</div>`;
+      } else {
+        collapsedPending.innerHTML = "";
+      }
+    } else {
+      collapsedPending.innerHTML = "";
+    }
+
+    // 4. Compact Collapsed View (strictly NO drop chances or potential score)
     if (compactContainer) {
       compactContainer.innerHTML = [0, 1, 2].map(slotIdx => {
         const line = gear.lines[slotIdx] || { attribute: null, tier: 11, value: 0, lock_type: "none" };
@@ -2048,18 +2111,22 @@
           `;
         }
         const shortName = state.attributeShort[line.attribute] || state.attributes[line.attribute] || line.attribute;
-        const isTarget = !!state.targetCounts[line.attribute];
+        const tdMatch = pieceTargetsList.find(td => td.attr === line.attribute);
+        const isTarget = tdMatch ? !tdMatch.is_unkept : Boolean(state.targetCounts[line.attribute]);
+        const needsUpgradeDot = Boolean(tdMatch && tdMatch.status === "upgrade" && !tdMatch.is_unkept);
         const valStr = line.value ? `${line.value.toFixed(2)}%` : `T${line.tier}`;
         let tierValClass = "";
         if (line.tier === 15) tierValClass = "val-tier-15";
         else if (line.tier >= 12) tierValClass = "val-tier-blue";
         const lockSpan = ltype === "module"
-          ? '<span class="badge-lock mod">🔷</span>'
-          : (ltype === "key" ? '<span class="badge-lock key">🔑</span>' : '');
+          ? `<span class="badge-lock mod">${UI_SVGS.moduleLock("ui-svg-xs")}</span>`
+          : (ltype === "key" ? `<span class="badge-lock key">${UI_SVGS.key("ui-svg-xs")}</span>` : "");
+        const upgradeDot = needsUpgradeDot ? '<span class="compact-upgrade-dot" title="数值待升阶"></span>' : '';
         return `
           <div class="compact-slot-badge ${isTarget ? 'has-target' : ''}">
             <span class="badge-attr">#${slotIdx + 1} ${shortName}</span>
             <span class="badge-val ${tierValClass}">${valStr} (T${line.tier})</span>
+            ${upgradeDot}
             ${lockSpan}
           </div>
         `;
@@ -2173,9 +2240,14 @@
   }
 
   function highlightRecommendedPiece() {
-    const recPiece = state.optimizationResult && state.optimizationResult.status === "ready"
-      ? state.optimizationResult.recommended_piece
+    const res = state.optimizationResult;
+    const recPiece = res && res.status === "ready"
+      ? res.recommended_piece
       : null;
+    const recAction = res && res.status === "ready"
+      ? res.action_type
+      : null;
+    const isResetRec = recAction === "reset_attributes";
 
     // Update #gear-tabs cyan glowing indicator dot
     const tabBtns = document.querySelectorAll("#gear-tabs .tab-btn[data-tab]");
@@ -2187,7 +2259,7 @@
       if (tabKey && tabKey !== "all" && tabKey === recPiece) {
         const dot = document.createElement("span");
         dot.className = "tab-rec-dot";
-        dot.title = "当前算法推荐优先洗练该部位";
+        dot.title = isResetRec ? "当前算法推荐优先洗数值该部位" : "当前算法推荐优先洗词条该部位";
         btn.appendChild(dot);
       }
     });
@@ -2201,7 +2273,14 @@
 
       const pill = card.querySelector(".rec-focus-pill");
       if (pill) {
-        pill.style.display = isRec ? "inline-block" : "none";
+        if (isRec) {
+          pill.style.display = "inline-flex";
+          pill.classList.toggle("is-reset-values", isResetRec);
+          pill.innerHTML = `<span class="rec-dot-inline"></span> ${isResetRec ? "推荐洗数值" : "推荐洗词条"}`;
+        } else {
+          pill.style.display = "none";
+          pill.classList.remove("is-reset-values");
+        }
       }
     });
   }
@@ -2411,10 +2490,10 @@
         let tag = `T${t}`;
         let optClass = "";
         if (t === 15) {
-          tag = `⭐ T15 极值`;
+          tag = `T15 极值`;
           optClass = "opt-tier-15";
         } else if (t >= 12) {
-          tag = `💎 T${t} 蓝字`;
+          tag = `T${t} 蓝字`;
           optClass = "opt-tier-blue";
         }
         const displayLabel = `${tag} | ${sumVal}%`;
@@ -2614,7 +2693,7 @@
 
       badgesHtml += `
         <div class="target-badge target-badge-sec ${clsState}" title="${secTitle}">
-          <span class="badge-title">✨ 副词条池</span>
+          <span class="badge-title">副词条池</span>
           <span class="badge-ratio">${ratioText}</span>
           <span class="badge-sum">${sumText}</span>
           ${secDone ? '<span class="badge-check">✓ 满配</span>' : ''}
@@ -2631,7 +2710,7 @@
       const isAllDone = gStats ? Boolean(gStats.is_all_satisfied) : (satisfiedGoals >= totalGoals);
       totalBadge.className = `progress-badge ${isAllDone ? 'completed' : 'in-progress'}`;
       totalBadge.innerText = isAllDone
-        ? `🎉 总体已全部达成 (${satisfiedGoals}/${totalGoals}项)`
+        ? `总体已全部达成 (${satisfiedGoals}/${totalGoals}项)`
         : `主词条达标: ${satisfiedGoals} / ${totalGoals} 项 (综合数值)`;
     }
   }
@@ -2698,12 +2777,12 @@
           <div class="decision-header-row">
             <div class="decision-heading">
               <div class="decision-heading-left">
-                <span class="icon">🧭</span>
+                <span class="icon">${UI_SVGS.gem("ui-svg-sm")}</span>
                 <span class="title">等待设定洗练目标</span>
               </div>
             </div>
           </div>
-          <div class="rationale-box" style="border-color: rgba(56, 189, 248, 0.35); background: rgba(56, 189, 248, 0.08);">
+          <div class="rationale-box" style="border-color: rgba(56, 189, 248, 0.28); background: rgba(56, 189, 248, 0.06);">
             <p style="color: #7dd3fc;">${res.rationale}</p>
           </div>
         </div>
@@ -2717,12 +2796,12 @@
           <div class="decision-header-row">
             <div class="decision-heading">
               <div class="decision-heading-left">
-                <span class="icon">🎉</span>
+                <span class="icon" style="color: var(--accent-green);">✓</span>
                 <span class="title">目标组合已全部达成！</span>
               </div>
             </div>
           </div>
-          <div class="rationale-box" style="border-color: rgba(39, 197, 124, 0.4); background: rgba(39, 197, 124, 0.08);">
+          <div class="rationale-box" style="border-color: rgba(142, 192, 164, 0.35); background: rgba(142, 192, 164, 0.08);">
             <p style="color: var(--accent-green); font-weight: 600;">${res.rationale || "4件装备已完全满足您设定的目标词条与阶级要求，无需继续消耗资源！"}</p>
           </div>
         </div>
@@ -2749,22 +2828,24 @@
       const lockChips = lockDetails.map(ld => {
         const isMod = ld.lock_type === "module";
         const cls = isMod ? "hl-lock-mod" : "hl-lock-key";
-        const icon = isMod ? "🔷" : "🔑";
+        const icon = isMod ? UI_SVGS.moduleLock("ui-svg-xs") : UI_SVGS.key("ui-svg-xs");
         return `<span class="${cls}" title="${ld.reason || ''}">#${ld.slot + 1}${icon}</span>`;
       }).join(" ");
-      locksBadge = `${lockChips}${unlockChips ? ` ${unlockChips}` : ''} <button type="button" class="btn-apply-rec-locks" title="将右侧手标锁态对齐推荐方案">⚡ 同步</button>`;
+      locksBadge = `${lockChips}${unlockChips ? ` ${unlockChips}` : ''} <button type="button" class="btn-apply-rec-locks" title="将右侧手标锁态对齐推荐方案">${UI_SVGS.sync("ui-svg-xs")} 同步</button>`;
     } else if (locks.length > 0) {
-      locksBadge = `锁 #${locks.map(i => i + 1).join(", ")}${unlockChips ? ` ${unlockChips}` : ''} <button type="button" class="btn-apply-rec-locks" title="将右侧手标锁态对齐推荐方案">⚡ 同步</button>`;
+      locksBadge = `锁 #${locks.map(i => i + 1).join(", ")}${unlockChips ? ` ${unlockChips}` : ''} <button type="button" class="btn-apply-rec-locks" title="将右侧手标锁态对齐推荐方案">${UI_SVGS.sync("ui-svg-xs")} 同步</button>`;
     } else if (unlocks.length > 0) {
-      locksBadge = `${unlockChips} <button type="button" class="btn-apply-rec-locks" title="将右侧手标锁态对齐推荐方案">⚡ 同步</button>`;
+      locksBadge = `${unlockChips} <button type="button" class="btn-apply-rec-locks" title="将右侧手标锁态对齐推荐方案">${UI_SVGS.sync("ui-svg-xs")} 同步</button>`;
     }
 
     const recTargets = res.recommended_targets || [];
     const targetChipsHtml = recTargets.map(td => {
       const info = _formatTargetChipText(td);
-      const tip = td.is_reduced_by_sum
-        ? `全局总和已由其他部位垫高，本件仅需 ${td.attr_short} ≥${td.min_value.toFixed(2)}% (T${td.min_tier}+) 即可达标`
-        : `${td.attr_name}: 目标 T${td.min_tier}+ (${td.min_value.toFixed(2)}%)`;
+      const tip = td.is_unkept
+        ? "当前位于非保留槽位，重随词条时将直接洗掉，不计入保留目标位"
+        : (td.is_reduced_by_sum
+          ? `全局总和已由其他部位垫高，本件仅需 ${td.attr_short} ≥${td.min_value.toFixed(2)}% (T${td.min_tier}+) 即可达标`
+          : `${td.attr_name}: 目标 T${td.min_tier}+ (${td.min_value.toFixed(2)}%)`);
       return `<span class="rec-target-chip ${info.cls}" title="${tip}">${info.text}</span>`;
     }).join("");
     const lockSynced = _areLocksSyncedWithRec(res);
@@ -2779,7 +2860,7 @@
         <div class="tree-item ${typeClass}">
           <span class="tree-tag">${tag}</span>
           <span class="tree-cond">${node.condition}</span>
-          <span class="tree-arrow">➔</span>
+          <span class="tree-arrow">→</span>
           <span class="tree-action">${node.action}</span>
         </div>
       `;
@@ -2833,13 +2914,13 @@
     const cdfMethodLabel = hasExactPieceCdf ? "精确分布" : "Erlang";
 
     const isReset = res.action_type === "reset_attributes";
-    const recSimLabel = isReset ? "🎯 按推荐洗数值" : "🎲 按推荐洗词条";
-    const altSimLabel = isReset ? "🎲 改洗词条" : "🎯 改洗数值";
+    const recSimLabel = isReset ? "按推荐洗数值" : "按推荐洗词条";
+    const altSimLabel = isReset ? "改洗词条" : "改洗数值";
     const undoCount = state.rollHistory.length;
-    const undoLabel = undoCount > 0 ? `↩️ 撤回(${undoCount})` : "↩️ 撤回";
+    const undoLabel = undoCount > 0 ? `撤回(${undoCount})` : "撤回";
     const hasSimStats = state.simStats && state.simStats.rolls > 0;
     const simPillText = hasSimStats
-      ? `🧪 ${state.simStats.rolls}抽·${state.simStats.modules}石/${state.simStats.keys}钥 ↺`
+      ? `${state.simStats.rolls}抽 · ${state.simStats.modules}石/${state.simStats.keys}钥 ↺`
       : "";
     const lockModeLabel = state.lockMode === "smart"
       ? "EV智能混锁"
@@ -2862,12 +2943,12 @@
         <div class="decision-header-row" title="点击折叠/展开决策详情">
           <div class="decision-heading">
             <div class="decision-heading-left">
-              <span class="icon">💡</span>
+              <span class="icon">${UI_SVGS.gem("ui-svg-sm")}</span>
               <span class="title">下一步最优洗练决策</span>
-              <span class="subtitle">${state.strategyMode === 'speed' ? '🚀 速成' : '👑 极限'}</span>
+              <span class="subtitle">${state.strategyMode === 'speed' ? `${UI_SVGS.bolt("ui-svg-xs")} 速成` : `${UI_SVGS.crown("ui-svg-xs")} 极限`}</span>
             </div>
             <button type="button" class="btn-collapse-toggle btn-collapse-decision" title="${state.collapseStates.decision ? '展开决策栏' : '折叠决策栏'}">
-              <span class="collapse-icon">${state.collapseStates.decision ? '🔽' : '🔼'}</span>
+              <span class="collapse-icon">${state.collapseStates.decision ? UI_SVGS.chevronDown("ui-svg-sm") : UI_SVGS.chevronUp("ui-svg-sm")}</span>
             </button>
           </div>
           <div class="decision-actions">
@@ -2885,7 +2966,7 @@
           </div>
           <div class="highlight-card">
             <span class="highlight-label">推荐操作</span>
-            <span class="highlight-value action">${isReset ? '🎯 重设数值' : '🎲 变更效果'}</span>
+            <span class="highlight-value action">${isReset ? '重设数值' : '变更效果'}</span>
           </div>
           <div class="highlight-card">
             <span class="highlight-label">锁定建议</span>
@@ -2894,22 +2975,22 @@
         </div>
 
         <div class="decision-targets-bar">
-          <span class="dt-label">🎯 目标词条:</span>
+          <span class="dt-label">目标词条:</span>
           <div class="dt-chips">${targetChipsHtml || '<span class="rec-target-chip chip-missing">暂无分配目标</span>'}</div>
-          ${!lockSynced ? '<span class="dt-unsynced-warn" title="当前用户实际锁态与推荐方案不一致，可点击同步对齐">⚠️ 锁未对齐</span>' : ''}
+          ${!lockSynced ? `<span class="dt-unsynced-warn" title="当前用户实际锁态与推荐方案不一致，可点击同步对齐">${UI_SVGS.warn("ui-svg-xs")} 锁未对齐</span>` : ''}
         </div>
 
         <div class="cost-card ${isSpeedWarn ? 'speed-warn-highlight' : ''}">
           <div class="cost-row">
             <span class="cost-label">单次洗练消耗:</span>
-            <span class="cost-val">${costPerRoll} 模块${keyCostPerRoll > 0 ? ` + ${keyCostPerRoll} 钥匙` : ''}${permFee > 0 ? ` <em class="perm-fee-tag">(新🔷首付${permFee}石)</em>` : ''}</span>
+            <span class="cost-val">${costPerRoll} 模块${keyCostPerRoll > 0 ? ` + ${keyCostPerRoll} 钥匙` : ''}${permFee > 0 ? ` <em class="perm-fee-tag">(新${UI_SVGS.moduleLock("ui-svg-xs")}首付${permFee}石)</em>` : ''}</span>
           </div>
           <div class="cost-row" title="短期目标(${shortKindLabel}): 中位P50=${stBudget ? stBudget.p50_modules : 0}石 · 90%≤${shortP90Val}石 · 95%≤${shortP95Val}石">
-            <span class="cost-label">⚡ 短期(${shortKindLabel}):</span>
+            <span class="cost-label">${UI_SVGS.bolt("ui-svg-xs")} 短期(${shortKindLabel}):</span>
             <span class="cost-val">~${shortModsVal} 石 <small class="cost-p90-pill">(90% ≤${shortP90Val}石)</small></span>
           </div>
           <div class="cost-row" title="毕业目标(全达标): 中位P50=${grBudget ? grBudget.p50_modules : 0}石 · 90%≤${gradP90Val}石 · 95%≤${gradP95Val}石">
-            <span class="cost-label">🏆 当前件毕业 <small>(${res.stage1_modules}+${res.stage2_modules})</small>:</span>
+            <span class="cost-label">${UI_SVGS.crown("ui-svg-xs")} 当前件毕业 <small>(${res.stage1_modules}+${res.stage2_modules})</small>:</span>
             <span class="cost-val gold">~${expectedMods} 石${expectedKeys > 0 ? ` + ${expectedKeys} 钥` : ''} <small class="cost-p90-pill">(90% ≤${gradP90Val}石)</small></span>
           </div>
           <div class="cost-row">
@@ -2918,15 +2999,15 @@
           </div>
           ${isSpeedWarn ? `
             <div class="cost-speed-warn-alert">
-              <span class="csw-text">⚠️ <strong>高配后期风险</strong>：${speedWarn.total_primary_lines}条/均阶T${Number(speedWarn.avg_target_tier).toFixed(1)} 用【速成】易锁1槽或次优后槽，后续提阶可能更费石。</span>
-              <button type="button" class="btn-switch-ceiling">👑 切极限</button>
+              <span class="csw-text">${UI_SVGS.warn("ui-svg-xs")} <strong>高配后期风险</strong>：${speedWarn.total_primary_lines}条/均阶T${Number(speedWarn.avg_target_tier).toFixed(1)} 用【速成】易锁1槽或次优后槽，后续提阶可能更费石。</span>
+              <button type="button" class="btn-switch-ceiling">${UI_SVGS.crown("ui-svg-xs")} 切极限</button>
             </div>
           ` : ''}
         </div>
 
         <div class="calc-box">
           <div class="calc-head-row">
-            <div class="calc-title">🎒 背包达成率 (${lockModeLabel} · ${cdfMethodLabel}):</div>
+            <div class="calc-title">${UI_SVGS.gem("ui-svg-xs")} 背包达成率 (${lockModeLabel} · ${cdfMethodLabel}):</div>
             <div class="calc-scope-group">
               <button type="button" class="btn-calc-scope ${!isGlobalScope ? 'active' : ''}" data-scope="piece">当前件</button>
               <button type="button" class="btn-calc-scope ${isGlobalScope ? 'active' : ''}" data-scope="global">全身4件</button>
@@ -2954,7 +3035,7 @@
 
         <div class="decision-tree-box">
           <div class="tree-title">
-            <span>🌲</span> If-Then 现场应对速查:
+            <span>If-Then 现场应对速查:</span>
           </div>
           <div class="tree-list">
             ${treeHtml}
@@ -2963,8 +3044,8 @@
 
         <div class="rationale-box rationale-accordion ${state.rationaleOpen ? 'open' : ''}">
           <button type="button" class="btn-toggle-rationale" title="展开/收起详细数学推演依据">
-            <span class="rationale-title">🧠 算法推演依据</span>
-            <span class="accordion-arrow">${state.rationaleOpen ? '▲ 收起' : '▼ 展开明细'}</span>
+            <span class="rationale-title">算法推演依据</span>
+            <span class="accordion-arrow">${state.rationaleOpen ? `${UI_SVGS.chevronUp("ui-svg-xs")} 收起` : `${UI_SVGS.chevronDown("ui-svg-xs")} 展开明细`}</span>
           </button>
           <div class="rationale-body" style="${state.rationaleOpen ? '' : 'display:none;'}">
             ${rationaleFormatted}

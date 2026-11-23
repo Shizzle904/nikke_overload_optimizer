@@ -2601,6 +2601,26 @@
         if (!changed) break;
       }
 
+      const _evictionKey = (pKey, exAttr) => {
+        const gear = this.gear_set[pKey];
+        const matching = [];
+        gear.lines.forEach((l, idx) => {
+          if (l.attribute === exAttr) matching.push([idx, l]);
+        });
+        const isModLocked = matching.some(([, l]) => l.lock_type === "module") ? 1 : 0;
+        const isPresent = matching.length > 0 ? 1 : 0;
+        const maxSlotIdx = matching.length > 0 ? Math.max(...matching.map(([idx]) => idx)) : -1;
+        const maxTier = matching.length > 0 ? Math.max(...matching.map(([, l]) => l.tier)) : 0;
+        const prio = ATTRIBUTE_PRIORITIES[exAttr] ?? 10;
+        return [isModLocked, isPresent, maxSlotIdx, maxTier, prio, PIECES.indexOf(pKey), exAttr];
+      };
+      const _cmpKeys = (a, b) => {
+        for (let i = 0; i < 6; i++) {
+          if (a[i] !== b[i]) return a[i] - b[i];
+        }
+        return a[6] < b[6] ? -1 : (a[6] > b[6] ? 1 : 0);
+      };
+
       for (const [attr, count] of Object.entries(remaining_needed)) {
         const min_t = this.min_tiers[attr] || 11;
         for (let iter = 0; iter < count; iter++) {
@@ -2615,12 +2635,106 @@
           if (candidates.length > 0) {
             candidates.sort((a, b) => (a.load - b.load) || (a.present_cnt - b.present_cnt));
             piece_targets[candidates[0].p][attr] = min_t;
-          } else {
-            const fallback = PIECES.filter(p => !(attr in piece_targets[p]) && Object.keys(piece_targets[p]).length < 3);
-            if (fallback.length > 0) {
-              fallback.sort((a, b) => Object.keys(piece_targets[a]).length - Object.keys(piece_targets[b]).length);
-              piece_targets[fallback[0]][attr] = min_t;
+            continue;
+          }
+
+          const fallback = PIECES.filter(p => !(attr in piece_targets[p]) && Object.keys(piece_targets[p]).length < 3);
+          if (fallback.length > 0) {
+            fallback.sort((a, b) => Object.keys(piece_targets[a]).length - Object.keys(piece_targets[b]).length);
+            piece_targets[fallback[0]][attr] = min_t;
+            continue;
+          }
+
+          // Tier 1: Evict surplus primary attribute claimed beyond its global quota
+          const tier1 = [];
+          for (const p of PIECES) {
+            if (attr in piece_targets[p]) continue;
+            for (const ex_attr of Object.keys(piece_targets[p])) {
+              if (!(ex_attr in this.target_counts)) continue;
+              const claimed_cnt = PIECES.filter(q => ex_attr in piece_targets[q]).length;
+              if (claimed_cnt > this.target_counts[ex_attr]) {
+                tier1.push({ key: _evictionKey(p, ex_attr), p, ex_attr });
+              }
             }
+          }
+          if (tier1.length > 0) {
+            tier1.sort((a, b) => _cmpKeys(a.key, b.key));
+            const chosen = tier1[0];
+            delete piece_targets[chosen.p][chosen.ex_attr];
+            piece_targets[chosen.p][attr] = min_t;
+            continue;
+          }
+
+          // Tier 2: Evict non-protected secondary claim to make room for primary target
+          const tier2 = [];
+          for (const p of PIECES) {
+            if (attr in piece_targets[p]) continue;
+            const gear = this.gear_set[p];
+            const s3 = gear.lines[2] || null;
+            for (const sec_attr of Object.keys(piece_targets[p])) {
+              if (!this.secondary_attrs.includes(sec_attr) || (sec_attr in this.target_counts)) continue;
+              const is_protected_s3 = Boolean(
+                s3 &&
+                s3.attribute === sec_attr &&
+                (s3.lock_type === "module" || s3.tier >= this.secondary_min_tier)
+              );
+              if (!is_protected_s3) {
+                tier2.push({ key: _evictionKey(p, sec_attr), p, sec_attr });
+              }
+            }
+          }
+          if (tier2.length > 0) {
+            tier2.sort((a, b) => _cmpKeys(a.key, b.key));
+            const chosen = tier2[0];
+            delete piece_targets[chosen.p][chosen.sec_attr];
+            piece_targets[chosen.p][attr] = min_t;
+            continue;
+          }
+
+          // Tier 3: 1-step augmenting swap moving another primary target onto a <3 piece
+          const tier3 = [];
+          for (const p of PIECES) {
+            if (attr in piece_targets[p]) continue;
+            for (const move_attr of Object.keys(piece_targets[p])) {
+              if (!(move_attr in this.target_counts)) continue;
+              for (const q of PIECES) {
+                if (Object.keys(piece_targets[q]).length < 3 && !(move_attr in piece_targets[q])) {
+                  tier3.push({
+                    key: _evictionKey(p, move_attr),
+                    qLoad: Object.keys(piece_targets[q]).length,
+                    qIdx: PIECES.indexOf(q),
+                    p,
+                    move_attr,
+                    q
+                  });
+                }
+              }
+            }
+          }
+          if (tier3.length > 0) {
+            tier3.sort((a, b) => _cmpKeys(a.key, b.key) || (a.qLoad - b.qLoad) || (a.qIdx - b.qIdx));
+            const chosen = tier3[0];
+            piece_targets[chosen.q][chosen.move_attr] = piece_targets[chosen.p][chosen.move_attr];
+            delete piece_targets[chosen.p][chosen.move_attr];
+            piece_targets[chosen.p][attr] = min_t;
+            continue;
+          }
+
+          // Tier 4: Last-resort eviction of any secondary claim (e.g. 12-primary targets)
+          const tier4 = [];
+          for (const p of PIECES) {
+            if (attr in piece_targets[p]) continue;
+            for (const sec_attr of Object.keys(piece_targets[p])) {
+              if (this.secondary_attrs.includes(sec_attr) && !(sec_attr in this.target_counts)) {
+                tier4.push({ key: _evictionKey(p, sec_attr), p, sec_attr });
+              }
+            }
+          }
+          if (tier4.length > 0) {
+            tier4.sort((a, b) => _cmpKeys(a.key, b.key));
+            const chosen = tier4[0];
+            delete piece_targets[chosen.p][chosen.sec_attr];
+            piece_targets[chosen.p][attr] = min_t;
           }
         }
       }
@@ -3014,6 +3128,8 @@
           unlocks: [],
           recommended_lock_map: {},
           recommended_lock_details: [],
+          piece_lock_maps: { head: {}, torso: {}, arms: {}, legs: {} },
+          piece_actions: { head: "none", torso: "none", arms: "none", legs: "none" },
           recommended_targets: [],
           piece_targets_details: { head: [], torso: [], arms: [], legs: [] },
           piece_potentials,
@@ -3064,6 +3180,8 @@
           unlocks: [],
           recommended_lock_map: {},
           recommended_lock_details: [],
+          piece_lock_maps: { head: {}, torso: {}, arms: {}, legs: {} },
+          piece_actions: { head: "none", torso: "none", arms: "none", legs: "none" },
           recommended_targets: [],
           piece_targets_details: { head: [], torso: [], arms: [], legs: [] },
           piece_potentials,
@@ -3111,6 +3229,8 @@
 
       const pieces_analysis = {};
       const piece_cost_budgets = {};
+      const piece_lock_maps = {};
+      const piece_actions = {};
       let total_rem_mods = 0.0;
       let total_rem_keys = 0;
 
@@ -3184,6 +3304,43 @@
           piece_cost_budgets[p] = this._default_piece_budget("satisfied");
         } else {
           piece_cost_budgets[p] = plan.cost_budget || this._default_piece_budget("satisfied");
+        }
+
+        const p_action = plan.recommended_action || "none";
+        piece_actions[p] = p_action;
+        const p_locks = Array.from(plan.lock_indices || []);
+        const p_lock_types = Object.assign({}, plan.lock_types || {});
+        if (p_action === "change_effects") {
+          gear.lines.forEach((line, idx) => {
+            if (line && line.lock_type === "module") {
+              if (!p_locks.includes(idx)) p_locks.push(idx);
+              p_lock_types[idx] = "module";
+            }
+          });
+        }
+        p_locks.sort((a, b) => a - b);
+        const p_lock_map = {};
+        for (const idx of p_locks) {
+          p_lock_map[String(idx)] = p_lock_types[idx] || "key";
+        }
+        piece_lock_maps[p] = p_lock_map;
+        const kept_set = new Set(p_locks);
+        for (const td of target_details_map[p]) {
+          const is_kept = (td.is_secondary || td.attr === "secondary_pool")
+            ? Array.from(kept_set).some(
+                idx => gear.lines[idx] &&
+                  gear.lines[idx].attribute &&
+                  this.secondary_attrs.includes(gear.lines[idx].attribute) &&
+                  !(gear.lines[idx].attribute in this.target_counts)
+              )
+            : Array.from(kept_set).some(
+                idx => gear.lines[idx] && gear.lines[idx].attribute === td.attr
+              );
+          td.is_unkept = Boolean(
+            p_action === "change_effects" &&
+            (td.status === "upgrade" || td.status === "satisfied") &&
+            !is_kept
+          );
         }
 
         pieces_analysis[p] = {
@@ -3453,6 +3610,8 @@
         unlocks: recommended_unlocks,
         recommended_lock_map,
         recommended_lock_details,
+        piece_lock_maps,
+        piece_actions,
         recommended_targets: best_analysis.target_details,
         piece_targets_details: target_details_map,
         piece_potentials,
