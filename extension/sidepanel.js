@@ -63,6 +63,7 @@
       keys: 0
     },
     activeGearTab: "all",  // 'all', 'head', 'torso', 'arms', 'legs'
+    detailCurveScope: "graduation", // 'graduation' or 'short_term'
 
     // Multi-character profiles
     activeCharacterId: "char_1",
@@ -156,11 +157,33 @@
     const routeBadge = document.getElementById("route-summary-badge");
     if (routeBadge) {
       const stratText = state.strategyMode === 'speed' ? '🚀 速成达标' : '👑 极限上限';
+      const warnTag = (state.optimizationResult && state.optimizationResult.speed_endgame_warning && state.optimizationResult.speed_endgame_warning.active)
+        ? ' ⚠️慎用'
+        : '';
       const lockText = state.lockMode === 'smart'
         ? '⚡ 智能混锁'
         : (state.lockMode === 'module' ? '🔷 纯模块' : '🔑 纯钥匙');
-      routeBadge.innerText = `${stratText} · ${lockText}`;
+      routeBadge.innerText = `${stratText}${warnTag} · ${lockText}`;
     }
+  }
+
+  function renderRouteSpeedWarning(res) {
+    const warn = res && res.speed_endgame_warning;
+    const isWarn = Boolean(warn && warn.active);
+    const routeCard = document.getElementById("route-collapse-card");
+    const btnSpeed = document.getElementById("btn-strat-speed");
+    const warnBanner = document.getElementById("route-speed-warn-banner");
+    const warnText = document.getElementById("route-speed-warn-text");
+
+    if (routeCard) routeCard.classList.toggle("speed-warn-active", isWarn);
+    if (btnSpeed) btnSpeed.classList.toggle("speed-warn-active", isWarn);
+    if (warnBanner) {
+      warnBanner.style.display = isWarn ? "flex" : "none";
+      if (isWarn && warnText && warn.reason) {
+        warnText.innerText = `⚠️ ${warn.total_primary_lines}条/均阶T${Number(warn.avg_target_tier).toFixed(1)}：【速成】易锁1槽或次优后槽，不利后期提阶`;
+      }
+    }
+    updateHeaderSummaryBadges();
   }
 
   function applyModuleCollapseStates() {
@@ -174,6 +197,9 @@
       const icon = btnCollapseGear.querySelector(".collapse-icon");
       if (icon) icon.innerText = state.collapseStates.gear ? "🔽" : "🔼";
       btnCollapseGear.title = state.collapseStates.gear ? "展开装备栏" : "折叠装备栏";
+    }
+    if (state.optimizationResult && state.activeGearTab && state.activeGearTab !== "all") {
+      renderGearCards();
     }
 
     // 2. Targets Section
@@ -243,14 +269,40 @@
     } catch (e) {}
   }
 
+  const INVALID_CHARACTER_NAMES_EXACT = new Set([
+    "伺服器選擇", "服务器选择", "選擇伺服器", "选择服务器", "伺服器", "服务器",
+    "篩選", "筛选", "篩選條件", "筛选条件", "篩選器", "筛选器",
+    "排序", "搜尋", "搜索", "重置", "確認", "确认", "取消", "確定", "确定", "關閉", "关闭",
+    "角色詳情", "角色详情", "妮姬圖鑑", "妮姬图鉴", "圖鑑", "图鉴",
+    "改造裝備效果", "改造装备效果", "裝備能力值", "装备能力值",
+    "進入戰鬥時生效", "进入战斗时生效", "登入", "登录", "設定", "设置",
+    "系統設定", "系统设置", "通知", "公告", "首頁", "首页",
+    "blablalink", "shifty", "shiftypad", "serverselect", "selectserver", "filter", "filters", "当前妮姬"
+  ]);
+
+  const INVALID_CHARACTER_NAME_SUBSTRINGS = [
+    "伺服器", "服务器", "篩選", "筛选", "blablalink", "shifty",
+    "釘宮", "釘宫", "改造裝備", "改造装备", "選擇器", "选择器", "server select"
+  ];
+
+  function isInvalidCharacterName(rawName) {
+    const clean = (rawName || "").trim();
+    if (!clean || clean.length < 2 || clean.length >= 35 || clean.includes("\n")) return true;
+    const compact = clean.replace(/\s+/g, "").toLowerCase();
+    if (INVALID_CHARACTER_NAMES_EXACT.has(compact)) return true;
+    const lower = clean.toLowerCase();
+    if (lower.includes("cv:") || lower.includes("cv：") || /(?:^|[\s:：(\[])cv(?:$|[\s:：)\]])/i.test(clean)) return true;
+    return INVALID_CHARACTER_NAME_SUBSTRINGS.some(sub => lower.includes(sub));
+  }
+
   // Clean CV from character name and preserve actual captured name (e.g. 貝斯蒂：戰術升級)
   function cleanCharacterName(rawName, nikkeId = null, nameCode = null) {
     let name = (rawName || "").trim();
     if (name.includes("CV") || name.includes("cv") || name.includes("釘宮")) {
       name = name.replace(/CV[：:].*$/i, "").replace(/.*CV[：:]/i, "").trim();
     }
-    if (name && name.length >= 2 && !name.includes("\n")) {
-      return name; // Keep the actual captured name directly!
+    if (!isInvalidCharacterName(name)) {
+      return name; // Keep the actual captured valid name directly!
     }
     if (nikkeId && BASE_NIKKE_NAMES[nikkeId]) return BASE_NIKKE_NAMES[nikkeId];
     if (nameCode && BASE_NIKKE_NAMES[nameCode]) return BASE_NIKKE_NAMES[nameCode];
@@ -262,11 +314,21 @@
   // Initialization & Event Binding (CSP Compliant)
   // =========================================================================
   function init() {
-    // 1. Load saved profiles from storage
+    // 1. Load saved profiles from storage (auto-pruning any legacy UI-title misreads like 伺服器選擇 / 篩選)
     const saved = StorageManager.load();
-    if (saved && saved.characters && Object.keys(saved.characters).length > 0) {
-      state.characters = saved.characters;
-      state.activeCharacterId = saved.activeCharacterId || Object.keys(saved.characters)[0];
+    let loadedValidChars = {};
+    if (saved && saved.characters) {
+      for (const [cid, cdata] of Object.entries(saved.characters)) {
+        if (cdata && typeof cdata === "object" && !isInvalidCharacterName(cdata.name)) {
+          loadedValidChars[cid] = cdata;
+        }
+      }
+    }
+    if (saved && Object.keys(loadedValidChars).length > 0) {
+      state.characters = loadedValidChars;
+      state.activeCharacterId = loadedValidChars[saved.activeCharacterId]
+        ? saved.activeCharacterId
+        : Object.keys(loadedValidChars)[0];
       state.strategyMode = saved.strategyMode || "speed";
       state.lockMode = saved.lockMode || "smart";
       state.calcScope = saved.calcScope === "global" ? "global" : "piece";
@@ -374,6 +436,9 @@
 
     const btnStratCeiling = document.getElementById("btn-strat-ceiling");
     if (btnStratCeiling) btnStratCeiling.addEventListener("click", () => setStrategyMode("ceiling"));
+
+    const btnSwitchCeilingRoute = document.getElementById("btn-switch-ceiling-from-route");
+    if (btnSwitchCeilingRoute) btnSwitchCeilingRoute.addEventListener("click", () => setStrategyMode("ceiling"));
 
     // Lock Mode Switchers (EV智能混锁 / 纯钥匙 / 纯模块)
     const btnModeSmart = document.getElementById("btn-mode-smart");
@@ -494,8 +559,25 @@
     // 1. Gear Slots Container: Lock toggle & Dropdown changes
     const gearCardsContainer = document.getElementById("gear-cards-container");
     if (gearCardsContainer) {
-      // Slot Lock toggle & One-click Sync Recommended Locks
+      // Slot Lock toggle & One-click Sync Recommended Locks & Single-Piece Curve Switch
       gearCardsContainer.addEventListener("click", (e) => {
+        const curveTab = e.target.closest(".detail-curve-tab");
+        if (curveTab) {
+          const nextCurve = curveTab.dataset.curve === "short_term" ? "short_term" : "graduation";
+          const targetPiece = curveTab.dataset.piece || state.activeGearTab;
+          if (state.detailCurveScope !== nextCurve) {
+            state.detailCurveScope = nextCurve;
+          }
+          if (targetPiece && targetPiece !== "all") {
+            renderGearCard(targetPiece);
+          }
+          return;
+        }
+        const switchCeilingBtn = e.target.closest(".btn-switch-ceiling");
+        if (switchCeilingBtn) {
+          setStrategyMode("ceiling");
+          return;
+        }
         const syncBtn = e.target.closest(".btn-sync-rec-locks");
         if (syncBtn) {
           applyRecommendedLocks(syncBtn.dataset.piece);
@@ -598,6 +680,8 @@
           showToast("🧹 已清零本次模拟统计");
         } else if (e.target.closest(".btn-apply-rec-locks")) {
           applyRecommendedLocks();
+        } else if (e.target.closest(".btn-switch-ceiling")) {
+          setStrategyMode("ceiling");
         } else if (e.target.closest(".btn-calc-scope")) {
           const btnScope = e.target.closest(".btn-calc-scope");
           const newScope = btnScope.dataset.scope;
@@ -698,15 +782,20 @@
 
     const nikkeId = payload.nikke_id || 0;
     const nameCode = (payload.character_details && payload.character_details.name_code) || 0;
-    const cleanName = cleanCharacterName(payload.character_name, nikkeId, nameCode);
-
-    state.lastSyncedNikkeName = cleanName;
-    updateSyncBanner(true, `已实时同步: 【${cleanName}】`);
 
     let parsedGear = null;
     if (window.NIKKE_CORE && window.NIKKE_CORE.parse_character_details_gear) {
       parsedGear = window.NIKKE_CORE.parse_character_details_gear(payload.character_details || payload.gear_set);
     }
+
+    if (isInvalidCharacterName(payload.character_name) && !parsedGear && !nikkeId) {
+      return;
+    }
+
+    const cleanName = cleanCharacterName(payload.character_name, nikkeId, nameCode);
+
+    state.lastSyncedNikkeName = cleanName;
+    updateSyncBanner(true, `已实时同步: 【${cleanName}】`);
 
     let charId = Object.keys(state.characters).find(k => state.characters[k].name === cleanName);
     if (!charId) {
@@ -780,21 +869,58 @@
     const rawNikkeId = parseInt(p.get("nikke") || "0", 10);
     const op = p.get("openid") || p.get("uid") || "";
 
-    // 1. Resolve character name from DOM (clean, no CV, no English suffix)
+    // 1. Resolve character name from DOM (clean, no CV, no English suffix, filtering UI/filter/server dialogs)
+    const INVALID_EXACT = new Set([
+      "伺服器選擇", "服务器选择", "選擇伺服器", "选择服务器", "伺服器", "服务器",
+      "篩選", "筛选", "篩選條件", "筛选条件", "篩選器", "筛选器",
+      "排序", "搜尋", "搜索", "重置", "確認", "确认", "取消", "確定", "确定", "關閉", "关闭",
+      "角色詳情", "角色详情", "妮姬圖鑑", "妮姬图鉴", "圖鑑", "图鉴",
+      "改造裝備效果", "改造装备效果", "裝備能力值", "装备能力值",
+      "進入戰鬥時生效", "进入战斗时生效", "登入", "登录", "設定", "设置",
+      "系統設定", "系统设置", "通知", "公告", "首頁", "首页",
+      "blablalink", "shifty", "shiftypad", "serverselect", "selectserver", "filter", "filters"
+    ]);
+    const INVALID_SUBS = [
+      "伺服器", "服务器", "篩選", "筛选", "blablalink", "shifty",
+      "釘宮", "釘宫", "改造裝備", "改造装备", "選擇器", "选择器", "server select"
+    ];
+    function isBadExtractName(raw) {
+      const s = (raw || "").trim();
+      if (!s || s.length <= 1 || s.length >= 35 || s.includes("\n")) return true;
+      const compact = s.replace(/\s+/g, "").toLowerCase();
+      if (INVALID_EXACT.has(compact)) return true;
+      const lower = s.toLowerCase();
+      if (lower.includes("cv:") || lower.includes("cv：") || /(?:^|[\s:：(\[])cv(?:$|[\s:：)\]])/i.test(s)) return true;
+      return INVALID_SUBS.some(sub => lower.includes(sub));
+    }
+    function isValidNameNode(el) {
+      if (!el) return false;
+      if (el.closest("[role='dialog'], .modal, [class*='modal'], [class*='dialog'], [class*='popup'], [class*='filter'], [class*='server'], [class*='select-server'], header, nav")) {
+        return false;
+      }
+      try {
+        const cs = window.getComputedStyle(el);
+        if (cs.display === "none" || cs.visibility === "hidden" || cs.opacity === "0") return false;
+        const rect = el.getBoundingClientRect();
+        if (rect.width === 0 && rect.height === 0) return false;
+      } catch (e) {}
+      return true;
+    }
+
     let resolvedName = "";
-    const nameCandidates = Array.from(document.querySelectorAll(
-      ".charinfo-name, .nikke-detail-name, [class*='char-name'], [class*='character-name'], [class*='nikke-name'], h1, h2, [class*='title']"
-    ));
-    for (const el of nameCandidates) {
+    const tier1Els = Array.from(document.querySelectorAll(".charinfo-name, .nikke-detail-name, [class*='char-name'], [class*='character-name'], [class*='nikke-name']"));
+    const tier2Els = Array.from(document.querySelectorAll("h1, h2, [class*='title']"));
+    for (const el of [...tier1Els, ...tier2Els]) {
+      if (!isValidNameNode(el)) continue;
       const t = (el.innerText || "").trim();
-      if (t && !t.includes("CV") && !t.includes("cv") && !t.includes("釘宮") && t.length > 1 && t.length < 35 && !t.includes("\n")) {
+      if (!isBadExtractName(t)) {
         resolvedName = t;
         break;
       }
     }
     if (!resolvedName && document.title) {
       const cleanDoc = document.title.split(/[-_|]/)[0].trim();
-      if (cleanDoc && !cleanDoc.includes("blablalink") && !cleanDoc.includes("Shifty") && !cleanDoc.includes("CV")) {
+      if (!isBadExtractName(cleanDoc)) {
         resolvedName = cleanDoc;
       }
     }
@@ -1280,6 +1406,10 @@
       if (!card) return;
       card.style.display = (tab === "all" || tab === p) ? "" : "none";
     });
+
+    if (state.optimizationResult) {
+      renderGearCards();
+    }
   }
 
   function renderGearCards() {
@@ -1311,6 +1441,314 @@
     };
   }
 
+  function _smoothSvgPath(points) {
+    if (!points || points.length === 0) return "";
+    if (points.length === 1) {
+      const p = points[0];
+      return `M ${p.x.toFixed(1)} ${p.y.toFixed(1)} L ${(p.x + 1).toFixed(1)} ${p.y.toFixed(1)}`;
+    }
+    if (points.length === 2) {
+      return `M ${points[0].x.toFixed(1)} ${points[0].y.toFixed(1)} L ${points[1].x.toFixed(1)} ${points[1].y.toFixed(1)}`;
+    }
+    let d = `M ${points[0].x.toFixed(1)} ${points[0].y.toFixed(1)}`;
+    for (let i = 1; i < points.length - 1; i++) {
+      const xc = ((points[i].x + points[i + 1].x) / 2).toFixed(1);
+      const yc = ((points[i].y + points[i + 1].y) / 2).toFixed(1);
+      d += ` Q ${points[i].x.toFixed(1)} ${points[i].y.toFixed(1)} ${xc} ${yc}`;
+    }
+    const last = points[points.length - 1];
+    d += ` L ${last.x.toFixed(1)} ${last.y.toFixed(1)}`;
+    return d;
+  }
+
+  function buildCostDistributionSvg(dist, inventoryModules, gradId = "gcd-grad-default") {
+    if (!dist || !Array.isArray(dist.bins) || dist.bins.length === 0) {
+      return "";
+    }
+    const W = 340;
+    const H = 128;
+    const padL = 12;
+    const padR = 12;
+    const padT = 24;
+    const padB = 22;
+    const plotW = W - padL - padR;
+    const plotH = H - padT - padB;
+    const baseY = H - padB;
+
+    const xMin = Number(dist.x_min || 0);
+    const xMax = Math.max(4, Number(dist.x_max || 4));
+    const xSpan = Math.max(1, xMax - xMin);
+    const maxDens = Math.max(1e-6, Number(dist.max_density || 0.01));
+
+    const mapX = (v) => padL + (Math.max(0, Math.min(xSpan, Number(v) - xMin)) / xSpan) * plotW;
+    const mapPdfY = (d) => baseY - (Math.max(0, Math.min(1, Number(d) / maxDens)) * plotH);
+    const mapCdfY = (c) => baseY - (Math.max(0, Math.min(1, Number(c))) * plotH);
+
+    const pdfPts = [];
+    const cdfPts = [];
+    const bins = dist.bins;
+    if (bins[0].mid > xMin) {
+      pdfPts.push({ x: padL, y: baseY });
+      cdfPts.push({ x: padL, y: baseY });
+    }
+    for (const b of bins) {
+      const bx = mapX(b.mid);
+      pdfPts.push({ x: bx, y: mapPdfY(b.density) });
+      cdfPts.push({ x: bx, y: mapCdfY(b.cdf) });
+    }
+    if (bins[bins.length - 1].mid < xMax) {
+      const lastBin = bins[bins.length - 1];
+      pdfPts.push({ x: padL + plotW, y: mapPdfY(lastBin.density * 0.65) });
+      cdfPts.push({ x: padL + plotW, y: mapCdfY(lastBin.cdf) });
+    }
+
+    const linePath = _smoothSvgPath(pdfPts);
+    const firstX = pdfPts[0].x.toFixed(1);
+    const lastX = pdfPts[pdfPts.length - 1].x.toFixed(1);
+    const areaPath = `${linePath} L ${lastX} ${baseY.toFixed(1)} L ${firstX} ${baseY.toFixed(1)} Z`;
+    const cdfPath = _smoothSvgPath(cdfPts);
+
+    const p50 = Number(dist.p50 || 0);
+    const p90 = Number(dist.p90 || p50);
+    const p95 = Number(dist.p95 || p90);
+    const expM = Number(dist.expected_modules || p50);
+
+    const pct50 = Math.max(0, Math.min(100, ((p50 - xMin) / xSpan) * 100));
+    const pct90 = Math.max(pct50, Math.min(100, ((p90 - xMin) / xSpan) * 100));
+    const pct95 = Math.max(pct90, Math.min(100, ((p95 - xMin) / xSpan) * 100));
+
+    // Reference vertical lines & non-overlapping top labels
+    const rawMarkers = [
+      { key: "p50", val: p50, label: `P50:${p50}`, color: "#10b981", row: 0 },
+      { key: "ev", val: expM, label: `均:${expM}`, color: "#fbbf24", row: 1 },
+      { key: "p90", val: p90, label: `P90:${p90}`, color: "#38bdf8", row: 0 },
+      { key: "p95", val: p95, label: `P95:${p95}`, color: "#fb923c", row: 1 }
+    ];
+    if (inventoryModules !== null && inventoryModules !== undefined && Number(inventoryModules) >= xMin && Number(inventoryModules) <= xMax) {
+      rawMarkers.push({
+        key: "inv",
+        val: Number(inventoryModules),
+        label: `库存:${Number(inventoryModules)}`,
+        color: "#c084fc",
+        row: 0
+      });
+    }
+
+    // Group markers that land at the exact same x pixel
+    const groupedMarkers = [];
+    for (const m of rawMarkers) {
+      const x = mapX(m.val);
+      const existing = groupedMarkers.find(g => Math.abs(g.x - x) < 2.5);
+      if (existing) {
+        existing.labels.push(m.label);
+      } else {
+        groupedMarkers.push({ x, color: m.color, row: m.row, labels: [m.label] });
+      }
+    }
+    groupedMarkers.sort((a, b) => a.x - b.x);
+    let lastRowX = [-999, -999];
+    const markersSvg = groupedMarkers.map((g, i) => {
+      const rowIdx = Math.abs(g.x - lastRowX[g.row]) < 52 ? (1 - g.row) : g.row;
+      let tx = Math.max(24, Math.min(W - 24, g.x));
+      if (Math.abs(tx - lastRowX[rowIdx]) < 44) {
+        tx = Math.min(W - 24, lastRowX[rowIdx] + 44);
+      }
+      lastRowX[rowIdx] = tx;
+      const ly = rowIdx === 0 ? 10 : 19;
+      const textLabel = g.labels.join("/");
+      return `
+        <line x1="${g.x.toFixed(1)}" y1="${padT - 2}" x2="${g.x.toFixed(1)}" y2="${baseY}" stroke="${g.color}" stroke-width="1" stroke-dasharray="2.5,2.5" opacity="0.82" />
+        <text x="${tx.toFixed(1)}" y="${ly}" fill="${g.color}" font-size="8.5" font-weight="700" text-anchor="middle">${textLabel}</text>
+      `;
+    }).join("");
+
+    // X-axis 5 ticks
+    const ticks = [0, 0.25, 0.5, 0.75, 1].map((r, idx) => {
+      const val = Math.round(xMin + r * xSpan);
+      const tx = mapX(val);
+      const anchor = idx === 0 ? "start" : (idx === 4 ? "end" : "middle");
+      const suffix = idx === 4 ? "石" : "";
+      return `<text x="${tx.toFixed(1)}" y="${H - 6}" fill="#94a3b8" font-size="8.5" text-anchor="${anchor}">${val}${suffix}</text>`;
+    }).join("");
+
+    return `
+      <svg class="cost-dist-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet" role="img" aria-label="单件模组消耗概率分布与累计曲线">
+        <defs>
+          <linearGradient id="${gradId}" x1="0%" y1="0%" x2="100%" y2="0%">
+            <stop offset="0%" stop-color="#10b981" stop-opacity="0.38" />
+            <stop offset="${pct50.toFixed(2)}%" stop-color="#38bdf8" stop-opacity="0.34" />
+            <stop offset="${pct90.toFixed(2)}%" stop-color="#f59e0b" stop-opacity="0.30" />
+            <stop offset="${pct95.toFixed(2)}%" stop-color="#f43f5e" stop-opacity="0.28" />
+            <stop offset="100%" stop-color="#f43f5e" stop-opacity="0.18" />
+          </linearGradient>
+        </defs>
+        <line x1="${padL}" y1="${padT + plotH * 0.5}" x2="${W - padR}" y2="${padT + plotH * 0.5}" stroke="rgba(148,163,184,0.14)" stroke-width="0.8" stroke-dasharray="2,3" />
+        <line x1="${padL}" y1="${baseY}" x2="${W - padR}" y2="${baseY}" stroke="rgba(148,163,184,0.35)" stroke-width="1" />
+        <path d="${areaPath}" fill="url(#${gradId})" />
+        <path d="${linePath}" fill="none" stroke="#e2e8f0" stroke-width="1.6" stroke-linejoin="round" />
+        <path d="${cdfPath}" fill="none" stroke="rgba(56, 189, 248, 0.72)" stroke-width="1.2" stroke-dasharray="3,2.5" />
+        ${markersSvg}
+        ${ticks}
+        <text x="${W - padR}" y="${padT + 6}" fill="rgba(56,189,248,0.85)" font-size="7.8" text-anchor="end">虚线: 累计达成率 0→100%</text>
+      </svg>
+    `;
+  }
+
+  function renderSinglePieceCostDetail(card, pieceKey, pieceBudget, res) {
+    let detailPanel = card.querySelector(".gear-cost-detail-panel");
+    if (!detailPanel) {
+      detailPanel = document.createElement("div");
+      detailPanel.className = "gear-cost-detail-panel";
+      const compactEl = card.querySelector(".gear-slots-compact");
+      card.insertBefore(detailPanel, compactEl || null);
+    }
+
+    if (state.activeGearTab !== pieceKey || state.collapseStates.gear) {
+      detailPanel.style.display = "none";
+      detailPanel.innerHTML = "";
+      return;
+    }
+
+    detailPanel.style.display = "";
+
+    if (!res || res.status === "no_targets" || !pieceBudget || pieceBudget.status === "no_targets") {
+      detailPanel.innerHTML = `
+        <div class="gcd-header">
+          <span class="gcd-title">📈 单件花费分布与详细预算</span>
+        </div>
+        <div class="gcd-empty">本件当前暂无分配到的主目标词条，因此预期模组花费为 <strong>0 石</strong>；请在下方目标设置中添加词条或启用预设。</div>
+      `;
+      return;
+    }
+
+    if (res.status === "completed" || pieceBudget.status === "satisfied") {
+      detailPanel.innerHTML = `
+        <div class="gcd-header">
+          <span class="gcd-title">📈 单件花费分布与详细预算</span>
+        </div>
+        <div class="gcd-satisfied">✅ 本件分配目标已全部达标（预期花费 <strong>0 石</strong> · 90% ≤ <strong>0 石</strong>），无需继续消耗模组或解锁重洗。</div>
+      `;
+      return;
+    }
+
+    const st = pieceBudget.short_term || {};
+    const gr = pieceBudget.graduation || {};
+    const meta = pieceBudget.meta || {};
+    const hasShortDist = Boolean(st.distribution && Array.isArray(st.distribution.bins) && st.distribution.bins.length > 0);
+    const hasGradDist = Boolean(gr.distribution && Array.isArray(gr.distribution.bins) && gr.distribution.bins.length > 0);
+    const canToggleCurve = hasShortDist && hasGradDist && !gr.same_as_short_term;
+    const useShort = canToggleCurve && state.detailCurveScope === "short_term";
+    const activeScopeObj = useShort ? st : (hasGradDist ? gr : st);
+    const dist = activeScopeObj.distribution;
+
+    if (!dist) {
+      detailPanel.innerHTML = `
+        <div class="gcd-header"><span class="gcd-title">📈 单件花费分布与详细预算</span></div>
+        <div class="gcd-empty">短期 (${st.label || "词条成型"}): 期望 ${st.expected_modules ?? 0} 石 / 90% ≤ ${st.p90_modules ?? 0} 石；本件毕业: 期望 ${gr.expected_modules ?? 0} 石 / 90% ≤ ${gr.p90_modules ?? 0} 石。</div>
+      `;
+      return;
+    }
+
+    const activeExpMods = activeScopeObj.expected_modules !== undefined ? activeScopeObj.expected_modules : dist.expected_modules;
+    const invMods = (state.inventory && state.inventory.modules !== undefined) ? state.inventory.modules : 50;
+    const tabsHtml = canToggleCurve
+      ? `
+        <div class="gcd-tabs">
+          <button type="button" class="detail-curve-tab ${!useShort ? 'active' : ''}" data-curve="graduation" data-piece="${pieceKey}">🏆 ${gr.label || '本件毕业'}</button>
+          <button type="button" class="detail-curve-tab ${useShort ? 'active' : ''}" data-curve="short_term" data-piece="${pieceKey}">⚡ ${st.label || '词条成型'}</button>
+        </div>
+      `
+      : (pieceBudget.status === "stage2" && !gr.same_as_short_term
+        ? `<span class="gcd-stage-tag">🏆 本件毕业曲线（下1条达标均值 ~${st.expected_modules} 石 · 90% ≤ ${st.p90_modules} 石）</span>`
+        : `<span class="gcd-stage-tag">🎯 仅余最后1项：短期与毕业分布重合</span>`);
+
+    const zonesHtml = (dist.zones || []).map(z => {
+      let rangeTxt;
+      if (z.max === null || z.max === undefined) {
+        rangeTxt = `> ${z.min} 石`;
+      } else if (z.min === 0) {
+        rangeTxt = `0~${z.max} 石`;
+      } else if (z.min >= z.max) {
+        rangeTxt = `${z.max} 石`;
+      } else {
+        rangeTxt = `${z.min + 1}~${z.max} 石`;
+      }
+      const probPct = (Number(z.prob || 0) * 100).toFixed(1);
+      const cumPct = (Number(z.cum || 0) * 100).toFixed(1);
+      return `
+        <div class="gcd-zone-row">
+          <div class="gcd-zone-left">
+            <span class="gcd-zone-dot zone-${z.id}"></span>
+            <div class="gcd-zone-text">
+              <span class="gcd-zone-label">${z.label}</span>
+              <span class="gcd-zone-range">${rangeTxt}</span>
+            </div>
+          </div>
+          <div class="gcd-zone-right">
+            <span class="gcd-zone-prob">${probPct}%</span>
+            <span class="gcd-zone-cum">累计 ${cumPct}%</span>
+          </div>
+        </div>
+      `;
+    }).join("");
+
+    const s1Mod = Number(meta.stage1_modules || 0);
+    const s2Mod = Number(meta.stage2_modules || 0);
+    const cpr = Number(meta.cost_per_roll || 1);
+    const kpr = Number(meta.key_cost_per_roll || 0);
+    const permFee = Number(meta.perm_fee || 0);
+    const rollFeeTxt = `${cpr} 石${kpr > 0 ? ` + ${kpr} 钥` : ""}/抽${permFee > 0 ? `（含新永久锁首付 ${permFee} 石）` : ""}`;
+
+    let stageExplain;
+    if (s1Mod > 0 && s2Mod > 0) {
+      stageExplain = `拆解构成：先通过「变更效果」洗出全部目标词条（Stage 1 期望 <strong>${s1Mod} 石</strong>${st.expected_keys > 0 ? ` / 约 ${st.expected_keys} 钥` : ""}），成型后再对未达标槽「重设数值」提阶（Stage 2 期望 <strong>${s2Mod} 石</strong>${gr.expected_keys > (st.expected_keys || 0) ? ` / 约 ${gr.expected_keys - (st.expected_keys || 0)} 钥` : ""}）；当前单次重随 <strong>${rollFeeTxt}</strong>。`;
+    } else if (s1Mod > 0) {
+      stageExplain = `当前阶段：仅需「变更效果」洗出目标词条即可满足（期望 <strong>${s1Mod} 石</strong>${st.expected_keys > 0 ? ` / 约 ${st.expected_keys} 钥` : ""}），当前单次重随 <strong>${rollFeeTxt}</strong>。`;
+    } else {
+      stageExplain = `当前阶段：本件目标词条已全部到位，仅需「重设数值」升阶（毕业期望 <strong>${s2Mod} 石</strong>${gr.expected_keys > 0 ? ` / 约 ${gr.expected_keys} 钥` : ""}），当前单次重随 <strong>${rollFeeTxt}</strong>。`;
+    }
+
+    const invBannerHtml = (dist.inventory_cdf !== null && dist.inventory_cdf !== undefined)
+      ? `<div class="gcd-inv-banner">🎒 按当前背包 <strong>${invMods} 石</strong> 估算，达成【${activeScopeObj.label || "当前阶段"}】精确概率约为 <strong>${(dist.inventory_cdf * 100).toFixed(1)}%</strong></div>`
+      : "";
+
+    const speedWarn = res.speed_endgame_warning;
+    const warnHtml = (speedWarn && speedWarn.active)
+      ? `
+        <div class="gcd-warn-box">
+          <span>⚠️ ${speedWarn.reason}</span>
+          <button type="button" class="btn-switch-ceiling">👑 改用极限</button>
+        </div>
+      `
+      : "";
+
+    detailPanel.innerHTML = `
+      <div class="gcd-header">
+        <span class="gcd-title">📈 单件花费分布与详细预算</span>
+        ${tabsHtml}
+      </div>
+      <div class="gcd-kpi-grid">
+        <div class="gcd-kpi-cell" title="25% 欧皇线"><span class="gcd-kpi-label">P25 欧皇</span><span class="gcd-kpi-val">${dist.p25}石</span></div>
+        <div class="gcd-kpi-cell" title="50% 中位数：半数人在此以内搞定"><span class="gcd-kpi-label">P50 中位</span><span class="gcd-kpi-val">${dist.p50}石</span></div>
+        <div class="gcd-kpi-cell is-highlight" title="数学期望均值"><span class="gcd-kpi-label">期望均值</span><span class="gcd-kpi-val">${activeExpMods}石</span></div>
+        <div class="gcd-kpi-cell is-p90" title="90% 概率在此以内搞定（日常备货首选）"><span class="gcd-kpi-label">P90 稳妥</span><span class="gcd-kpi-val">${dist.p90}石</span></div>
+        <div class="gcd-kpi-cell" title="95% 防极非兜底"><span class="gcd-kpi-label">P95 防非</span><span class="gcd-kpi-val">${dist.p95}石</span></div>
+      </div>
+      ${invBannerHtml}
+      <div class="gcd-chart-wrap">
+        ${buildCostDistributionSvg(dist, invMods, `gcd-grad-${pieceKey}`)}
+      </div>
+      <div class="gcd-zones-grid">
+        ${zonesHtml}
+      </div>
+      <div class="gcd-explain-box">
+        <p>• ${stageExplain}</p>
+        <p>• 曲线呈<strong>右偏长尾分布</strong>：约半数局在 <strong>P50（${dist.p50} 石）</strong>内完成，少数卡单槽长尾会把平均值拉高到 <strong>${activeExpMods} 石</strong>；屯够 <strong>P90（${dist.p90} 石）</strong>即可满足约 90% 场景，<strong>P95（${dist.p95} 石）</strong>为防极非上限。</p>
+      </div>
+      ${warnHtml}
+    `;
+  }
+
   function renderGearCard(pieceKey) {
     const card = document.getElementById(`gear-card-${pieceKey}`);
     if (!card) return;
@@ -1321,6 +1759,14 @@
     const gear = state.gearSet[pieceKey] || { lines: [] };
     const res = state.optimizationResult;
     const isRec = Boolean(res && res.status === "ready" && res.recommended_piece === pieceKey);
+    const speedWarn = res && res.speed_endgame_warning;
+    const isSpeedWarnActive = Boolean(speedWarn && speedWarn.active);
+    const pieceBudget = res && res.piece_cost_budgets && res.piece_cost_budgets[pieceKey];
+    const isPieceDoneOrEmpty = Boolean(
+      !pieceBudget || pieceBudget.status === "satisfied" || pieceBudget.status === "no_targets"
+    );
+    card.classList.toggle("speed-warn-highlight", isSpeedWarnActive && !isPieceDoneOrEmpty);
+
     const recLockMap = isRec ? (res.recommended_lock_map || {}) : {};
     const recLockDetailsMap = {};
     if (isRec && Array.isArray(res.recommended_lock_details)) {
@@ -1389,12 +1835,16 @@
       if (recUnlocks.length > 0) {
         lockSummaryText += ` · 先解 ${recUnlocks.map(i => `#${i + 1}`).join(" ")}`;
       }
+      const warnChip = isSpeedWarnActive
+        ? `<span class="rec-speed-warn-tag" title="${speedWarn.reason || ''}">⚠️ 速成慎用</span>`
+        : "";
 
       recStrip.style.display = "";
       recStrip.innerHTML = `
         <div class="rec-strip-targets">
           <span class="rec-strip-label">目标:</span>
           ${chipsHtml || '<span class="rec-target-chip chip-missing">待配置目标</span>'}
+          ${warnChip}
         </div>
         <div class="rec-strip-actions">
           <span class="rec-strip-lock-summary">${lockSummaryText}</span>
@@ -1404,6 +1854,89 @@
     } else {
       recStrip.style.display = "none";
       recStrip.innerHTML = "";
+    }
+
+    // 2.2 Non-recommended pieces target strip (visible in expanded all-view, hidden when collapsed)
+    let allTargetsStrip = card.querySelector(".gear-all-targets-strip");
+    if (!allTargetsStrip) {
+      allTargetsStrip = document.createElement("div");
+      allTargetsStrip.className = "gear-all-targets-strip";
+      card.insertBefore(allTargetsStrip, slotsContainer);
+    }
+    const pieceTargetsList = (res && res.piece_targets_details && res.piece_targets_details[pieceKey]) || [];
+    if (!isRec && res && res.status === "ready" && pieceTargetsList.length > 0) {
+      const pChipsHtml = pieceTargetsList.map(td => {
+        const info = _formatTargetChipText(td);
+        const tip = td.is_reduced_by_sum
+          ? `全局总和垫高后，本件需 ${td.attr_short} ≥${Number(td.min_value).toFixed(2)}% (T${td.min_tier}+)`
+          : `${td.attr_name}: 目标 T${td.min_tier}+`;
+        return `<span class="rec-target-chip ${info.cls}" title="${tip}">${info.text}</span>`;
+      }).join("");
+      allTargetsStrip.style.display = "";
+      allTargetsStrip.innerHTML = `
+        <span class="all-targets-label">目标:</span>
+        <div class="all-targets-chips">${pChipsHtml}</div>
+      `;
+    } else {
+      allTargetsStrip.style.display = "none";
+      allTargetsStrip.innerHTML = "";
+    }
+
+    // 2.5 Per-Piece Short-Term & Graduation Cost Budget Strip (hidden when collapsed)
+    let costStrip = card.querySelector(".gear-cost-strip");
+    if (!costStrip) {
+      costStrip = document.createElement("div");
+      costStrip.className = "gear-cost-strip";
+      card.insertBefore(costStrip, slotsContainer);
+    }
+    costStrip.classList.toggle("speed-warn-tint", isSpeedWarnActive && !isPieceDoneOrEmpty);
+
+    if (!res || res.status === "no_targets" || !pieceBudget || pieceBudget.status === "no_targets") {
+      costStrip.classList.remove("is-satisfied");
+      costStrip.classList.add("is-muted");
+      costStrip.title = "本件暂无分配到的待洗目标词条";
+      costStrip.innerHTML = `
+        <div class="cost-strip-row muted">
+          <span class="cs-tag">📊 预算</span>
+          <span class="cs-vals">本件暂无待洗目标</span>
+        </div>
+      `;
+    } else if (res.status === "completed" || pieceBudget.status === "satisfied") {
+      costStrip.classList.remove("is-muted");
+      costStrip.classList.add("is-satisfied");
+      costStrip.title = "该件分配目标已全部达标，无需继续消耗模组";
+      costStrip.innerHTML = `
+        <div class="cost-strip-row done">
+          <span class="cs-tag cs-done">✅ 已毕业</span>
+          <span class="cs-vals">期望 <strong>0</strong>石 · 90% ≤<strong>0</strong>石</span>
+        </div>
+      `;
+    } else {
+      costStrip.classList.remove("is-muted", "is-satisfied");
+      const st = pieceBudget.short_term || {};
+      const gr = pieceBudget.graduation || {};
+      const ns = pieceBudget.next_step || {};
+      const gradHtml = gr.same_as_short_term
+        ? `<span class="cs-vals cs-same">同短期 (仅余最后1项)</span>`
+        : `<span class="cs-vals">期望 <strong>${gr.expected_modules}</strong>石 · 90% ≤<strong>${gr.p90_modules}</strong>石</span>`;
+      const warnIcon = isSpeedWarnActive ? `<span class="cs-warn-dot" title="当前高配目标下使用速成路线可能不利于后期发展">⚠️</span>` : "";
+
+      costStrip.title = [
+        `⚡ 短期 (${st.label}): P50中位 ${st.p50_modules}石 | 期望 ${st.expected_modules}石 | 90% ≤${st.p90_modules}石 | 95% ≤${st.p95_modules}石` + (st.expected_keys > 0 ? ` (钥匙≈${st.expected_keys})` : ""),
+        `🏆 毕业 (${gr.label}): P50中位 ${gr.p50_modules}石 | 期望 ${gr.expected_modules}石 | 90% ≤${gr.p90_modules}石 | 95% ≤${gr.p95_modules}石` + (gr.expected_keys > 0 ? ` (钥匙≈${gr.expected_keys})` : ""),
+        `🎯 单步下1命中: 期望 ${ns.expected_modules ?? 0}石 (90% ≤${ns.p90_modules ?? 0}石)`
+      ].join("\n");
+
+      costStrip.innerHTML = `
+        <div class="cost-strip-row short">
+          <span class="cs-tag cs-short">⚡ 短期(${st.label})</span>
+          <span class="cs-vals">期望 <strong>${st.expected_modules}</strong>石 · 90% ≤<strong>${st.p90_modules}</strong>石 ${warnIcon}</span>
+        </div>
+        <div class="cost-strip-row grad">
+          <span class="cs-tag cs-grad">🏆 毕业(${gr.label})</span>
+          ${gradHtml}
+        </div>
+      `;
     }
 
     // 3. Render Expanded Slots (with Drop Chances, Left Rec Badges, Right 3-State User Lock Button, & Deduped Selects)
@@ -1497,6 +2030,9 @@
         </div>
       `;
     }).join("");
+
+    // 3.5. Single-Piece Expanded Distribution Curve & Detailed Budget Panel (Single-Tab Only)
+    renderSinglePieceCostDetail(card, pieceKey, pieceBudget, res);
 
     // 4. Compact Collapsed View (strictly NO drop chances or potential score)
     const compactContainer = card.querySelector(".gear-slots-compact");
@@ -2127,12 +2663,14 @@
 
       renderTargetSummary(res);
       renderSecondaryTargetsUI(res);
+      renderRouteSpeedWarning(res);
       renderGearCards();
       renderRecommendation(res);
     } catch (e) {
       console.error("Optimization failed:", e);
       renderTargetSummary(null);
       renderSecondaryTargetsUI(null);
+      renderRouteSpeedWarning(null);
     }
   }
 
@@ -2263,9 +2801,17 @@
       ? Math.max(2, Object.values(gStats.deficits || {}).reduce((a, b) => a + b, 0) || 2)
       : Math.max(1, recTargets.filter(t => t.status !== "satisfied").length || 1);
 
+    const hasExactPieceCdf = !isGlobalScope && typeof res.piece_exact_cdf_prob === "number";
     let probMod = 1.0;
     let overallProb = 1.0;
-    if (window.NIKKE_CORE && window.NIKKE_CORE.compute_erlang_cdf) {
+    if (hasExactPieceCdf) {
+      probMod = res.piece_exact_cdf_prob;
+      overallProb = probMod;
+      if (scopeKeys > 0 && window.NIKKE_CORE && window.NIKKE_CORE.compute_erlang_cdf) {
+        const probKey = window.NIKKE_CORE.compute_erlang_cdf(currentKeys, scopeKeys, shapeK);
+        overallProb = Math.min(probMod, probKey);
+      }
+    } else if (window.NIKKE_CORE && window.NIKKE_CORE.compute_erlang_cdf) {
       probMod = window.NIKKE_CORE.compute_erlang_cdf(currentMods, scopeMods, shapeK);
       overallProb = probMod;
       if (scopeKeys > 0) {
@@ -2284,6 +2830,7 @@
     const probPercent = (overallProb * 100).toFixed(1);
     const modDiff = currentMods - scopeMods;
     const keyDiff = currentKeys - scopeKeys;
+    const cdfMethodLabel = hasExactPieceCdf ? "精确分布" : "Erlang";
 
     const isReset = res.action_type === "reset_attributes";
     const recSimLabel = isReset ? "🎯 按推荐洗数值" : "🎲 按推荐洗词条";
@@ -2297,6 +2844,18 @@
     const lockModeLabel = state.lockMode === "smart"
       ? "EV智能混锁"
       : (state.lockMode === "module" ? "纯模块锁" : "纯钥匙锁");
+
+    const recBudget = (res.piece_cost_budgets && res.recommended_piece && res.piece_cost_budgets[res.recommended_piece]) || null;
+    const stBudget = recBudget && recBudget.short_term ? recBudget.short_term : null;
+    const grBudget = recBudget && recBudget.graduation ? recBudget.graduation : null;
+    const shortModsVal = stBudget ? stBudget.expected_modules : (res.short_term_modules || 0);
+    const shortP90Val = stBudget ? stBudget.p90_modules : (res.short_term_p90_modules || 0);
+    const shortP95Val = stBudget ? stBudget.p95_modules : (res.short_term_p95_modules || 0);
+    const gradP90Val = grBudget ? grBudget.p90_modules : (res.graduation_p90_modules || 0);
+    const gradP95Val = grBudget ? grBudget.p95_modules : (res.graduation_p95_modules || 0);
+    const shortKindLabel = stBudget ? stBudget.label : (isReset ? "下1条达标" : "词条成型");
+    const speedWarn = res.speed_endgame_warning;
+    const isSpeedWarn = Boolean(speedWarn && speedWarn.active);
 
     panel.innerHTML = `
       <div class="decision-card">
@@ -2340,24 +2899,34 @@
           ${!lockSynced ? '<span class="dt-unsynced-warn" title="当前用户实际锁态与推荐方案不一致，可点击同步对齐">⚠️ 锁未对齐</span>' : ''}
         </div>
 
-        <div class="cost-card">
+        <div class="cost-card ${isSpeedWarn ? 'speed-warn-highlight' : ''}">
           <div class="cost-row">
             <span class="cost-label">单次洗练消耗:</span>
             <span class="cost-val">${costPerRoll} 模块${keyCostPerRoll > 0 ? ` + ${keyCostPerRoll} 钥匙` : ''}${permFee > 0 ? ` <em class="perm-fee-tag">(新🔷首付${permFee}石)</em>` : ''}</span>
           </div>
-          <div class="cost-row">
-            <span class="cost-label">当前件期望 <small>(${res.stage1_modules}+${res.stage2_modules})</small>:</span>
-            <span class="cost-val gold">~${expectedMods} 石${expectedKeys > 0 ? ` + ${expectedKeys} 钥` : ''}</span>
+          <div class="cost-row" title="短期目标(${shortKindLabel}): 中位P50=${stBudget ? stBudget.p50_modules : 0}石 · 90%≤${shortP90Val}石 · 95%≤${shortP95Val}石">
+            <span class="cost-label">⚡ 短期(${shortKindLabel}):</span>
+            <span class="cost-val">~${shortModsVal} 石 <small class="cost-p90-pill">(90% ≤${shortP90Val}石)</small></span>
+          </div>
+          <div class="cost-row" title="毕业目标(全达标): 中位P50=${grBudget ? grBudget.p50_modules : 0}石 · 90%≤${gradP90Val}石 · 95%≤${gradP95Val}石">
+            <span class="cost-label">🏆 当前件毕业 <small>(${res.stage1_modules}+${res.stage2_modules})</small>:</span>
+            <span class="cost-val gold">~${expectedMods} 石${expectedKeys > 0 ? ` + ${expectedKeys} 钥` : ''} <small class="cost-p90-pill">(90% ≤${gradP90Val}石)</small></span>
           </div>
           <div class="cost-row">
             <span class="cost-label">全身 4 件剩余总期望:</span>
             <span class="cost-val cyan">~${totalRemMods} 石${totalRemKeys > 0 ? ` + ${totalRemKeys} 钥` : ''}</span>
           </div>
+          ${isSpeedWarn ? `
+            <div class="cost-speed-warn-alert">
+              <span class="csw-text">⚠️ <strong>高配后期风险</strong>：${speedWarn.total_primary_lines}条/均阶T${Number(speedWarn.avg_target_tier).toFixed(1)} 用【速成】易锁1槽或次优后槽，后续提阶可能更费石。</span>
+              <button type="button" class="btn-switch-ceiling">👑 切极限</button>
+            </div>
+          ` : ''}
         </div>
 
         <div class="calc-box">
           <div class="calc-head-row">
-            <div class="calc-title">🎒 背包达成率 (${lockModeLabel} · Erlang):</div>
+            <div class="calc-title">🎒 背包达成率 (${lockModeLabel} · ${cdfMethodLabel}):</div>
             <div class="calc-scope-group">
               <button type="button" class="btn-calc-scope ${!isGlobalScope ? 'active' : ''}" data-scope="piece">当前件</button>
               <button type="button" class="btn-calc-scope ${isGlobalScope ? 'active' : ''}" data-scope="global">全身4件</button>

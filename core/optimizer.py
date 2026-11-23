@@ -786,11 +786,81 @@ class OverloadOptimizer:
 
         return {"total_score": round(total_ceiling_score, 1), "pieces": analysis}
 
+    def _compute_speed_endgame_warning(self, is_all_satisfied: bool = False) -> Dict[str, Any]:
+        total_lines = sum(self.target_counts.values())
+        if total_lines > 0:
+            weighted_sum = sum(
+                cnt * self.min_tiers.get(attr, 11)
+                for attr, cnt in self.target_counts.items()
+            )
+            avg_tier = round(weighted_sum / total_lines, 2)
+        else:
+            avg_tier = 0.0
+
+        active = (
+            self.strategy_mode == "speed"
+            and total_lines >= 8
+            and avg_tier >= 10.0
+            and not is_all_satisfied
+        )
+        reason = (
+            f"当前目标共 {total_lines} 条主词条、均阶 T{avg_tier:.1f}（≥8条且≥T10 属高配终局目标）。"
+            "【🚀 速成达标】虽可更快凑数，但可能锁住低上限的 1 槽白字或次优后槽，不利于后期提阶毕业；建议切换为【👑 极限上限】。"
+            if active
+            else ""
+        )
+        return {
+            "active": active,
+            "total_primary_lines": total_lines,
+            "avg_target_tier": avg_tier,
+            "reason": reason,
+        }
+
+    @staticmethod
+    def _default_piece_budget(status: str = "no_targets") -> Dict[str, Any]:
+        is_sat = status == "satisfied"
+        st_label = "已达标" if is_sat else "无待洗目标"
+        gr_label = "已毕业" if is_sat else "无待洗目标"
+        return {
+            "status": status,
+            "short_term": {
+                "kind": "satisfied" if is_sat else "none",
+                "label": st_label,
+                "expected_modules": 0.0,
+                "p50_modules": 0,
+                "p90_modules": 0,
+                "p95_modules": 0,
+                "expected_keys": 0,
+                "distribution": None,
+            },
+            "graduation": {
+                "label": gr_label,
+                "expected_modules": 0.0,
+                "p50_modules": 0,
+                "p90_modules": 0,
+                "p95_modules": 0,
+                "expected_keys": 0,
+                "same_as_short_term": True,
+                "distribution": None,
+            },
+            "next_step": {
+                "expected_modules": 0.0,
+                "p90_modules": 0,
+            },
+            "meta": {
+                "stage1_modules": 0.0,
+                "stage2_modules": 0.0,
+                "cost_per_roll": 1,
+                "key_cost_per_roll": 0,
+                "perm_fee": 0,
+            },
+        }
+
     def compute_next_best_action(self) -> Dict[str, Any]:
         """
         Finds the globally optimal next piece to roll, exact recommended action,
         smart/key/module per-slot lock recommendations, two-stage & 4-piece costs,
-        and compact dynamic If-Then branches.
+        per-piece exact discrete P50/P90/P95 budgets, and compact dynamic If-Then branches.
         """
         global_stats = self.get_global_stats()
         piece_potentials = self.compute_piece_potentials(global_stats)
@@ -811,6 +881,8 @@ class OverloadOptimizer:
                 "recommended_targets": [],
                 "piece_targets_details": {p: [] for p in PIECES},
                 "piece_potentials": piece_potentials,
+                "piece_cost_budgets": {p: self._default_piece_budget("no_targets") for p in PIECES},
+                "speed_endgame_warning": self._compute_speed_endgame_warning(False),
                 "cost_per_roll": 0,
                 "key_cost_per_roll": 0,
                 "perm_module_lock_cost": 0,
@@ -820,6 +892,12 @@ class OverloadOptimizer:
                 "stage2_keys": 0,
                 "expected_modules": 0.0,
                 "expected_keys": 0,
+                "short_term_modules": 0.0,
+                "short_term_p90_modules": 0,
+                "short_term_p95_modules": 0,
+                "graduation_p90_modules": 0,
+                "graduation_p95_modules": 0,
+                "piece_exact_cdf_prob": 1.0,
                 "total_remaining_modules": 0.0,
                 "total_remaining_keys": 0,
                 "formula_modules": "0.0 + 0.0 = 0.0",
@@ -847,6 +925,8 @@ class OverloadOptimizer:
                 "recommended_targets": [],
                 "piece_targets_details": {p: [] for p in PIECES},
                 "piece_potentials": piece_potentials,
+                "piece_cost_budgets": {p: self._default_piece_budget("satisfied") for p in PIECES},
+                "speed_endgame_warning": self._compute_speed_endgame_warning(True),
                 "cost_per_roll": 0,
                 "key_cost_per_roll": 0,
                 "perm_module_lock_cost": 0,
@@ -856,6 +936,12 @@ class OverloadOptimizer:
                 "stage2_keys": 0,
                 "expected_modules": 0.0,
                 "expected_keys": 0,
+                "short_term_modules": 0.0,
+                "short_term_p90_modules": 0,
+                "short_term_p95_modules": 0,
+                "graduation_p90_modules": 0,
+                "graduation_p95_modules": 0,
+                "piece_exact_cdf_prob": 1.0,
                 "total_remaining_modules": 0.0,
                 "total_remaining_keys": 0,
                 "formula_modules": "0.0 + 0.0 = 0.0",
@@ -878,6 +964,7 @@ class OverloadOptimizer:
         sec_pool = self.secondary_attrs if self.is_secondary_enabled else []
 
         pieces_analysis: Dict[str, Any] = {}
+        piece_cost_budgets: Dict[str, Any] = {}
         total_rem_mods = 0.0
         total_rem_keys = 0
 
@@ -941,6 +1028,16 @@ class OverloadOptimizer:
             if needed_gain > 0 and plan["recommended_action"] != "none":
                 total_rem_mods += plan["expected_modules"]
                 total_rem_keys += plan["expected_keys"]
+
+            plan.pop("_grad_pmf", None)
+            plan.pop("_grad_shift", None)
+
+            if target_sat == 0:
+                piece_cost_budgets[p] = self._default_piece_budget("no_targets")
+            elif plan.get("is_satisfied") or (needed_gain == 0 and plan.get("recommended_action") == "none"):
+                piece_cost_budgets[p] = self._default_piece_budget("satisfied")
+            else:
+                piece_cost_budgets[p] = plan.get("cost_budget") or self._default_piece_budget("satisfied")
 
             pieces_analysis[p] = {
                 "piece": p,
@@ -1244,14 +1341,25 @@ class OverloadOptimizer:
                         f"💡 **1 槽白字不锁**：1 槽【{s1_attr} T{s1_t}】100% 必出，白字不值得浪费锁资源。"
                     )
 
+        best_budget = piece_cost_budgets.get(best_p) or self._default_piece_budget("satisfied")
+        grad_p90 = best_budget["graduation"]["p90_modules"]
+        grad_p95 = best_budget["graduation"]["p95_modules"]
+        short_mods = best_budget["short_term"]["expected_modules"]
+        short_p90 = best_budget["short_term"]["p90_modules"]
+        short_p95 = best_budget["short_term"]["p95_modules"]
+        speed_warning = self._compute_speed_endgame_warning(False)
+
+        if speed_warning["active"]:
+            rationale_lines.append(f"⚠️ **后期路线风险提醒**：{speed_warning['reason']}")
+
         # Preserve required breakdown keywords for tests & transparency
         if best_plan["expected_keys"] > 0:
             rationale_lines.append(
-                f"📊 **花费拆解**：洗词条阶段 **~{best_plan['stage1_modules']} 颗石头** ({best_plan['stage1_keys']} 把钥匙) + 单独洗数值阶段 **~{best_plan['stage2_modules']} 颗石头** ({best_plan['stage2_keys']} 把钥匙) = 总计 **~{best_plan['expected_modules']} 颗石头** ({best_plan['expected_keys']} 把钥匙)。"
+                f"📊 **花费拆解**：洗词条阶段 **~{best_plan['stage1_modules']} 颗石头** ({best_plan['stage1_keys']} 把钥匙) + 单独洗数值阶段 **~{best_plan['stage2_modules']} 颗石头** ({best_plan['stage2_keys']} 把钥匙) = 总计 **~{best_plan['expected_modules']} 颗石头** ({best_plan['expected_keys']} 把钥匙)（90% 概率 ≤{grad_p90} 石 / 95% ≤{grad_p95} 石）。"
             )
         else:
             rationale_lines.append(
-                f"📊 **花费拆解**：洗词条阶段 **~{best_plan['stage1_modules']} 颗石头** + 单独洗数值阶段 **~{best_plan['stage2_modules']} 颗石头** = 总计 **~{best_plan['expected_modules']} 颗石头**。"
+                f"📊 **花费拆解**：洗词条阶段 **~{best_plan['stage1_modules']} 颗石头** + 单独洗数值阶段 **~{best_plan['stage2_modules']} 颗石头** = 总计 **~{best_plan['expected_modules']} 颗石头**（90% 概率 ≤{grad_p90} 石 / 95% ≤{grad_p95} 石）。"
             )
 
         decision_tree = self._build_decision_tree(
@@ -1275,6 +1383,8 @@ class OverloadOptimizer:
             "recommended_targets": best_analysis["target_details"],
             "piece_targets_details": target_details_map,
             "piece_potentials": piece_potentials,
+            "piece_cost_budgets": piece_cost_budgets,
+            "speed_endgame_warning": speed_warning,
             "cost_per_roll": cost_per_roll,
             "key_cost_per_roll": key_cost_per_roll,
             "perm_module_lock_cost": module_perm_fee,
@@ -1284,6 +1394,12 @@ class OverloadOptimizer:
             "stage2_keys": best_plan["stage2_keys"],
             "expected_modules": best_plan["expected_modules"],
             "expected_keys": best_plan["expected_keys"],
+            "short_term_modules": short_mods,
+            "short_term_p90_modules": short_p90,
+            "short_term_p95_modules": short_p95,
+            "graduation_p90_modules": grad_p90,
+            "graduation_p95_modules": grad_p95,
+            "piece_exact_cdf_prob": best_plan.get("exact_cdf_prob", 1.0),
             "total_remaining_modules": round(total_rem_mods, 1),
             "total_remaining_keys": int(round(total_rem_keys)),
             "formula_modules": best_plan["formula_modules"],

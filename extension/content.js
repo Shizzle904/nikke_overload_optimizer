@@ -417,23 +417,62 @@
         }
       }
 
-      // Priority 1: Extract ACTUAL captured name from DOM (e.g. "貝斯蒂：戰術升級")
+      // Priority 1: Extract ACTUAL captured name from DOM (e.g. "貝斯蒂：戰術升級"), strictly filtering UI dialog/filter titles
+      const INVALID_NAME_EXACT = new Set([
+        "伺服器選擇", "服务器选择", "選擇伺服器", "选择服务器", "伺服器", "服务器",
+        "篩選", "筛选", "篩選條件", "筛选条件", "篩選器", "筛选器",
+        "排序", "搜尋", "搜索", "重置", "確認", "确认", "取消", "確定", "确定", "關閉", "关闭",
+        "角色詳情", "角色详情", "妮姬圖鑑", "妮姬图鉴", "圖鑑", "图鉴",
+        "改造裝備效果", "改造装备效果", "裝備能力值", "装备能力值",
+        "進入戰鬥時生效", "进入战斗时生效", "登入", "登录", "設定", "设置",
+        "系統設定", "系统设置", "通知", "公告", "首頁", "首页",
+        "blablalink", "shifty", "shiftypad", "serverselect", "selectserver", "filter", "filters", "当前妮姬"
+      ]);
+      const INVALID_NAME_SUBS = [
+        "伺服器", "服务器", "篩選", "筛选", "blablalink", "shifty",
+        "釘宮", "釘宫", "改造裝備", "改造装备", "選擇器", "选择器", "server select"
+      ];
+      function isInvalidDomName(raw) {
+        const clean = (raw || "").trim();
+        if (!clean || clean.length <= 1 || clean.length >= 35 || clean.includes("\n")) return true;
+        const compact = clean.replace(/\s+/g, "").toLowerCase();
+        if (INVALID_NAME_EXACT.has(compact)) return true;
+        const lower = clean.toLowerCase();
+        if (lower.includes("cv:") || lower.includes("cv：") || /(?:^|[\s:：(\[])cv(?:$|[\s:：)\]])/i.test(clean)) return true;
+        return INVALID_NAME_SUBS.some(sub => lower.includes(sub));
+      }
+      function isVisibleNonModalEl(el) {
+        if (!el) return false;
+        if (el.closest("[role='dialog'], .modal, [class*='modal'], [class*='dialog'], [class*='popup'], [class*='filter'], [class*='server'], [class*='select-server'], header, nav")) {
+          return false;
+        }
+        try {
+          const cs = window.getComputedStyle(el);
+          if (cs.display === "none" || cs.visibility === "hidden" || cs.opacity === "0") return false;
+          const rect = el.getBoundingClientRect();
+          if (rect.width === 0 && rect.height === 0) return false;
+        } catch (e) {}
+        return true;
+      }
+
       let resolvedName = "";
-      const nameCandidates = Array.from(document.querySelectorAll(".charinfo-name, .nikke-detail-name, [class*='char-name'], [class*='character-name'], h1, h2, [class*='title']"));
-      for (const el of nameCandidates) {
+      const tier1Candidates = Array.from(document.querySelectorAll(".charinfo-name, .nikke-detail-name, [class*='char-name'], [class*='character-name'], [class*='nikke-name']"));
+      const tier2Candidates = Array.from(document.querySelectorAll("h1, h2, [class*='title']"));
+      for (const el of [...tier1Candidates, ...tier2Candidates]) {
+        if (!isVisibleNonModalEl(el)) continue;
         const t = (el.innerText || "").trim();
-        if (t && !t.includes("CV") && !t.includes("cv") && !t.includes("釘宮") && t.length > 1 && t.length < 35 && !t.includes("\n")) {
+        if (!isInvalidDomName(t)) {
           resolvedName = t;
           break;
         }
       }
       if (!resolvedName && document.title) {
         const cleanDoc = document.title.split(/[-_|]/)[0].trim();
-        if (cleanDoc && !cleanDoc.includes("blablalink") && !cleanDoc.includes("Shifty") && !cleanDoc.includes("CV")) {
+        if (!isInvalidDomName(cleanDoc)) {
           resolvedName = cleanDoc;
         }
       }
-      if (!resolvedName) {
+      if (!resolvedName && rawNikkeId) {
         resolvedName = CHAR_NAME_MAP[rawNikkeId] || `妮姬 #${rawNikkeId}`;
       }
 
@@ -560,7 +599,11 @@
         console.warn("[NIKKE Optimizer] DOM equip scan error:", domErr);
       }
 
-      if (queryData || domGears || resolvedName) {
+      if (!rawNikkeId && !domGears && !queryData) {
+        return null;
+      }
+
+      if (queryData || domGears || (resolvedName && !isInvalidDomName(resolvedName))) {
         const payload = {
           source: "chrome_extension_live",
           url: currentUrl,

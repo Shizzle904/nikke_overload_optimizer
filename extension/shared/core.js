@@ -323,6 +323,165 @@
     return Math.round(Math.max(0.01, Math.min(0.999, cdf)) * 10000) / 10000;
   }
 
+  function geometric_quantile_rolls(p_init, p_retry = null, q = 0.90) {
+    const p0 = Math.max(1e-6, Math.min(1.0, Number(p_init)));
+    const pr = (p_retry === null || p_retry === undefined) ? p0 : Math.max(1e-6, Math.min(1.0, Number(p_retry)));
+    const target_q = Math.max(0.0, Math.min(0.999999, Number(q)));
+    if (target_q <= 0.0) return 1;
+    if (p0 >= target_q - 1e-12) return 1;
+    if (pr >= 1.0 - 1e-12) return 2;
+    const rem_ratio = (1.0 - target_q) / Math.max(1e-12, 1.0 - p0);
+    const extra_rolls = Math.ceil(Math.log(rem_ratio) / Math.log(1.0 - pr));
+    return 1 + Math.max(1, extra_rolls);
+  }
+
+  function pmf_quantile(pmf, q = 0.90, shift = 0, step_hint = 1) {
+    const baseShift = parseInt(shift || 0, 10) || 0;
+    if (!pmf || pmf.length === 0) return Math.max(0, baseShift);
+    const target_q = Math.max(0.0, Math.min(0.999999, Number(q)));
+    let cdf = 0.0;
+    for (let idx = 0; idx < pmf.length; idx++) {
+      cdf += pmf[idx];
+      if (cdf >= target_q - 1e-12) {
+        return baseShift + idx;
+      }
+    }
+    const step = Math.max(1, parseInt(step_hint || 1, 10) || 1);
+    const tail_end = pmf[pmf.length - 1];
+    const tail_prev = pmf.length > step ? pmf[pmf.length - 1 - step] : 0.0;
+    let r = 0.95;
+    if (tail_prev > 1e-15 && tail_end > 1e-15 && tail_end < tail_prev) {
+      r = Math.max(0.5, Math.min(0.999, tail_end / tail_prev));
+    }
+    const rem_tail = Math.max(1e-12, 1.0 - cdf);
+    const rem_target = Math.max(1e-12, 1.0 - target_q);
+    const extra_steps = Math.max(1, Math.ceil(Math.log(rem_target / rem_tail) / Math.log(r)));
+    return baseShift + (pmf.length - 1) + extra_steps * step;
+  }
+
+  function pmf_cdf_at(pmf, budget, shift = 0) {
+    if (!pmf || pmf.length === 0) return 1.0;
+    const baseShift = parseInt(shift || 0, 10) || 0;
+    const b = Number(budget);
+    if (b < baseShift) return 0.0;
+    const idx_cap = Math.min(pmf.length - 1, Math.floor(b - baseShift));
+    let cdf = 0.0;
+    for (let i = 0; i <= idx_cap; i++) cdf += pmf[i];
+    if (pmf.length === 1 && pmf[0] >= 1.0 - 1e-9) return 1.0;
+    if (cdf >= 1.0 - 1e-9 && idx_cap >= pmf.length - 1) return 0.999;
+    return Math.round(Math.max(0.0, Math.min(0.999, cdf)) * 10000) / 10000;
+  }
+
+  function summarize_pmf_distribution(pmf, shift = 0, expected_modules = 0.0, num_bins = 32, inventory_modules = null) {
+    const base_pmf = (pmf && pmf.length > 0) ? Array.from(pmf) : [1.0];
+    const base_shift = parseInt(shift || 0, 10) || 0;
+    const expVal = Number(expected_modules || 0.0);
+
+    const p25 = pmf_quantile(base_pmf, 0.25, base_shift);
+    const p50 = Math.max(p25, pmf_quantile(base_pmf, 0.50, base_shift));
+    const p75 = Math.max(p50, pmf_quantile(base_pmf, 0.75, base_shift));
+    const p90 = Math.max(p75, pmf_quantile(base_pmf, 0.90, base_shift));
+    const p95 = Math.max(p90, pmf_quantile(base_pmf, 0.95, base_shift));
+
+    const x_min = 0;
+    const max_support = Math.max(4, base_shift + base_pmf.length - 1, p95);
+    const pad = Math.max(2, Math.floor((p95 - p50) * 0.25 + 0.5));
+    const raw_hi = Math.max(p95 + pad, Math.ceil(expVal * 1.25));
+    let x_max = Math.max(4, Math.min(max_support, raw_hi));
+    if (p95 === base_shift && p95 <= 3) {
+      x_max = Math.max(4, p95 + 2);
+    }
+
+    const span = Math.max(1, x_max - x_min + 1);
+    const n_bins = Math.min(Math.max(1, parseInt(num_bins || 32, 10) || 32), span);
+
+    const bins = [];
+    let max_density = 0.0;
+    const pmf_len = base_pmf.length;
+    for (let b = 0; b < n_bins; b++) {
+      const lo = x_min + Math.floor((b * span) / n_bins);
+      let hi = x_min + Math.floor(((b + 1) * span) / n_bins) - 1;
+      if (hi < lo) hi = lo;
+      const width = hi - lo + 1;
+      let prob = 0.0;
+      for (let m = lo; m <= hi; m++) {
+        const idx = m - base_shift;
+        if (idx >= 0 && idx < pmf_len) {
+          prob += base_pmf[idx];
+        }
+      }
+      const density = prob / width;
+      if (density > max_density) max_density = density;
+      const cdf_hi = pmf_cdf_at(base_pmf, hi, base_shift);
+      bins.push({
+        x0: lo,
+        x1: hi,
+        mid: Math.round(((lo + hi) / 2.0) * 10) / 10,
+        prob: Math.round(prob * 100000) / 100000,
+        density: Math.round(density * 1000000) / 1000000,
+        cdf: cdf_hi
+      });
+    }
+
+    const c50 = pmf_cdf_at(base_pmf, p50, base_shift);
+    const c90 = Math.max(c50, pmf_cdf_at(base_pmf, p90, base_shift));
+    const c95 = Math.max(c90, pmf_cdf_at(base_pmf, p95, base_shift));
+
+    const zones = [
+      {
+        id: "lucky",
+        label: "欧皇区 (前50%)",
+        min: 0,
+        max: p50,
+        prob: Math.round(c50 * 10000) / 10000,
+        cum: Math.round(c50 * 10000) / 10000
+      },
+      {
+        id: "normal",
+        label: "常规区 (50%~90%)",
+        min: p50,
+        max: p90,
+        prob: Math.round(Math.max(0.0, c90 - c50) * 10000) / 10000,
+        cum: Math.round(c90 * 10000) / 10000
+      },
+      {
+        id: "unlucky",
+        label: "偏非区 (90%~95%)",
+        min: p90,
+        max: p95,
+        prob: Math.round(Math.max(0.0, c95 - c90) * 10000) / 10000,
+        cum: Math.round(c95 * 10000) / 10000
+      },
+      {
+        id: "tail",
+        label: "极非长尾 (>95%)",
+        min: p95,
+        max: null,
+        prob: Math.round(Math.max(0.0, 1.0 - c95) * 10000) / 10000,
+        cum: 1.0
+      }
+    ];
+
+    const inv_cdf = (inventory_modules !== null && inventory_modules !== undefined)
+      ? pmf_cdf_at(base_pmf, inventory_modules, base_shift)
+      : null;
+
+    return {
+      x_min,
+      x_max,
+      max_density: Math.round(max_density * 1000000) / 1000000,
+      expected_modules: Math.round(expVal * 10) / 10,
+      p25,
+      p50,
+      p75,
+      p90,
+      p95,
+      inventory_cdf: inv_cdf,
+      bins,
+      zones
+    };
+  }
+
   // =========================================================================
   // 2. Preset Target Templates (from core/templates.py)
   // =========================================================================
@@ -886,7 +1045,7 @@
       return scored.slice(0, 2).map(x => x.idx);
     }
 
-    _compute_stage1_dp(gear, initial_locks) {
+    _solve_stage1_dp_graph(gear, initial_locks) {
       const initLockSet = initial_locks instanceof Set ? initial_locks : new Set(initial_locks || []);
       const present_attrs = new Set();
       for (const i of initLockSet) {
@@ -916,13 +1075,17 @@
           first_step_hit_prob: 1.0,
           first_lock_hold_rolls: 0.0,
           roll_modules_total: 0.0,
-          roll_keys_extra: 0.0
+          roll_keys_extra: 0.0,
+          init_key: `${init_lock_mask}|0|0`,
+          state_graph: new Map(),
+          is_empty: true
         };
       }
 
       const prob_blue_black = TIER_WEIGHTS.slice(11).reduce((a, b) => a + b, 0);
       const secSet = new Set(this.secondary_pool);
       const memo = new Map();
+      const state_graph = new Map();
       const _lock_count = (m) => (m & 1) + ((m >> 1) & 1) + ((m >> 2) & 1);
       const init_lock_count = Math.min(2, _lock_count(init_lock_mask));
 
@@ -1110,6 +1273,7 @@
           total_keys += cond_prob * child.roll_keys;
         }
 
+        state_graph.set(key, { transitions, p_stay, p_advance, c_mod_i: Math.round(roll_mod_cost) });
         const res = {
           rolls: total_rolls,
           roll_mods: total_mods,
@@ -1127,13 +1291,290 @@
         first_step_hit_prob: dp_res.hit_prob,
         first_lock_hold_rolls: dp_res.hold_rolls,
         roll_modules_total: dp_res.roll_mods,
-        roll_keys_extra: dp_res.roll_keys
+        roll_keys_extra: dp_res.roll_keys,
+        init_key: `${init_lock_mask}|${init_pri_mask}|${init_sec_left}`,
+        state_graph,
+        is_empty: false
       };
     }
 
-    _compute_stage2_markov(gear, fixed_locks) {
+    _eval_stage1_pmf(graph_info, terminal_pmf, cap) {
+      const term_vec = new Float64Array(cap + 1);
+      if (terminal_pmf) {
+        const copyLen = Math.min(cap + 1, terminal_pmf.length);
+        for (let i = 0; i < copyLen; i++) term_vec[i] = terminal_pmf[i];
+      }
+      if (graph_info.is_empty) return term_vec;
+
+      const state_graph = graph_info.state_graph;
+      const pmf_memo = new Map();
+
+      const _dag_pmf = (key) => {
+        const parts = key.split("|").map(Number);
+        const lm = parts[0], pm = parts[1], sl = parts[2];
+        if (pm === 0 && sl === 0) return term_vec;
+        if (pmf_memo.has(key)) return pmf_memo.get(key);
+
+        if (!state_graph.has(key)) {
+          const lc = Math.min(2, (lm & 1) + ((lm >> 1) & 1) + ((lm >> 2) & 1));
+          const c_fb = REROLL_MODULE_COST[lc] || 1;
+          const p_fb = Math.max(0.01, Math.min(1.0, graph_info.first_step_hit_prob || 0.1));
+          const arr_fb = new Float64Array(cap + 1);
+          for (let m = c_fb; m <= cap; m++) {
+            arr_fb[m] = p_fb * term_vec[m - c_fb] + (1.0 - p_fb) * arr_fb[m - c_fb];
+          }
+          pmf_memo.set(key, arr_fb);
+          return arr_fb;
+        }
+
+        const node = state_graph.get(key);
+        const non_stay = [];
+        let sum_non_stay = 0.0;
+        for (const [nk, tp] of node.transitions.entries()) {
+          if (nk !== key) {
+            non_stay.push([nk, tp]);
+            sum_non_stay += tp;
+          }
+        }
+        if (sum_non_stay <= 0.0) {
+          pmf_memo.set(key, term_vec);
+          return term_vec;
+        }
+
+        const child_pmf = new Float64Array(cap + 1);
+        for (const [nk, tp] of non_stay) {
+          const w_c = tp / sum_non_stay;
+          const src = _dag_pmf(nk);
+          for (let m = 0; m <= cap; m++) {
+            const v = src[m];
+            if (v > 0.0) child_pmf[m] += w_c * v;
+          }
+        }
+
+        const arr = new Float64Array(cap + 1);
+        const p_adv_eff = Math.max(1e-6, 1.0 - node.p_stay);
+        const c_i = node.c_mod_i;
+        for (let m = c_i; m <= cap; m++) {
+          arr[m] = p_adv_eff * child_pmf[m - c_i] + node.p_stay * arr[m - c_i];
+        }
+        pmf_memo.set(key, arr);
+        return arr;
+      };
+
+      return _dag_pmf(graph_info.init_key);
+    }
+
+    _compute_stage1_dp(gear, initial_locks) {
+      const info = this._solve_stage1_dp_graph(gear, initial_locks);
+      return {
+        expected_rolls: info.expected_rolls,
+        first_step_hit_prob: info.first_step_hit_prob,
+        first_lock_hold_rolls: info.first_lock_hold_rolls,
+        roll_modules_total: info.roll_modules_total,
+        roll_keys_extra: info.roll_keys_extra
+      };
+    }
+
+    _average_retry_prob_for_tier(min_t) {
+      if (min_t <= 1) return 1.0;
+      const fail_weights = [];
+      for (let t = 1; t < min_t; t++) fail_weights.push(TIER_WEIGHTS[t - 1]);
+      const sum_fw = fail_weights.reduce((a, b) => a + b, 0);
+      if (sum_fw <= 0) return 1.0;
+      let p_retry = 0.0;
+      for (let ti = 0; ti < fail_weights.length; ti++) {
+        const c_probs = get_conditional_tier_probs(ti + 1);
+        p_retry += (fail_weights[ti] / sum_fw) * c_probs.slice(min_t - 1).reduce((a, b) => a + b, 0);
+      }
+      return Math.max(0.01, Math.min(1.0, p_retry));
+    }
+
+    _solve_stage2_from_unmet_specs(unmet_specs, base_locks, compute_pmf = true, max_cost = null) {
+      const n_unmet = unmet_specs.length;
+      if (n_unmet === 0) {
+        const cap = (max_cost !== null && max_cost !== undefined) ? parseInt(max_cost, 10) : 0;
+        let zeroPmf = [];
+        if (compute_pmf) {
+          zeroPmf = new Float64Array(cap + 1);
+          zeroPmf[0] = 1.0;
+        }
+        return {
+          n_unmet: 0,
+          expected_rolls: 0.0,
+          expected_modules_rolls: 0.0,
+          extra_keys_rolls: 0.0,
+          next_hit_rolls: 0.0,
+          next_hit_modules: 0.0,
+          next_hit_p50_modules: 0,
+          next_hit_p90_modules: 0,
+          next_hit_p95_modules: 0,
+          pmf: zeroPmf
+        };
+      }
+
+      const bLocks = Math.min(2, Math.max(0, parseInt(base_locks, 10) || 0));
+      const _extra_lock_key_cost = (num_l) => {
+        if (this.lock_mode === "module" || num_l <= bLocks) return 0.0;
+        let cost = 0.0;
+        for (let lk_pos = bLocks + 1; lk_pos <= Math.min(2, num_l); lk_pos++) {
+          cost += CUSTOM_LOCK_KEY_COST[lk_pos];
+        }
+        return cost;
+      };
+
+      const v_retry_rolls = { 0: 0.0 };
+      const v_retry_mods = { 0: 0.0 };
+      const v_retry_extra_keys = { 0: 0.0 };
+      const trans_cache = {};
+
+      for (let mask = 1; mask < (1 << n_unmet); mask++) {
+        const bits = [];
+        for (let i = 0; i < n_unmet; i++) {
+          if (mask & (1 << i)) bits.push(i);
+        }
+        const cur_locks = Math.min(2, bLocks + (n_unmet - bits.length));
+        const c_mod = REROLL_MODULE_COST[cur_locks] || 1;
+        const c_extra_key = _extra_lock_key_cost(cur_locks);
+
+        let p_stay = 0.0;
+        let sum_child_r = 0.0;
+        let sum_child_m = 0.0;
+        let sum_child_k = 0.0;
+        const children_list = [];
+
+        const k_len = bits.length;
+        for (let h_mask = 0; h_mask < (1 << k_len); h_mask++) {
+          let trans_p = 1.0;
+          let next_mask = mask;
+          for (let bi = 0; bi < k_len; bi++) {
+            const p_s = unmet_specs[bits[bi]][1];
+            if (h_mask & (1 << bi)) {
+              trans_p *= p_s;
+              next_mask &= ~(1 << bits[bi]);
+            } else {
+              trans_p *= (1.0 - p_s);
+            }
+          }
+          if (next_mask === mask) {
+            p_stay = trans_p;
+          } else {
+            children_list.push([next_mask, trans_p]);
+            sum_child_r += trans_p * v_retry_rolls[next_mask];
+            sum_child_m += trans_p * v_retry_mods[next_mask];
+            sum_child_k += trans_p * v_retry_extra_keys[next_mask];
+          }
+        }
+
+        const denom = Math.max(1e-6, 1.0 - p_stay);
+        v_retry_rolls[mask] = (1.0 + sum_child_r) / denom;
+        v_retry_mods[mask] = (c_mod + sum_child_m) / denom;
+        v_retry_extra_keys[mask] = (c_extra_key + sum_child_k) / denom;
+        trans_cache[mask] = { c_mod_i: c_mod, p_stay, denom, children_list };
+      }
+
+      const full_mask = (1 << n_unmet) - 1;
+      const c_mod_0 = REROLL_MODULE_COST[bLocks] || 1;
+      const c_extra_key_0 = _extra_lock_key_cost(bLocks);
+
+      let exp_r = 1.0;
+      let exp_m = c_mod_0;
+      let exp_extra_k = c_extra_key_0;
+      const init_children = [];
+
+      for (let h_mask = 0; h_mask < (1 << n_unmet); h_mask++) {
+        let trans_p = 1.0;
+        let next_mask = full_mask;
+        for (let bi = 0; bi < n_unmet; bi++) {
+          const p_init = unmet_specs[bi][0];
+          if (h_mask & (1 << bi)) {
+            trans_p *= p_init;
+            next_mask &= ~(1 << bi);
+          } else {
+            trans_p *= (1.0 - p_init);
+          }
+        }
+        if (trans_p > 0.0) init_children.push([next_mask, trans_p]);
+        if (next_mask > 0) {
+          exp_r += trans_p * v_retry_rolls[next_mask];
+          exp_m += trans_p * v_retry_mods[next_mask];
+          exp_extra_k += trans_p * v_retry_extra_keys[next_mask];
+        }
+      }
+
+      let prod_miss_0 = 1.0;
+      let prod_miss_r = 1.0;
+      for (const [p_i, p_r] of unmet_specs) {
+        prod_miss_0 *= (1.0 - p_i);
+        prod_miss_r *= (1.0 - p_r);
+      }
+      const p0_any = Math.max(1e-6, Math.min(1.0, 1.0 - prod_miss_0));
+      const pr_any = Math.max(1e-6, Math.min(1.0, 1.0 - prod_miss_r));
+      const next_hit_rolls = 1.0 + (1.0 - p0_any) / pr_any;
+      const next_hit_mods = next_hit_rolls * c_mod_0;
+      const next_hit_p50_mods = geometric_quantile_rolls(p0_any, pr_any, 0.50) * c_mod_0;
+      const next_hit_p90_mods = geometric_quantile_rolls(p0_any, pr_any, 0.90) * c_mod_0;
+      const next_hit_p95_mods = geometric_quantile_rolls(p0_any, pr_any, 0.95) * c_mod_0;
+
+      let s2_pmf = [];
+      if (compute_pmf) {
+        const cap = (max_cost !== null && max_cost !== undefined)
+          ? parseInt(max_cost, 10)
+          : Math.min(3000, Math.max(240, Math.ceil(3.6 * exp_m + 80)));
+        const pmf_retry = {};
+        const baseVec = new Float64Array(cap + 1);
+        baseVec[0] = 1.0;
+        pmf_retry[0] = baseVec;
+
+        for (let mask = 1; mask < (1 << n_unmet); mask++) {
+          const { c_mod_i, p_stay, children_list } = trans_cache[mask];
+          let sum_child_p = 0.0;
+          for (const [, tp] of children_list) sum_child_p += tp;
+          const child_pmf = new Float64Array(cap + 1);
+          if (sum_child_p > 0.0) {
+            for (const [n_mask, tp] of children_list) {
+              const w_c = tp / sum_child_p;
+              const src = pmf_retry[n_mask];
+              for (let m = 0; m <= cap; m++) {
+                const v = src[m];
+                if (v > 0.0) child_pmf[m] += w_c * v;
+              }
+            }
+          }
+          const arr = new Float64Array(cap + 1);
+          const p_adv_eff = Math.max(1e-6, 1.0 - p_stay);
+          for (let m = c_mod_i; m <= cap; m++) {
+            arr[m] = p_adv_eff * child_pmf[m - c_mod_i] + p_stay * arr[m - c_mod_i];
+          }
+          pmf_retry[mask] = arr;
+        }
+
+        s2_pmf = new Float64Array(cap + 1);
+        for (const [n_mask, tp] of init_children) {
+          const src = pmf_retry[n_mask];
+          for (let m = c_mod_0; m <= cap; m++) {
+            const v = src[m - c_mod_0];
+            if (v > 0.0) s2_pmf[m] += tp * v;
+          }
+        }
+      }
+
+      return {
+        n_unmet,
+        expected_rolls: exp_r,
+        expected_modules_rolls: exp_m,
+        extra_keys_rolls: exp_extra_k,
+        next_hit_rolls,
+        next_hit_modules: next_hit_mods,
+        next_hit_p50_modules: next_hit_p50_mods,
+        next_hit_p90_modules: next_hit_p90_mods,
+        next_hit_p95_modules: next_hit_p95_mods,
+        pmf: s2_pmf
+      };
+    }
+
+    _compute_stage2_markov(gear, fixed_locks, compute_pmf = true, max_cost = null) {
       const fixedSet = fixed_locks instanceof Set ? fixed_locks : new Set(fixed_locks || []);
-      const unmet_info = [];
+      const unmet_specs = [];
 
       gear.lines.forEach((line, idx) => {
         if (fixedSet.has(idx)) return;
@@ -1147,114 +1588,152 @@
         if (line.tier < min_t) {
           const cond_init = get_conditional_tier_probs(line.tier);
           const p_init = Math.max(0.01, Math.min(1.0, cond_init.slice(min_t - 1).reduce((a, b) => a + b, 0)));
-          const fail_weights = [];
-          for (let t = 1; t < min_t; t++) fail_weights.push(TIER_WEIGHTS[t - 1]);
-          const sum_fw = fail_weights.reduce((a, b) => a + b, 0);
-          let p_retry = p_init;
-          if (sum_fw > 0) {
-            p_retry = 0.0;
-            for (let ti = 0; ti < fail_weights.length; ti++) {
-              const c_probs = get_conditional_tier_probs(ti + 1);
-              p_retry += (fail_weights[ti] / sum_fw) * c_probs.slice(min_t - 1).reduce((a, b) => a + b, 0);
-            }
-            p_retry = Math.max(0.01, Math.min(1.0, p_retry));
-          }
-          unmet_info.push([idx, p_init, p_retry]);
+          const p_retry = this._average_retry_prob_for_tier(min_t);
+          unmet_specs.push([p_init, p_retry]);
         }
       });
 
-      const n_unmet = unmet_info.length;
-      if (n_unmet === 0) {
-        return { expected_rolls: 0.0, expected_modules_rolls: 0.0, extra_keys_rolls: 0.0 };
-      }
-
       const base_locks = Math.min(2, fixedSet.size);
-      const _extra_lock_key_cost = (num_l) => {
-        if (this.lock_mode === "module" || num_l <= base_locks) return 0.0;
-        let cost = 0.0;
-        for (let lk_pos = base_locks + 1; lk_pos <= Math.min(2, num_l); lk_pos++) {
-          cost += CUSTOM_LOCK_KEY_COST[lk_pos];
-        }
-        return cost;
-      };
+      return this._solve_stage2_from_unmet_specs(unmet_specs, base_locks, compute_pmf, max_cost);
+    }
 
-      const v_retry_rolls = { 0: 0.0 };
-      const v_retry_mods = { 0: 0.0 };
-      const v_retry_extra_keys = { 0: 0.0 };
+    _compute_post_stage1_stage2_mixture(gear, lock_indices, compute_pmf = false, max_cost = null) {
+      const lockSet = lock_indices instanceof Set ? lock_indices : new Set(lock_indices || []);
+      const locked_attrs = new Set();
+      for (const i of lockSet) {
+        if (gear.lines[i] && gear.lines[i].attribute) locked_attrs.add(gear.lines[i].attribute);
+      }
+      const needed_primary = this.target_keys.filter(k => !locked_attrs.has(k));
 
-      for (let mask = 1; mask < (1 << n_unmet); mask++) {
-        const bits = [];
-        for (let i = 0; i < n_unmet; i++) {
-          if (mask & (1 << i)) bits.push(i);
-        }
-        const cur_locks = Math.min(2, base_locks + (n_unmet - bits.length));
-        const c_mod = REROLL_MODULE_COST[cur_locks] || 1;
-        const c_extra_key = _extra_lock_key_cost(cur_locks);
+      let fixed_met_locks = 0;
+      let fixed_perm_met = 0;
+      let locked_sec_count = 0;
+      const certain_unmet_specs = [];
+      let uncertain_items = [];
 
-        let p_stay = 1.0;
-        let sum_child_r = 0.0;
-        let sum_child_m = 0.0;
-        let sum_child_k = 0.0;
-
-        const k_len = bits.length;
-        for (let h_mask = 0; h_mask < (1 << k_len); h_mask++) {
-          let trans_p = 1.0;
-          let next_mask = mask;
-          for (let bi = 0; bi < k_len; bi++) {
-            const p_s = unmet_info[bits[bi]][2];
-            if (h_mask & (1 << bi)) {
-              trans_p *= p_s;
-              next_mask &= ~(1 << bits[bi]);
-            } else {
-              trans_p *= (1.0 - p_s);
+      for (const i of lockSet) {
+        const line = gear.lines[i];
+        const attr = line ? line.attribute : null;
+        if (!attr) continue;
+        const is_perm = line.lock_type === "module";
+        if (attr in this.target_attrs) {
+          const min_t = this.target_attrs[attr];
+          const needs_lk = is_perm || !this.floor_safe_attrs.has(attr) || line.tier >= 12;
+          if (line.tier >= min_t) {
+            if (needs_lk) {
+              fixed_met_locks += 1;
+              if (is_perm) fixed_perm_met += 1;
             }
-          }
-          if (next_mask === mask) {
-            p_stay = trans_p;
           } else {
-            sum_child_r += trans_p * v_retry_rolls[next_mask];
-            sum_child_m += trans_p * v_retry_mods[next_mask];
-            sum_child_k += trans_p * v_retry_extra_keys[next_mask];
+            const cond_init = get_conditional_tier_probs(line.tier);
+            const p_init = Math.max(0.01, Math.min(1.0, cond_init.slice(min_t - 1).reduce((a, b) => a + b, 0)));
+            const p_retry = this._average_retry_prob_for_tier(min_t);
+            certain_unmet_specs.push([p_init, p_retry]);
+          }
+        } else if (this.secondary_needed > 0 && this.secondary_pool.includes(attr)) {
+          locked_sec_count += 1;
+          const sec_t = this.secondary_min_tier;
+          const needs_lk = is_perm || sec_t > 1 || line.tier >= 12;
+          if (line.tier >= sec_t) {
+            if (needs_lk) {
+              fixed_met_locks += 1;
+              if (is_perm) fixed_perm_met += 1;
+            }
+          } else {
+            const cond_init = get_conditional_tier_probs(line.tier);
+            const p_init = Math.max(0.01, Math.min(1.0, cond_init.slice(sec_t - 1).reduce((a, b) => a + b, 0)));
+            const p_retry = this._average_retry_prob_for_tier(sec_t);
+            certain_unmet_specs.push([p_init, p_retry]);
           }
         }
-
-        const denom = Math.max(1e-6, 1.0 - p_stay);
-        v_retry_rolls[mask] = (1.0 + sum_child_r) / denom;
-        v_retry_mods[mask] = (c_mod + sum_child_m) / denom;
-        v_retry_extra_keys[mask] = (c_extra_key + sum_child_k) / denom;
       }
 
-      const full_mask = (1 << n_unmet) - 1;
-      const c_mod_0 = REROLL_MODULE_COST[base_locks] || 1;
-      const c_extra_key_0 = _extra_lock_key_cost(base_locks);
+      for (const attr of needed_primary) {
+        const min_t = this.target_attrs[attr];
+        const needs_lk = !this.floor_safe_attrs.has(attr) || min_t >= 12;
+        if (min_t <= 1) {
+          if (needs_lk) fixed_met_locks += 1;
+        } else {
+          const p_ok = TIER_WEIGHTS.slice(min_t - 1).reduce((a, b) => a + b, 0);
+          const fail_prob = Math.max(0.0, Math.min(1.0, 1.0 - p_ok));
+          const p_retry = this._average_retry_prob_for_tier(min_t);
+          uncertain_items.push([fail_prob, p_retry, p_retry, needs_lk]);
+        }
+      }
 
-      let exp_r = 1.0;
-      let exp_m = c_mod_0;
-      let exp_extra_k = c_extra_key_0;
+      const rem_sec = Math.max(0, this.secondary_needed - locked_sec_count);
+      for (let s = 0; s < rem_sec; s++) {
+        const sec_t = this.secondary_min_tier;
+        if (sec_t > 1) {
+          const p_ok = TIER_WEIGHTS.slice(sec_t - 1).reduce((a, b) => a + b, 0);
+          const fail_prob = Math.max(0.0, Math.min(1.0, 1.0 - p_ok));
+          const p_retry = this._average_retry_prob_for_tier(sec_t);
+          uncertain_items.push([fail_prob, p_retry, p_retry, true]);
+        }
+      }
 
-      for (let h_mask = 0; h_mask < (1 << n_unmet); h_mask++) {
-        let trans_p = 1.0;
-        let next_mask = full_mask;
-        for (let bi = 0; bi < n_unmet; bi++) {
-          const p_init = unmet_info[bi][1];
-          if (h_mask & (1 << bi)) {
-            trans_p *= p_init;
-            next_mask &= ~(1 << bi);
+      if (uncertain_items.length > 3) uncertain_items = uncertain_items.slice(0, 3);
+      const n_unc = uncertain_items.length;
+      const cap = (compute_pmf && max_cost !== null && max_cost !== undefined) ? parseInt(max_cost, 10) : 0;
+      const mix_pmf = compute_pmf ? new Float64Array(cap + 1) : [];
+      let exp_s2_rolls = 0.0;
+      let exp_s2_mods = 0.0;
+      let exp_s2_keys = 0.0;
+
+      for (let u_mask = 0; u_mask < (1 << n_unc); u_mask++) {
+        let prob_u = 1.0;
+        const unmet_specs_u = certain_unmet_specs.slice();
+        let met_locks_u = fixed_met_locks;
+        for (let bi = 0; bi < n_unc; bi++) {
+          const [fp, p_i, p_r, needs_lk] = uncertain_items[bi];
+          if (u_mask & (1 << bi)) {
+            prob_u *= fp;
+            unmet_specs_u.push([p_i, p_r]);
           } else {
-            trans_p *= (1.0 - p_init);
+            prob_u *= (1.0 - fp);
+            if (needs_lk) met_locks_u += 1;
           }
         }
-        if (next_mask > 0) {
-          exp_r += trans_p * v_retry_rolls[next_mask];
-          exp_m += trans_p * v_retry_mods[next_mask];
-          exp_extra_k += trans_p * v_retry_extra_keys[next_mask];
+        if (prob_u <= 1e-12) continue;
+
+        const base_locks_u = Math.min(2, met_locks_u);
+        const res_u = this._solve_stage2_from_unmet_specs(
+          unmet_specs_u,
+          base_locks_u,
+          compute_pmf,
+          compute_pmf ? cap : null
+        );
+        exp_s2_rolls += prob_u * res_u.expected_rolls;
+        exp_s2_mods += prob_u * res_u.expected_modules_rolls;
+
+        let keys_u = 0.0;
+        if (this.lock_mode !== "module" && res_u.expected_rolls > 0.0) {
+          let base_k_cost = 0.0;
+          for (let pos = fixed_perm_met + 1; pos <= base_locks_u; pos++) {
+            base_k_cost += CUSTOM_LOCK_KEY_COST[pos] || 0;
+          }
+          if (this.lock_mode === "key" || res_u.expected_rolls <= 3.0) {
+            keys_u = base_k_cost * res_u.expected_rolls + res_u.extra_keys_rolls;
+          } else {
+            keys_u = res_u.extra_keys_rolls;
+          }
+        }
+        exp_s2_keys += prob_u * keys_u;
+
+        if (compute_pmf) {
+          const pmf_u = res_u.pmf;
+          for (let m = 0; m <= cap; m++) {
+            const v = pmf_u[m];
+            if (v > 0.0) mix_pmf[m] += prob_u * v;
+          }
         }
       }
 
       return {
-        expected_rolls: exp_r,
-        expected_modules_rolls: exp_m,
-        extra_keys_rolls: exp_extra_k
+        expected_rolls: exp_s2_rolls,
+        expected_modules: exp_s2_mods,
+        expected_keys: exp_s2_keys,
+        pmf: mix_pmf
       };
     }
 
@@ -1409,6 +1888,61 @@
       return resolved;
     }
 
+    _empty_cost_budget(status = "satisfied") {
+      return {
+        status,
+        short_term: {
+          kind: "satisfied",
+          label: "已达标",
+          expected_modules: 0.0,
+          p50_modules: 0,
+          p90_modules: 0,
+          p95_modules: 0,
+          expected_keys: 0,
+          distribution: null
+        },
+        graduation: {
+          label: "已毕业",
+          expected_modules: 0.0,
+          p50_modules: 0,
+          p90_modules: 0,
+          p95_modules: 0,
+          expected_keys: 0,
+          same_as_short_term: true,
+          distribution: null
+        },
+        next_step: {
+          expected_modules: 0.0,
+          p90_modules: 0
+        },
+        meta: {
+          stage1_modules: 0.0,
+          stage2_modules: 0.0,
+          cost_per_roll: 1,
+          key_cost_per_roll: 0,
+          perm_fee: 0
+        }
+      };
+    }
+
+    _satisfied_cost_result() {
+      return {
+        stage1_modules: 0.0, stage1_keys: 0,
+        stage2_modules: 0.0, stage2_keys: 0,
+        expected_modules: 0.0, expected_keys: 0,
+        formula_modules: "0.0 + 0.0 = 0.0",
+        formula_keys: "0 + 0 = 0",
+        next_milestone_modules: 0.0,
+        key_cost_per_roll: 0,
+        perm_module_lock_cost: 0,
+        lock_details: {},
+        cost_budget: this._empty_cost_budget("satisfied"),
+        exact_cdf_prob: 1.0,
+        _grad_pmf: [1.0],
+        _grad_shift: 0
+      };
+    }
+
     evaluate_lock_candidate_cost(gear, lock_indices, action_type, resolved_locks = null) {
       const lockSet = lock_indices instanceof Set ? lock_indices : new Set(lock_indices || []);
       const num_locks = lockSet.size;
@@ -1424,34 +1958,14 @@
       });
 
       if (this.is_target_satisfied(gear)) {
-        return {
-          stage1_modules: 0.0, stage1_keys: 0,
-          stage2_modules: 0.0, stage2_keys: 0,
-          expected_modules: 0.0, expected_keys: 0,
-          formula_modules: "0.0 + 0.0 = 0.0",
-          formula_keys: "0 + 0 = 0",
-          next_milestone_modules: 0.0,
-          key_cost_per_roll: 0,
-          perm_module_lock_cost: 0,
-          lock_details: {}
-        };
+        return this._satisfied_cost_result();
       }
 
       if (action_type === "reset_attributes") {
-        const s2_data = this._compute_stage2_markov(gear, lockSet);
+        const s2_data = this._compute_stage2_markov(gear, lockSet, true);
         const s2_rolls = s2_data.expected_rolls;
         if (s2_rolls <= 0) {
-          return {
-            stage1_modules: 0.0, stage1_keys: 0,
-            stage2_modules: 0.0, stage2_keys: 0,
-            expected_modules: 0.0, expected_keys: 0,
-            formula_modules: "0.0 + 0.0 = 0.0",
-            formula_keys: "0 + 0 = 0",
-            next_milestone_modules: 0.0,
-            key_cost_per_roll: 0,
-            perm_module_lock_cost: 0,
-            lock_details: {}
-          };
+          return this._satisfied_cost_result();
         }
 
         const lock_map = resolved_locks || this.resolve_slot_lock_types(gear, ordered_locks, "reset_attributes", 0.0, s2_rolls);
@@ -1465,6 +1979,69 @@
         const z_mod = Number((x_mod + y_mod).toFixed(1));
         const z_key = x_key + y_key;
 
+        const grad_pmf = s2_data.pmf;
+        const shift = Math.round(perm_fee);
+        const grad_p50 = pmf_quantile(grad_pmf, 0.50, shift, module_cost_per_roll);
+        const grad_p90 = Math.max(grad_p50, pmf_quantile(grad_pmf, 0.90, shift, module_cost_per_roll));
+        const grad_p95 = Math.max(grad_p90, pmf_quantile(grad_pmf, 0.95, shift, module_cost_per_roll));
+
+        let st_exp_mods, st_p50, st_p90, st_p95, st_exp_keys, same_as_short;
+        if (s2_data.n_unmet <= 1) {
+          st_exp_mods = y_mod;
+          st_p50 = grad_p50;
+          st_p90 = grad_p90;
+          st_p95 = grad_p95;
+          st_exp_keys = y_key;
+          same_as_short = true;
+        } else {
+          st_exp_mods = Number((perm_fee + s2_data.next_hit_modules).toFixed(1));
+          st_p50 = Math.min(grad_p50, shift + Math.round(s2_data.next_hit_p50_modules));
+          st_p90 = Math.min(grad_p90, Math.max(st_p50, shift + Math.round(s2_data.next_hit_p90_modules)));
+          st_p95 = Math.min(grad_p95, Math.max(st_p90, shift + Math.round(s2_data.next_hit_p95_modules)));
+          st_exp_keys = Math.round(s2_data.next_hit_rolls * key_per_roll_0);
+          same_as_short = false;
+        }
+
+        const grad_dist = summarize_pmf_distribution(grad_pmf, shift, z_mod, 32, this.inventory_modules);
+
+        const cost_budget = {
+          status: "stage2",
+          short_term: {
+            kind: "next_tier_hit",
+            label: "下1条达标",
+            expected_modules: st_exp_mods,
+            p50_modules: st_p50,
+            p90_modules: st_p90,
+            p95_modules: st_p95,
+            expected_keys: st_exp_keys,
+            distribution: same_as_short ? grad_dist : null
+          },
+          graduation: {
+            label: "本件毕业",
+            expected_modules: z_mod,
+            p50_modules: grad_p50,
+            p90_modules: grad_p90,
+            p95_modules: grad_p95,
+            expected_keys: z_key,
+            same_as_short_term: same_as_short,
+            distribution: grad_dist
+          },
+          next_step: {
+            expected_modules: st_exp_mods,
+            p90_modules: st_p90
+          },
+          meta: {
+            stage1_modules: x_mod,
+            stage2_modules: y_mod,
+            cost_per_roll: module_cost_per_roll,
+            key_cost_per_roll: key_per_roll_0,
+            perm_fee
+          }
+        };
+        const exact_cdf = (this.inventory_modules !== null && this.inventory_modules !== undefined)
+          ? pmf_cdf_at(grad_pmf, this.inventory_modules, shift)
+          : 1.0;
+
         return {
           stage1_modules: x_mod, stage1_keys: x_key,
           stage2_modules: y_mod, stage2_keys: y_key,
@@ -1474,7 +2051,11 @@
           next_milestone_modules: y_mod,
           key_cost_per_roll: key_per_roll_0,
           perm_module_lock_cost: perm_fee,
-          lock_details: lock_map
+          lock_details: lock_map,
+          cost_budget,
+          exact_cdf_prob: exact_cdf,
+          _grad_pmf: grad_pmf,
+          _grad_shift: shift
         };
       }
 
@@ -1485,49 +2066,28 @@
       const needed_primary = new Set(this.target_keys.filter(a => !locked_attrs.has(a)));
       const unlocked_slots = [0, 1, 2].filter(i => !lockSet.has(i));
 
-      const s1_dp = this._compute_stage1_dp(gear, lockSet);
-      const stage1_rolls = s1_dp.expected_rolls;
+      const s1_graph = this._solve_stage1_dp_graph(gear, lockSet);
+      const stage1_rolls = s1_graph.expected_rolls;
 
-      const target_count = this.target_keys.length + this.secondary_needed;
-      const stage2_locks = Math.min(2, Math.max(0, target_count - 1));
-      const s2_mod_cost = REROLL_MODULE_COST[stage2_locks] || 2;
-      let s2_key_cost = 0;
-      if (this.lock_mode === "key") {
-        if (stage2_locks === 1) s2_key_cost = CUSTOM_LOCK_KEY_COST[1];
-        else if (stage2_locks >= 2) s2_key_cost = CUSTOM_LOCK_KEY_COST[1] + CUSTOM_LOCK_KEY_COST[2];
-      }
-
-      const substandard_locked_attrs = [];
-      for (const i of lockSet) {
-        const line = gear.lines[i];
-        if (line && line.attribute && line.attribute in this.target_attrs && line.tier < this.target_attrs[line.attribute]) {
-          substandard_locked_attrs.push(line.attribute);
-        }
-      }
-
-      let stage2_reset_modules = 0.0;
-      let stage2_reset_keys = 0.0;
-      let total_s2_rolls = 0.0;
-
-      for (const attr of [...needed_primary, ...substandard_locked_attrs]) {
-        const min_t = this.target_attrs[attr];
-        if (min_t > 1) {
-          const p_tier_ok = TIER_WEIGHTS.slice(min_t - 1).reduce((a, b) => a + b, 0);
-          const prob_needs_reset = needed_primary.has(attr) ? (1.0 - p_tier_ok) : 1.0;
-          const cond_p = Math.max(0.02, Math.min(1.0, p_tier_ok / 0.90));
-          const exp_resets = prob_needs_reset * (1.0 / cond_p);
-          total_s2_rolls += exp_resets;
-          stage2_reset_modules += exp_resets * s2_mod_cost;
-          stage2_reset_keys += exp_resets * s2_key_cost;
-        }
-      }
+      const s2_mix_meta = this._compute_post_stage1_stage2_mixture(gear, lockSet, false);
+      const total_s2_rolls = s2_mix_meta.expected_rolls;
+      const stage2_reset_modules = s2_mix_meta.expected_modules;
+      const stage2_reset_keys = s2_mix_meta.expected_keys;
 
       const lock_map = resolved_locks || this.resolve_slot_lock_types(gear, ordered_locks, "change_effects", stage1_rolls, total_s2_rolls);
       const perm_fee = Object.values(lock_map).reduce((s, info) => s + info.perm_module_fee, 0);
       const key_per_roll_0 = Object.values(lock_map).reduce((s, info) => s + info.key_per_roll, 0);
 
-      const x_mod_raw = perm_fee + s1_dp.roll_modules_total;
-      const x_key_raw = (stage1_rolls * key_per_roll_0) + s1_dp.roll_keys_extra;
+      const x_mod_raw = perm_fee + s1_graph.roll_modules_total;
+      const x_key_raw = (stage1_rolls * key_per_roll_0) + s1_graph.roll_keys_extra;
+
+      const exp_total_roll_mods = s1_graph.roll_modules_total + stage2_reset_modules;
+      const cap = Math.min(3000, Math.max(240, Math.ceil(3.6 * exp_total_roll_mods + 80)));
+      const s2_mix_full = this._compute_post_stage1_stage2_mixture(gear, lockSet, true, cap);
+      const delta_term = new Float64Array(cap + 1);
+      delta_term[0] = 1.0;
+      const s1_pmf = this._eval_stage1_pmf(s1_graph, delta_term, cap);
+      const grad_pmf = this._eval_stage1_pmf(s1_graph, s2_mix_full.pmf, cap);
 
       let roi_slots;
       if (num_locks === 0 && this.strategy_mode === "ceiling") {
@@ -1552,6 +2112,60 @@
       const z_mod = Number((x_mod + y_mod).toFixed(1));
       const z_key = x_key + y_key;
 
+      const shift = Math.round(perm_fee);
+      const s1_p50 = pmf_quantile(s1_pmf, 0.50, shift, module_cost_per_roll);
+      const s1_p90 = Math.max(s1_p50, pmf_quantile(s1_pmf, 0.90, shift, module_cost_per_roll));
+      const s1_p95 = Math.max(s1_p90, pmf_quantile(s1_pmf, 0.95, shift, module_cost_per_roll));
+
+      const grad_p50 = Math.max(s1_p50, pmf_quantile(grad_pmf, 0.50, shift, module_cost_per_roll));
+      const grad_p90 = Math.max(s1_p90, grad_p50, pmf_quantile(grad_pmf, 0.90, shift, module_cost_per_roll));
+      const grad_p95 = Math.max(s1_p95, grad_p90, pmf_quantile(grad_pmf, 0.95, shift, module_cost_per_roll));
+
+      const next_step_p_adv = Math.max(1e-6, Math.min(1.0, s1_graph.first_step_hit_prob));
+      const next_step_exp_mods = Number((perm_fee + (1.0 / next_step_p_adv) * module_cost_per_roll).toFixed(1));
+      const next_step_p90 = shift + geometric_quantile_rolls(next_step_p_adv, next_step_p_adv, 0.90) * module_cost_per_roll;
+
+      const st_dist = summarize_pmf_distribution(s1_pmf, shift, x_mod, 32, this.inventory_modules);
+      const grad_dist = summarize_pmf_distribution(grad_pmf, shift, z_mod, 32, this.inventory_modules);
+
+      const cost_budget = {
+        status: "stage1",
+        short_term: {
+          kind: "stage1_complete",
+          label: "词条成型",
+          expected_modules: x_mod,
+          p50_modules: s1_p50,
+          p90_modules: s1_p90,
+          p95_modules: s1_p95,
+          expected_keys: x_key,
+          distribution: st_dist
+        },
+        graduation: {
+          label: "本件毕业",
+          expected_modules: z_mod,
+          p50_modules: grad_p50,
+          p90_modules: grad_p90,
+          p95_modules: grad_p95,
+          expected_keys: z_key,
+          same_as_short_term: (y_mod <= 0.0 && z_mod === x_mod),
+          distribution: grad_dist
+        },
+        next_step: {
+          expected_modules: next_step_exp_mods,
+          p90_modules: next_step_p90
+        },
+        meta: {
+          stage1_modules: x_mod,
+          stage2_modules: y_mod,
+          cost_per_roll: module_cost_per_roll,
+          key_cost_per_roll: key_per_roll_0,
+          perm_fee
+        }
+      };
+      const exact_cdf = (this.inventory_modules !== null && this.inventory_modules !== undefined)
+        ? pmf_cdf_at(grad_pmf, this.inventory_modules, shift)
+        : 1.0;
+
       return {
         stage1_modules: x_mod, stage1_keys: x_key,
         stage2_modules: y_mod, stage2_keys: y_key,
@@ -1561,7 +2175,11 @@
         next_milestone_modules: Number(next_milestone_mods.toFixed(1)),
         key_cost_per_roll: key_per_roll_0,
         perm_module_lock_cost: perm_fee,
-        lock_details: lock_map
+        lock_details: lock_map,
+        cost_budget,
+        exact_cdf_prob: exact_cdf,
+        _grad_pmf: grad_pmf,
+        _grad_shift: shift
       };
     }
 
@@ -1582,6 +2200,8 @@
           cost_per_roll: 0,
           key_cost_per_roll: 0,
           perm_module_lock_cost: 0,
+          cost_budget: this._empty_cost_budget("satisfied"),
+          exact_cdf_prob: 1.0,
           rationale: "该部位已达成目标要求，无需继续洗练。"
         };
       }
@@ -1614,7 +2234,11 @@
         lock_details,
         cost_per_roll: REROLL_MODULE_COST[Math.min(locks_set.size, 2)] || 1,
         key_cost_per_roll: cost_data.key_cost_per_roll,
-        perm_module_lock_cost: cost_data.perm_module_lock_cost
+        perm_module_lock_cost: cost_data.perm_module_lock_cost,
+        cost_budget: cost_data.cost_budget,
+        exact_cdf_prob: cost_data.exact_cdf_prob,
+        _grad_pmf: cost_data._grad_pmf,
+        _grad_shift: cost_data._grad_shift || 0
       };
     }
   }
@@ -1676,9 +2300,10 @@
       const rawCounts = {};
       let totalReq = 0;
       for (const [k, v] of Object.entries(targets || {})) {
-        if (v > 0) {
-          rawCounts[k] = v;
-          totalReq += v;
+        const cntNum = parseInt(v, 10) || 0;
+        if (cntNum > 0) {
+          rawCounts[k] = cntNum;
+          totalReq += cntNum;
         }
       }
 
@@ -1697,7 +2322,12 @@
         this.target_counts = rawCounts;
       }
 
-      this.min_tiers = minT ? Object.assign({}, minT) : {};
+      this.min_tiers = {};
+      if (minT && typeof minT === "object") {
+        for (const [k, v] of Object.entries(minT)) {
+          this.min_tiers[k] = Math.max(1, Math.min(15, parseInt(v, 10) || 11));
+        }
+      }
       for (const k of Object.keys(this.target_counts)) {
         if (!(k in this.min_tiers)) this.min_tiers[k] = 11;
       }
@@ -2299,6 +2929,75 @@
       return { total_score: Number(total_ceiling_score.toFixed(1)), pieces: analysis };
     }
 
+    _compute_speed_endgame_warning(is_all_satisfied = false) {
+      const total_lines = Object.values(this.target_counts).reduce((a, b) => a + (Number(b) || 0), 0);
+      let avg_tier = 0.0;
+      if (total_lines > 0) {
+        let weighted_sum = 0;
+        for (const [attr, cnt] of Object.entries(this.target_counts)) {
+          const cNum = Number(cnt) || 0;
+          const tNum = Number(this.min_tiers[attr] || 11) || 11;
+          weighted_sum += cNum * tNum;
+        }
+        avg_tier = Number((weighted_sum / total_lines).toFixed(2));
+      }
+      const active = (
+        this.strategy_mode === "speed" &&
+        total_lines >= 8 &&
+        avg_tier >= 10.0 &&
+        !is_all_satisfied
+      );
+      const reason = active
+        ? `当前目标共 ${total_lines} 条主词条、均阶 T${avg_tier.toFixed(1)}（≥8条且≥T10 属高配终局目标）。【🚀 速成达标】虽可更快凑数，但可能锁住低上限的 1 槽白字或次优后槽，不利于后期提阶毕业；建议切换为【👑 极限上限】。`
+        : "";
+      return {
+        active,
+        total_primary_lines: total_lines,
+        avg_target_tier: avg_tier,
+        reason
+      };
+    }
+
+    _default_piece_budget(status = "no_targets") {
+      const is_sat = status === "satisfied";
+      const st_label = is_sat ? "已达标" : "无待洗目标";
+      const gr_label = is_sat ? "已毕业" : "无待洗目标";
+      return {
+        status,
+        short_term: {
+          kind: is_sat ? "satisfied" : "none",
+          label: st_label,
+          expected_modules: 0.0,
+          p50_modules: 0,
+          p90_modules: 0,
+          p95_modules: 0,
+          expected_keys: 0,
+          distribution: null
+        },
+        graduation: {
+          label: gr_label,
+          expected_modules: 0.0,
+          p50_modules: 0,
+          p90_modules: 0,
+          p95_modules: 0,
+          expected_keys: 0,
+          same_as_short_term: true,
+          distribution: null
+        },
+        next_step: {
+          expected_modules: 0.0,
+          p90_modules: 0
+        },
+        meta: {
+          stage1_modules: 0.0,
+          stage2_modules: 0.0,
+          cost_per_roll: 1,
+          key_cost_per_roll: 0,
+          perm_fee: 0
+        }
+      };
+    }
+
     compute_next_best_action() {
       const global_stats = this.get_global_stats();
       const piece_potentials = this.compute_piece_potentials(global_stats);
@@ -2318,6 +3017,13 @@
           recommended_targets: [],
           piece_targets_details: { head: [], torso: [], arms: [], legs: [] },
           piece_potentials,
+          piece_cost_budgets: {
+            head: this._default_piece_budget("no_targets"),
+            torso: this._default_piece_budget("no_targets"),
+            arms: this._default_piece_budget("no_targets"),
+            legs: this._default_piece_budget("no_targets")
+          },
+          speed_endgame_warning: this._compute_speed_endgame_warning(false),
           cost_per_roll: 0,
           key_cost_per_roll: 0,
           perm_module_lock_cost: 0,
@@ -2327,6 +3033,12 @@
           stage2_keys: 0,
           expected_modules: 0.0,
           expected_keys: 0,
+          short_term_modules: 0.0,
+          short_term_p90_modules: 0,
+          short_term_p95_modules: 0,
+          graduation_p90_modules: 0,
+          graduation_p95_modules: 0,
+          piece_exact_cdf_prob: 1.0,
           total_remaining_modules: 0.0,
           total_remaining_keys: 0,
           formula_modules: "0.0 + 0.0 = 0.0",
@@ -2355,6 +3067,13 @@
           recommended_targets: [],
           piece_targets_details: { head: [], torso: [], arms: [], legs: [] },
           piece_potentials,
+          piece_cost_budgets: {
+            head: this._default_piece_budget("satisfied"),
+            torso: this._default_piece_budget("satisfied"),
+            arms: this._default_piece_budget("satisfied"),
+            legs: this._default_piece_budget("satisfied")
+          },
+          speed_endgame_warning: this._compute_speed_endgame_warning(true),
           cost_per_roll: 0,
           key_cost_per_roll: 0,
           perm_module_lock_cost: 0,
@@ -2364,6 +3083,12 @@
           stage2_keys: 0,
           expected_modules: 0.0,
           expected_keys: 0,
+          short_term_modules: 0.0,
+          short_term_p90_modules: 0,
+          short_term_p95_modules: 0,
+          graduation_p90_modules: 0,
+          graduation_p95_modules: 0,
+          piece_exact_cdf_prob: 1.0,
           total_remaining_modules: 0.0,
           total_remaining_keys: 0,
           formula_modules: "0.0 + 0.0 = 0.0",
@@ -2385,6 +3110,7 @@
       const sec_pool = this.is_secondary_enabled ? this.secondary_attrs : [];
 
       const pieces_analysis = {};
+      const piece_cost_budgets = {};
       let total_rem_mods = 0.0;
       let total_rem_keys = 0;
 
@@ -2447,6 +3173,17 @@
         if (needed_gain > 0 && plan.recommended_action !== "none") {
           total_rem_mods += plan.expected_modules;
           total_rem_keys += plan.expected_keys;
+        }
+
+        delete plan._grad_pmf;
+        delete plan._grad_shift;
+
+        if (target_sat === 0) {
+          piece_cost_budgets[p] = this._default_piece_budget("no_targets");
+        } else if (plan.is_satisfied || (needed_gain === 0 && plan.recommended_action === "none")) {
+          piece_cost_budgets[p] = this._default_piece_budget("satisfied");
+        } else {
+          piece_cost_budgets[p] = plan.cost_budget || this._default_piece_budget("satisfied");
         }
 
         pieces_analysis[p] = {
@@ -2682,13 +3419,25 @@
         }
       }
 
+      const best_budget = piece_cost_budgets[best_p] || this._default_piece_budget("satisfied");
+      const grad_p90 = best_budget.graduation.p90_modules;
+      const grad_p95 = best_budget.graduation.p95_modules;
+      const short_mods = best_budget.short_term.expected_modules;
+      const short_p90 = best_budget.short_term.p90_modules;
+      const short_p95 = best_budget.short_term.p95_modules;
+      const speed_warning = this._compute_speed_endgame_warning(false);
+
+      if (speed_warning.active) {
+        rationale_lines.push(`⚠️ **后期路线风险提醒**：${speed_warning.reason}`);
+      }
+
       if (best_plan.expected_keys > 0) {
         rationale_lines.push(
-          `📊 **花费拆解**：洗词条阶段 **~${best_plan.stage1_modules} 颗石头** (${best_plan.stage1_keys} 把钥匙) + 单独洗数值阶段 **~${best_plan.stage2_modules} 颗石头** (${best_plan.stage2_keys} 把钥匙) = 总计 **~${best_plan.expected_modules} 颗石头** (${best_plan.expected_keys} 把钥匙)。`
+          `📊 **花费拆解**：洗词条阶段 **~${best_plan.stage1_modules} 颗石头** (${best_plan.stage1_keys} 把钥匙) + 单独洗数值阶段 **~${best_plan.stage2_modules} 颗石头** (${best_plan.stage2_keys} 把钥匙) = 总计 **~${best_plan.expected_modules} 颗石头** (${best_plan.expected_keys} 把钥匙)（90% 概率 ≤${grad_p90} 石 / 95% ≤${grad_p95} 石）。`
         );
       } else {
         rationale_lines.push(
-          `📊 **花费拆解**：洗词条阶段 **~${best_plan.stage1_modules} 颗石头** + 单独洗数值阶段 **~${best_plan.stage2_modules} 颗石头** = 总计 **~${best_plan.expected_modules} 颗石头**。`
+          `📊 **花费拆解**：洗词条阶段 **~${best_plan.stage1_modules} 颗石头** + 单独洗数值阶段 **~${best_plan.stage2_modules} 颗石头** = 总计 **~${best_plan.expected_modules} 颗石头**（90% 概率 ≤${grad_p90} 石 / 95% ≤${grad_p95} 石）。`
         );
       }
 
@@ -2707,6 +3456,8 @@
         recommended_targets: best_analysis.target_details,
         piece_targets_details: target_details_map,
         piece_potentials,
+        piece_cost_budgets,
+        speed_endgame_warning: speed_warning,
         cost_per_roll,
         key_cost_per_roll,
         perm_module_lock_cost: module_perm_fee,
@@ -2716,6 +3467,12 @@
         stage2_keys: best_plan.stage2_keys,
         expected_modules: best_plan.expected_modules,
         expected_keys: best_plan.expected_keys,
+        short_term_modules: short_mods,
+        short_term_p90_modules: short_p90,
+        short_term_p95_modules: short_p95,
+        graduation_p90_modules: grad_p90,
+        graduation_p95_modules: grad_p95,
+        piece_exact_cdf_prob: best_plan.exact_cdf_prob !== undefined ? best_plan.exact_cdf_prob : 1.0,
         total_remaining_modules: Number(total_rem_mods.toFixed(1)),
         total_remaining_keys: Math.round(total_rem_keys),
         formula_modules: best_plan.formula_modules,
@@ -3287,6 +4044,10 @@
     compute_slot_potential_score,
     compute_effective_exchange_rate,
     compute_erlang_cdf,
+    geometric_quantile_rolls,
+    pmf_quantile,
+    pmf_cdf_at,
+    summarize_pmf_distribution,
     get_template_by_id,
 
     LineState,

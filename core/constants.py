@@ -375,3 +375,193 @@ def compute_erlang_cdf(available: float, expected_mean: float, steps_shape: floa
     cdf = 1.0 - math.exp(-x) * tail_sum
     return round(max(0.01, min(0.999, cdf)), 4)
 
+
+def geometric_quantile_rolls(p_init: float, p_retry: Optional[float] = None, q: float = 0.90) -> int:
+    """
+    Exact quantile (number of rolls) for a 1st-step-heterogeneous geometric distribution:
+    P(N = 1) = p_init, P(N = k) = (1 - p_init) * (1 - p_retry)^(k-2) * p_retry for k >= 2.
+    """
+    p0 = max(1e-6, min(1.0, float(p_init)))
+    pr = p0 if p_retry is None else max(1e-6, min(1.0, float(p_retry)))
+    target_q = max(0.0, min(0.999999, float(q)))
+    if target_q <= 0.0:
+        return 1
+    if p0 >= target_q - 1e-12:
+        return 1
+    if pr >= 1.0 - 1e-12:
+        return 2
+    rem_ratio = (1.0 - target_q) / max(1e-12, 1.0 - p0)
+    extra_rolls = math.ceil(math.log(rem_ratio) / math.log(1.0 - pr))
+    return 1 + max(1, int(extra_rolls))
+
+
+def pmf_quantile(
+    pmf: List[float],
+    q: float = 0.90,
+    shift: int = 0,
+    step_hint: int = 1,
+) -> int:
+    """
+    Extract exact integer quantile from a discrete module-cost PMF array shifted by `shift`.
+    Includes tail geometric extrapolation if `cdf` at the end of `pmf` is slightly below `q`.
+    """
+    if not pmf:
+        return max(0, int(shift))
+    target_q = max(0.0, min(0.999999, float(q)))
+    cdf = 0.0
+    for idx, p in enumerate(pmf):
+        cdf += p
+        if cdf >= target_q - 1e-12:
+            return int(shift + idx)
+
+    # Tail extrapolation safeguard if support cap was slightly tight
+    step = max(1, int(step_hint))
+    tail_end = pmf[-1]
+    tail_prev = pmf[-1 - step] if len(pmf) > step else 0.0
+    if tail_prev > 1e-15 and tail_end > 1e-15 and tail_end < tail_prev:
+        r = max(0.5, min(0.999, tail_end / tail_prev))
+    else:
+        r = 0.95
+    rem_tail = max(1e-12, 1.0 - cdf)
+    rem_target = max(1e-12, 1.0 - target_q)
+    extra_steps = max(1, int(math.ceil(math.log(rem_target / rem_tail) / math.log(r))))
+    return int(shift + (len(pmf) - 1) + extra_steps * step)
+
+
+def pmf_cdf_at(pmf: Optional[List[float]], budget: float, shift: int = 0) -> float:
+    """
+    Compute exact cumulative probability P(Cost <= budget) from a discrete PMF shifted by `shift`.
+    """
+    if not pmf:
+        return 1.0
+    if budget < shift:
+        return 0.0
+    idx_cap = min(len(pmf) - 1, int(math.floor(float(budget) - int(shift))))
+    cdf = sum(pmf[: idx_cap + 1])
+    if len(pmf) == 1 and pmf[0] >= 1.0 - 1e-9:
+        return 1.0
+    if cdf >= 1.0 - 1e-9 and idx_cap >= len(pmf) - 1:
+        return 0.999
+    return round(max(0.0, min(0.999, cdf)), 4)
+
+
+def summarize_pmf_distribution(
+    pmf: Optional[List[float]],
+    shift: int = 0,
+    expected_modules: float = 0.0,
+    num_bins: int = 32,
+    inventory_modules: Optional[float] = None,
+) -> Dict[str, Any]:
+    """
+    Build a compact binned PDF/CDF curve summary and 4-zone interval breakdown
+    for visualization and exact quantile analysis (mirrors JS implementation).
+    """
+    base_pmf = list(pmf) if pmf else [1.0]
+    base_shift = int(shift or 0)
+
+    p25 = pmf_quantile(base_pmf, 0.25, shift=base_shift)
+    p50 = max(p25, pmf_quantile(base_pmf, 0.50, shift=base_shift))
+    p75 = max(p50, pmf_quantile(base_pmf, 0.75, shift=base_shift))
+    p90 = max(p75, pmf_quantile(base_pmf, 0.90, shift=base_shift))
+    p95 = max(p90, pmf_quantile(base_pmf, 0.95, shift=base_shift))
+
+    x_min = 0
+    max_support = max(4, base_shift + len(base_pmf) - 1, p95)
+    pad = max(2, int(math.floor((p95 - p50) * 0.25 + 0.5)))
+    raw_hi = max(p95 + pad, int(math.ceil(float(expected_modules or 0.0) * 1.25)))
+    x_max = max(4, min(max_support, raw_hi))
+    if p95 == base_shift and p95 <= 3:
+        x_max = max(4, p95 + 2)
+
+    span = max(1, x_max - x_min + 1)
+    n_bins = min(max(1, int(num_bins)), span)
+
+    bins: List[Dict[str, Any]] = []
+    max_density = 0.0
+    pmf_len = len(base_pmf)
+    for b in range(n_bins):
+        lo = x_min + (b * span) // n_bins
+        hi = x_min + ((b + 1) * span) // n_bins - 1
+        if hi < lo:
+            hi = lo
+        width = hi - lo + 1
+        prob = 0.0
+        for m in range(lo, hi + 1):
+            idx = m - base_shift
+            if 0 <= idx < pmf_len:
+                prob += base_pmf[idx]
+        density = prob / width
+        if density > max_density:
+            max_density = density
+        cdf_hi = pmf_cdf_at(base_pmf, hi, base_shift)
+        bins.append(
+            {
+                "x0": lo,
+                "x1": hi,
+                "mid": round((lo + hi) / 2.0, 1),
+                "prob": round(prob, 5),
+                "density": round(density, 6),
+                "cdf": cdf_hi,
+            }
+        )
+
+    c50 = pmf_cdf_at(base_pmf, p50, base_shift)
+    c90 = max(c50, pmf_cdf_at(base_pmf, p90, base_shift))
+    c95 = max(c90, pmf_cdf_at(base_pmf, p95, base_shift))
+
+    zones = [
+        {
+            "id": "lucky",
+            "label": "欧皇区 (前50%)",
+            "min": 0,
+            "max": p50,
+            "prob": round(c50, 4),
+            "cum": round(c50, 4),
+        },
+        {
+            "id": "normal",
+            "label": "常规区 (50%~90%)",
+            "min": p50,
+            "max": p90,
+            "prob": round(max(0.0, c90 - c50), 4),
+            "cum": round(c90, 4),
+        },
+        {
+            "id": "unlucky",
+            "label": "偏非区 (90%~95%)",
+            "min": p90,
+            "max": p95,
+            "prob": round(max(0.0, c95 - c90), 4),
+            "cum": round(c95, 4),
+        },
+        {
+            "id": "tail",
+            "label": "极非长尾 (>95%)",
+            "min": p95,
+            "max": None,
+            "prob": round(max(0.0, 1.0 - c95), 4),
+            "cum": 1.0,
+        },
+    ]
+
+    inv_cdf = (
+        pmf_cdf_at(base_pmf, inventory_modules, base_shift)
+        if inventory_modules is not None
+        else None
+    )
+
+    return {
+        "x_min": x_min,
+        "x_max": x_max,
+        "max_density": round(max_density, 6),
+        "expected_modules": round(float(expected_modules or 0.0), 1),
+        "p25": p25,
+        "p50": p50,
+        "p75": p75,
+        "p90": p90,
+        "p95": p95,
+        "inventory_cdf": inv_cdf,
+        "bins": bins,
+        "zones": zones,
+    }
+

@@ -9,6 +9,7 @@ v3 Upgrade:
 - Zero double-charging on existing permanent module locks
 """
 
+import math
 from typing import Dict, List, Tuple, Set, Optional, Any
 from .constants import (
     SLOT_CHANCES,
@@ -23,6 +24,10 @@ from .constants import (
     DEFAULT_KEY_PER_MODULE_RATE,
     compute_slot_potential_score,
     compute_effective_exchange_rate,
+    geometric_quantile_rolls,
+    pmf_quantile,
+    pmf_cdf_at,
+    summarize_pmf_distribution,
 )
 from .mechanics import (
     GearState,
@@ -306,18 +311,14 @@ class SingleGearDPSolver:
         scored_candidates.sort(key=lambda item: item[0], reverse=True)
         return [idx for _, idx in scored_candidates[:2]]
 
-    def _compute_stage1_dp(
+    def _solve_stage1_dp_graph(
         self,
         gear: GearState,
         initial_locks: Set[int],
     ) -> Dict[str, Any]:
         """
         Exact DAG Backward Induction DP (<= 64 reachable states) for Stage 1 (Change Effects).
-        Computes:
-          - expected_rolls: total Stage 1 expected rolls to hit all target attributes
-          - first_step_hit_prob: single-roll prob from current state of hitting >=1 useful line
-          - first_lock_hold_rolls: expected rolls spent under initial_locks
-          - extra_lock_modules / extra_lock_keys: expected mid-Stage-1 lock fees after initial_locks
+        Returns expectations plus the cached transition graph for O(S * M_max) discrete PMF evaluation.
         """
         # Mask bits for missing primary targets (at most 3 primary targets per piece)
         present_attrs = {gear.lines[i].attribute for i in initial_locks if gear.lines[i].attribute}
@@ -343,13 +344,17 @@ class SingleGearDPSolver:
                 "expected_rolls": 0.0,
                 "first_step_hit_prob": 1.0,
                 "first_lock_hold_rolls": 0.0,
-                "roll_modules_excl_init_lock": 0.0,
-                "roll_keys_excl_init_lock": 0.0,
+                "roll_modules_total": 0.0,
+                "roll_keys_extra": 0.0,
+                "init_key": (init_lock_mask, 0, 0),
+                "state_graph": {},
+                "is_empty": True,
             }
 
         prob_blue_black = sum(TIER_WEIGHTS[11:])  # 0.04 (T12..T15)
         sec_set = set(self.secondary_pool)
         memo: Dict[Tuple[int, int, int], Dict[str, float]] = {}
+        state_graph: Dict[Tuple[int, int, int], Tuple[Dict[Tuple[int, int, int], float], float, float, int]] = {}
 
         def _lock_count(mask: int) -> int:
             return bin(mask).count("1")
@@ -686,6 +691,7 @@ class SingleGearDPSolver:
                 total_mods += cond_prob * child["roll_mods"]
                 total_keys += cond_prob * child["roll_keys"]
 
+            state_graph[key] = (transitions, p_stay, p_advance, int(roll_mod_cost))
             res = {
                 "rolls": total_rolls,
                 "roll_mods": total_mods,
@@ -703,19 +709,282 @@ class SingleGearDPSolver:
             "first_lock_hold_rolls": dp_res["hold_rolls"],
             "roll_modules_total": dp_res["roll_mods"],
             "roll_keys_extra": dp_res["roll_keys"],
+            "init_key": (init_lock_mask, init_pri_mask, init_sec_left),
+            "state_graph": state_graph,
+            "is_empty": False,
+        }
+
+    def _eval_stage1_pmf(
+        self,
+        graph_info: Dict[str, Any],
+        terminal_pmf: List[float],
+        cap: int,
+    ) -> List[float]:
+        """
+        Evaluate exact discrete module-cost PMF across the Stage 1 DAG with arbitrary terminal PMF.
+        O(S * cap) time, zero quadratic convolution.
+        """
+        if len(terminal_pmf) < cap + 1:
+            term_vec = list(terminal_pmf) + [0.0] * (cap + 1 - len(terminal_pmf))
+        else:
+            term_vec = list(terminal_pmf[: cap + 1])
+
+        if graph_info.get("is_empty"):
+            return term_vec
+
+        state_graph = graph_info["state_graph"]
+        init_key = graph_info["init_key"]
+        pmf_memo: Dict[Tuple[int, int, int], List[float]] = {}
+
+        def _dag_pmf(key: Tuple[int, int, int]) -> List[float]:
+            _, p_mask, s_left = key
+            if p_mask == 0 and s_left == 0:
+                return term_vec
+            if key in pmf_memo:
+                return pmf_memo[key]
+            if key not in state_graph:
+                # Fallback geometric waiting on >64 state cap
+                c_fb = int(REROLL_MODULE_COST.get(min(2, bin(key[0]).count("1")), 1))
+                p_fb = max(0.01, min(1.0, graph_info.get("first_step_hit_prob", 0.1)))
+                arr_fb = [0.0] * (cap + 1)
+                for m in range(c_fb, cap + 1):
+                    arr_fb[m] = p_fb * term_vec[m - c_fb] + (1.0 - p_fb) * arr_fb[m - c_fb]
+                pmf_memo[key] = arr_fb
+                return arr_fb
+
+            transitions, p_stay, p_advance, c_mod_i = state_graph[key]
+            non_stay = [(nk, tp) for nk, tp in transitions.items() if nk != key]
+            sum_non_stay = sum(tp for _, tp in non_stay)
+            if sum_non_stay <= 0.0:
+                pmf_memo[key] = term_vec
+                return term_vec
+
+            child_pmf = [0.0] * (cap + 1)
+            for nk, tp in non_stay:
+                w_c = tp / sum_non_stay
+                src = _dag_pmf(nk)
+                for m in range(cap + 1):
+                    v = src[m]
+                    if v > 0.0:
+                        child_pmf[m] += w_c * v
+
+            arr = [0.0] * (cap + 1)
+            p_adv_eff = max(1e-6, 1.0 - p_stay)
+            for m in range(c_mod_i, cap + 1):
+                arr[m] = p_adv_eff * child_pmf[m - c_mod_i] + p_stay * arr[m - c_mod_i]
+            pmf_memo[key] = arr
+            return arr
+
+        return _dag_pmf(init_key)
+
+    def _compute_stage1_dp(
+        self,
+        gear: GearState,
+        initial_locks: Set[int],
+    ) -> Dict[str, Any]:
+        """Backward-compatible Stage 1 DP wrapper returning expectations."""
+        info = self._solve_stage1_dp_graph(gear, initial_locks)
+        return {
+            "expected_rolls": info["expected_rolls"],
+            "first_step_hit_prob": info["first_step_hit_prob"],
+            "first_lock_hold_rolls": info["first_lock_hold_rolls"],
+            "roll_modules_total": info["roll_modules_total"],
+            "roll_keys_extra": info["roll_keys_extra"],
+        }
+
+    @staticmethod
+    def _average_retry_prob_for_tier(min_t: int) -> float:
+        """Exact conditional retry success probability averaged over tiers 1..min_t-1."""
+        if min_t <= 1:
+            return 1.0
+        fail_weights = [TIER_WEIGHTS[t - 1] for t in range(1, min_t)]
+        sum_fw = sum(fail_weights)
+        if sum_fw <= 0:
+            return 1.0
+        p_retry = 0.0
+        for t_idx, fw in enumerate(fail_weights, start=1):
+            c_probs = get_conditional_tier_probs(exclude_tier=t_idx)
+            p_retry += (fw / sum_fw) * sum(c_probs[min_t - 1 :])
+        return max(0.01, min(1.0, p_retry))
+
+    def _solve_stage2_from_unmet_specs(
+        self,
+        unmet_specs: List[Tuple[float, float]],
+        base_locks: int,
+        compute_pmf: bool = True,
+        max_cost: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """
+        Exact sequential-lock Markov chain & discrete PMF over unmet target slots (len <= 3 -> <= 8 states).
+        Each entry in `unmet_specs` is `(p_init, p_retry)`.
+        """
+        n_unmet = len(unmet_specs)
+        if n_unmet == 0:
+            cap = int(max_cost) if max_cost is not None else 0
+            return {
+                "n_unmet": 0,
+                "expected_rolls": 0.0,
+                "expected_modules_rolls": 0.0,
+                "extra_keys_rolls": 0.0,
+                "next_hit_rolls": 0.0,
+                "next_hit_modules": 0.0,
+                "next_hit_p50_modules": 0,
+                "next_hit_p90_modules": 0,
+                "next_hit_p95_modules": 0,
+                "pmf": ([1.0] + [0.0] * cap) if compute_pmf else [],
+            }
+
+        base_locks = min(2, max(0, int(base_locks)))
+
+        def _extra_lock_key_cost(num_l: int) -> float:
+            if self.lock_mode == "module" or num_l <= base_locks:
+                return 0.0
+            cost = 0.0
+            for lk_pos in range(base_locks + 1, min(2, num_l) + 1):
+                cost += float(CUSTOM_LOCK_KEY_COST[lk_pos])
+            return cost
+
+        v_retry_rolls: Dict[int, float] = {0: 0.0}
+        v_retry_mods: Dict[int, float] = {0: 0.0}
+        v_retry_extra_keys: Dict[int, float] = {0: 0.0}
+        trans_cache: Dict[int, Tuple[int, float, float, List[Tuple[int, float]]]] = {}
+
+        for mask in range(1, 1 << n_unmet):
+            bits = [i for i in range(n_unmet) if (mask & (1 << i))]
+            cur_locks = min(2, base_locks + (n_unmet - len(bits)))
+            c_mod_i = int(REROLL_MODULE_COST.get(cur_locks, 1))
+            c_mod = float(c_mod_i)
+            c_extra_key = _extra_lock_key_cost(cur_locks)
+
+            p_stay = 0.0
+            sum_child_r = 0.0
+            sum_child_m = 0.0
+            sum_child_k = 0.0
+            children_list: List[Tuple[int, float]] = []
+
+            k_len = len(bits)
+            for h_mask in range(1 << k_len):
+                trans_p = 1.0
+                next_mask = mask
+                for bi in range(k_len):
+                    p_s = unmet_specs[bits[bi]][1]  # p_retry
+                    if h_mask & (1 << bi):
+                        trans_p *= p_s
+                        next_mask &= ~(1 << bits[bi])
+                    else:
+                        trans_p *= (1.0 - p_s)
+                if next_mask == mask:
+                    p_stay = trans_p
+                else:
+                    children_list.append((next_mask, trans_p))
+                    sum_child_r += trans_p * v_retry_rolls[next_mask]
+                    sum_child_m += trans_p * v_retry_mods[next_mask]
+                    sum_child_k += trans_p * v_retry_extra_keys[next_mask]
+
+            denom = max(1e-6, 1.0 - p_stay)
+            v_retry_rolls[mask] = (1.0 + sum_child_r) / denom
+            v_retry_mods[mask] = (c_mod + sum_child_m) / denom
+            v_retry_extra_keys[mask] = (c_extra_key + sum_child_k) / denom
+            trans_cache[mask] = (c_mod_i, p_stay, denom, children_list)
+
+        # First step uses exact initial probabilities (p_init)
+        full_mask = (1 << n_unmet) - 1
+        c_mod_0_i = int(REROLL_MODULE_COST.get(base_locks, 1))
+        c_mod_0 = float(c_mod_0_i)
+        c_extra_key_0 = _extra_lock_key_cost(base_locks)
+
+        exp_r = 1.0
+        exp_m = c_mod_0
+        exp_extra_k = c_extra_key_0
+        init_children: List[Tuple[int, float]] = []
+
+        for h_mask in range(1 << n_unmet):
+            trans_p = 1.0
+            next_mask = full_mask
+            for bi in range(n_unmet):
+                p_init = unmet_specs[bi][0]
+                if h_mask & (1 << bi):
+                    trans_p *= p_init
+                    next_mask &= ~(1 << bi)
+                else:
+                    trans_p *= (1.0 - p_init)
+            if trans_p > 0.0:
+                init_children.append((next_mask, trans_p))
+            if next_mask > 0:
+                exp_r += trans_p * v_retry_rolls[next_mask]
+                exp_m += trans_p * v_retry_mods[next_mask]
+                exp_extra_k += trans_p * v_retry_extra_keys[next_mask]
+
+        # Single-step Stage 2 milestone: hitting >= 1 unmet line
+        prod_miss_0 = 1.0
+        prod_miss_r = 1.0
+        for p_i, p_r in unmet_specs:
+            prod_miss_0 *= (1.0 - p_i)
+            prod_miss_r *= (1.0 - p_r)
+        p0_any = max(1e-6, min(1.0, 1.0 - prod_miss_0))
+        pr_any = max(1e-6, min(1.0, 1.0 - prod_miss_r))
+        next_hit_rolls = 1.0 + (1.0 - p0_any) / pr_any
+        next_hit_mods = next_hit_rolls * c_mod_0
+        next_hit_p50_mods = geometric_quantile_rolls(p0_any, pr_any, 0.50) * c_mod_0_i
+        next_hit_p90_mods = geometric_quantile_rolls(p0_any, pr_any, 0.90) * c_mod_0_i
+        next_hit_p95_mods = geometric_quantile_rolls(p0_any, pr_any, 0.95) * c_mod_0_i
+
+        s2_pmf: List[float] = []
+        if compute_pmf:
+            cap = int(max_cost) if max_cost is not None else min(3000, max(240, int(math.ceil(3.6 * exp_m + 80))))
+            pmf_retry: Dict[int, List[float]] = {0: [1.0] + [0.0] * cap}
+            for mask in range(1, 1 << n_unmet):
+                c_mod_i, p_stay, denom, children_list = trans_cache[mask]
+                sum_child_p = sum(tp for _, tp in children_list)
+                child_pmf = [0.0] * (cap + 1)
+                if sum_child_p > 0.0:
+                    for n_mask, tp in children_list:
+                        w_c = tp / sum_child_p
+                        src = pmf_retry[n_mask]
+                        for m in range(cap + 1):
+                            v = src[m]
+                            if v > 0.0:
+                                child_pmf[m] += w_c * v
+                arr = [0.0] * (cap + 1)
+                p_adv_eff = max(1e-6, 1.0 - p_stay)
+                for m in range(c_mod_i, cap + 1):
+                    arr[m] = p_adv_eff * child_pmf[m - c_mod_i] + p_stay * arr[m - c_mod_i]
+                pmf_retry[mask] = arr
+
+            s2_pmf = [0.0] * (cap + 1)
+            for n_mask, tp in init_children:
+                src = pmf_retry[n_mask]
+                for m in range(c_mod_0_i, cap + 1):
+                    v = src[m - c_mod_0_i]
+                    if v > 0.0:
+                        s2_pmf[m] += tp * v
+
+        return {
+            "n_unmet": n_unmet,
+            "expected_rolls": exp_r,
+            "expected_modules_rolls": exp_m,
+            "extra_keys_rolls": exp_extra_k,
+            "next_hit_rolls": next_hit_rolls,
+            "next_hit_modules": next_hit_mods,
+            "next_hit_p50_modules": next_hit_p50_mods,
+            "next_hit_p90_modules": next_hit_p90_mods,
+            "next_hit_p95_modules": next_hit_p95_mods,
+            "pmf": s2_pmf,
         }
 
     def _compute_stage2_markov(
         self,
         gear: GearState,
         fixed_locks: Set[int],
+        compute_pmf: bool = True,
+        max_cost: Optional[int] = None,
     ) -> Dict[str, Any]:
         """
         Sequential-lock Markov Chain over subsets of unmet target slots (<= 2^3 = 8 subsets)
         for Stage 2 (Reset Attributes).
         Correctly models incremental lock escalation (L0 -> L0+1 -> min(2, L0+2)) as slots finish.
         """
-        unmet_info: List[Tuple[int, float, float]] = []  # (slot_idx, p_init, p_retry)
+        unmet_specs: List[Tuple[float, float]] = []
         for idx, line in enumerate(gear.lines):
             if idx in fixed_locks:
                 continue
@@ -731,107 +1000,161 @@ class SingleGearDPSolver:
             if line.tier < min_t:
                 cond_init = get_conditional_tier_probs(exclude_tier=line.tier)
                 p_init = max(0.01, min(1.0, sum(cond_init[min_t - 1 :])))
-                # Average retry conditional prob across failed tiers (1..min_t-1)
-                fail_weights = [TIER_WEIGHTS[t - 1] for t in range(1, min_t)]
-                sum_fw = sum(fail_weights)
-                if sum_fw > 0:
-                    p_retry = 0.0
-                    for t_idx, fw in enumerate(fail_weights, start=1):
-                        c_probs = get_conditional_tier_probs(exclude_tier=t_idx)
-                        p_retry += (fw / sum_fw) * sum(c_probs[min_t - 1 :])
-                    p_retry = max(0.01, min(1.0, p_retry))
-                else:
-                    p_retry = p_init
-                unmet_info.append((idx, p_init, p_retry))
+                p_retry = self._average_retry_prob_for_tier(min_t)
+                unmet_specs.append((p_init, p_retry))
 
-        n_unmet = len(unmet_info)
-        if n_unmet == 0:
-            return {
-                "expected_rolls": 0.0,
-                "expected_modules_rolls": 0.0,
-                "extra_keys_rolls": 0.0,
-            }
-
-        # Exact number of initially locked slots (never inflate for unlocked blank/junk slots)
         base_locks = min(2, len(fixed_locks))
+        return self._solve_stage2_from_unmet_specs(
+            unmet_specs, base_locks, compute_pmf=compute_pmf, max_cost=max_cost
+        )
 
-        def _extra_lock_key_cost(num_l: int) -> float:
-            if self.lock_mode == "module" or num_l <= base_locks:
-                return 0.0
-            cost = 0.0
-            for lk_pos in range(base_locks + 1, min(2, num_l) + 1):
-                cost += float(CUSTOM_LOCK_KEY_COST[lk_pos])
-            return cost
+    def _compute_post_stage1_stage2_mixture(
+        self,
+        gear: GearState,
+        lock_indices: Set[int],
+        compute_pmf: bool = False,
+        max_cost: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """
+        Exact 8-subset sequential-lock Markov mixture for the Stage 2 burden remaining
+        immediately after Stage 1 (Change Effects) hits all target attributes.
+        Eliminates the 2x overestimation from naive per-line max-lock linear summing.
+        """
+        locked_attrs = {gear.lines[i].attribute for i in lock_indices if gear.lines[i].attribute}
+        needed_primary = [k for k in self.target_keys if k not in locked_attrs]
 
-        # Solve retry expected values V_retry[mask] bottom-up for nonempty bitmasks of unmet_info
-        v_retry_rolls: Dict[int, float] = {0: 0.0}
-        v_retry_mods: Dict[int, float] = {0: 0.0}
-        v_retry_extra_keys: Dict[int, float] = {0: 0.0}
+        fixed_met_locks = 0
+        fixed_perm_met = 0
+        locked_sec_count = 0
+        certain_unmet_specs: List[Tuple[float, float]] = []
+        uncertain_items: List[Tuple[float, float, float, bool]] = []  # (fail_prob, p_init, p_retry, needs_lock_when_met)
 
-        for mask in range(1, 1 << n_unmet):
-            bits = [i for i in range(n_unmet) if (mask & (1 << i))]
-            cur_locks = min(2, base_locks + (n_unmet - len(bits)))
-            c_mod = float(REROLL_MODULE_COST.get(cur_locks, 1))
-            c_extra_key = _extra_lock_key_cost(cur_locks)
-
-            p_stay = 1.0
-            sum_child_r = 0.0
-            sum_child_m = 0.0
-            sum_child_k = 0.0
-
-            # Enumerate hit/miss outcomes among slots in mask (size <= 3 -> <= 8 submasks)
-            k_len = len(bits)
-            for h_mask in range(1 << k_len):
-                trans_p = 1.0
-                next_mask = mask
-                for bi in range(k_len):
-                    p_s = unmet_info[bits[bi]][2]  # p_retry
-                    if h_mask & (1 << bi):
-                        trans_p *= p_s
-                        next_mask &= ~(1 << bits[bi])
-                    else:
-                        trans_p *= (1.0 - p_s)
-                if next_mask == mask:
-                    p_stay = trans_p
+        for i in lock_indices:
+            line = gear.lines[i]
+            attr = line.attribute
+            if not attr:
+                continue
+            is_perm = (line.lock_type == "module")
+            if attr in self.target_attrs:
+                min_t = self.target_attrs[attr]
+                needs_lk = is_perm or (attr not in self.floor_safe_attrs) or (line.tier >= 12)
+                if line.tier >= min_t:
+                    if needs_lk:
+                        fixed_met_locks += 1
+                        if is_perm:
+                            fixed_perm_met += 1
                 else:
-                    sum_child_r += trans_p * v_retry_rolls[next_mask]
-                    sum_child_m += trans_p * v_retry_mods[next_mask]
-                    sum_child_k += trans_p * v_retry_extra_keys[next_mask]
-
-            denom = max(1e-6, 1.0 - p_stay)
-            v_retry_rolls[mask] = (1.0 + sum_child_r) / denom
-            v_retry_mods[mask] = (c_mod + sum_child_m) / denom
-            v_retry_extra_keys[mask] = (c_extra_key + sum_child_k) / denom
-
-        # First step uses exact current line tiers (p_init)
-        full_mask = (1 << n_unmet) - 1
-        cur_locks_0 = base_locks
-        c_mod_0 = float(REROLL_MODULE_COST.get(cur_locks_0, 1))
-        c_extra_key_0 = _extra_lock_key_cost(cur_locks_0)
-
-        exp_r = 1.0
-        exp_m = c_mod_0
-        exp_extra_k = c_extra_key_0
-
-        for h_mask in range(1 << n_unmet):
-            trans_p = 1.0
-            next_mask = full_mask
-            for bi in range(n_unmet):
-                p_init = unmet_info[bi][1]
-                if h_mask & (1 << bi):
-                    trans_p *= p_init
-                    next_mask &= ~(1 << bi)
+                    cond_init = get_conditional_tier_probs(exclude_tier=line.tier)
+                    p_init = max(0.01, min(1.0, sum(cond_init[min_t - 1 :])))
+                    p_retry = self._average_retry_prob_for_tier(min_t)
+                    certain_unmet_specs.append((p_init, p_retry))
+            elif self.secondary_needed > 0 and attr in self.secondary_pool:
+                locked_sec_count += 1
+                sec_t = self.secondary_min_tier
+                needs_lk = is_perm or (sec_t > 1) or (line.tier >= 12)
+                if line.tier >= sec_t:
+                    if needs_lk:
+                        fixed_met_locks += 1
+                        if is_perm:
+                            fixed_perm_met += 1
                 else:
-                    trans_p *= (1.0 - p_init)
-            if next_mask > 0:
-                exp_r += trans_p * v_retry_rolls[next_mask]
-                exp_m += trans_p * v_retry_mods[next_mask]
-                exp_extra_k += trans_p * v_retry_extra_keys[next_mask]
+                    cond_init = get_conditional_tier_probs(exclude_tier=line.tier)
+                    p_init = max(0.01, min(1.0, sum(cond_init[sec_t - 1 :])))
+                    p_retry = self._average_retry_prob_for_tier(sec_t)
+                    certain_unmet_specs.append((p_init, p_retry))
+
+        for attr in needed_primary:
+            min_t = self.target_attrs[attr]
+            needs_lk = (attr not in self.floor_safe_attrs) or (min_t >= 12)
+            if min_t <= 1:
+                if needs_lk:
+                    fixed_met_locks += 1
+            else:
+                p_ok = sum(TIER_WEIGHTS[min_t - 1 :])
+                fail_prob = max(0.0, min(1.0, 1.0 - p_ok))
+                p_retry = self._average_retry_prob_for_tier(min_t)
+                uncertain_items.append((fail_prob, p_retry, p_retry, needs_lk))
+
+        rem_sec = max(0, self.secondary_needed - locked_sec_count)
+        for _ in range(rem_sec):
+            sec_t = self.secondary_min_tier
+            needs_lk = sec_t > 1
+            if sec_t > 1:
+                p_ok = sum(TIER_WEIGHTS[sec_t - 1 :])
+                fail_prob = max(0.0, min(1.0, 1.0 - p_ok))
+                p_retry = self._average_retry_prob_for_tier(sec_t)
+                uncertain_items.append((fail_prob, p_retry, p_retry, needs_lk))
+
+        # Cap subset enumeration safely at <= 3 uncertain lines (<= 8 subsets)
+        if len(uncertain_items) > 3:
+            uncertain_items = uncertain_items[:3]
+
+        n_unc = len(uncertain_items)
+        cap = int(max_cost) if (compute_pmf and max_cost is not None) else 0
+        mix_pmf = [0.0] * (cap + 1) if compute_pmf else []
+        exp_s2_rolls = 0.0
+        exp_s2_mods = 0.0
+        exp_s2_keys = 0.0
+
+        for u_mask in range(1 << n_unc):
+            prob_u = 1.0
+            unmet_specs_u = list(certain_unmet_specs)
+            met_locks_u = fixed_met_locks
+            for bi in range(n_unc):
+                fp, p_i, p_r, needs_lk = uncertain_items[bi]
+                if u_mask & (1 << bi):
+                    prob_u *= fp
+                    unmet_specs_u.append((p_i, p_r))
+                else:
+                    prob_u *= (1.0 - fp)
+                    if needs_lk:
+                        met_locks_u += 1
+            if prob_u <= 1e-12:
+                continue
+
+            base_locks_u = min(2, met_locks_u)
+            res_u = self._solve_stage2_from_unmet_specs(
+                unmet_specs_u,
+                base_locks_u,
+                compute_pmf=compute_pmf,
+                max_cost=cap if compute_pmf else None,
+            )
+            exp_s2_rolls += prob_u * res_u["expected_rolls"]
+            exp_s2_mods += prob_u * res_u["expected_modules_rolls"]
+
+            if self.lock_mode == "module" or res_u["expected_rolls"] <= 0.0:
+                keys_u = 0.0
+            elif self.lock_mode == "key":
+                base_k_cost = sum(
+                    float(CUSTOM_LOCK_KEY_COST[pos])
+                    for pos in range(fixed_perm_met + 1, base_locks_u + 1)
+                )
+                keys_u = base_k_cost * res_u["expected_rolls"] + res_u["extra_keys_rolls"]
+            else:
+                # Smart mode: short holds use keys; long holds transition to perm lock / extra keys
+                base_k_cost = sum(
+                    float(CUSTOM_LOCK_KEY_COST[pos])
+                    for pos in range(fixed_perm_met + 1, base_locks_u + 1)
+                )
+                keys_u = (
+                    base_k_cost * res_u["expected_rolls"] + res_u["extra_keys_rolls"]
+                    if res_u["expected_rolls"] <= 3.0
+                    else res_u["extra_keys_rolls"]
+                )
+            exp_s2_keys += prob_u * keys_u
+
+            if compute_pmf:
+                pmf_u = res_u["pmf"]
+                for m in range(cap + 1):
+                    v = pmf_u[m]
+                    if v > 0.0:
+                        mix_pmf[m] += prob_u * v
 
         return {
-            "expected_rolls": exp_r,
-            "expected_modules_rolls": exp_m,
-            "extra_keys_rolls": exp_extra_k,
+            "expected_rolls": exp_s2_rolls,
+            "expected_modules": exp_s2_mods,
+            "expected_keys": exp_s2_keys,
+            "pmf": mix_pmf,
         }
 
     def resolve_slot_lock_types(
@@ -1013,6 +1336,63 @@ class SingleGearDPSolver:
 
         return resolved
 
+    @staticmethod
+    def _empty_cost_budget(status: str = "satisfied") -> Dict[str, Any]:
+        return {
+            "status": status,
+            "short_term": {
+                "kind": "satisfied",
+                "label": "已达标",
+                "expected_modules": 0.0,
+                "p50_modules": 0,
+                "p90_modules": 0,
+                "p95_modules": 0,
+                "expected_keys": 0,
+                "distribution": None,
+            },
+            "graduation": {
+                "label": "已毕业",
+                "expected_modules": 0.0,
+                "p50_modules": 0,
+                "p90_modules": 0,
+                "p95_modules": 0,
+                "expected_keys": 0,
+                "same_as_short_term": True,
+                "distribution": None,
+            },
+            "next_step": {
+                "expected_modules": 0.0,
+                "p90_modules": 0,
+            },
+            "meta": {
+                "stage1_modules": 0.0,
+                "stage2_modules": 0.0,
+                "cost_per_roll": 1,
+                "key_cost_per_roll": 0,
+                "perm_fee": 0,
+            },
+        }
+
+    def _satisfied_cost_result(self) -> Dict[str, Any]:
+        return {
+            "stage1_modules": 0.0,
+            "stage1_keys": 0,
+            "stage2_modules": 0.0,
+            "stage2_keys": 0,
+            "expected_modules": 0.0,
+            "expected_keys": 0,
+            "formula_modules": "0.0 + 0.0 = 0.0",
+            "formula_keys": "0 + 0 = 0",
+            "next_milestone_modules": 0.0,
+            "key_cost_per_roll": 0,
+            "perm_module_lock_cost": 0,
+            "lock_details": {},
+            "cost_budget": self._empty_cost_budget("satisfied"),
+            "exact_cdf_prob": 1.0,
+            "_grad_pmf": [1.0],
+            "_grad_shift": 0,
+        }
+
     def evaluate_lock_candidate_cost(
         self,
         gear: GearState,
@@ -1021,7 +1401,8 @@ class SingleGearDPSolver:
         resolved_locks: Optional[Dict[int, Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """
-        Computes two-stage analytical expectation + hybrid EV lock billing:
+        Computes two-stage analytical expectation + exact discrete PMF quantiles (P50/P90/P95)
+        + hybrid EV lock billing:
         - stage1 (洗词条阶段): Multi-step DAG DP for Change Effects
         - stage2 (单独洗数值阶段): Sequential-lock Markov chain for Reset Attributes
         - Strictly zero double-charging for existing permanent module locks.
@@ -1040,40 +1421,14 @@ class SingleGearDPSolver:
 
         # Case 1: Target is already satisfied
         if self.is_target_satisfied(gear):
-            return {
-                "stage1_modules": 0.0,
-                "stage1_keys": 0,
-                "stage2_modules": 0.0,
-                "stage2_keys": 0,
-                "expected_modules": 0.0,
-                "expected_keys": 0,
-                "formula_modules": "0.0 + 0.0 = 0.0",
-                "formula_keys": "0 + 0 = 0",
-                "next_milestone_modules": 0.0,
-                "key_cost_per_roll": 0,
-                "perm_module_lock_cost": 0,
-                "lock_details": {},
-            }
+            return self._satisfied_cost_result()
 
         # Case 2: Reset Attributes
         if action_type == "reset_attributes":
-            s2_data = self._compute_stage2_markov(gear, lock_indices)
+            s2_data = self._compute_stage2_markov(gear, lock_indices, compute_pmf=True)
             s2_rolls = s2_data["expected_rolls"]
             if s2_rolls <= 0:
-                return {
-                    "stage1_modules": 0.0,
-                    "stage1_keys": 0,
-                    "stage2_modules": 0.0,
-                    "stage2_keys": 0,
-                    "expected_modules": 0.0,
-                    "expected_keys": 0,
-                    "formula_modules": "0.0 + 0.0 = 0.0",
-                    "formula_keys": "0 + 0 = 0",
-                    "next_milestone_modules": 0.0,
-                    "key_cost_per_roll": 0,
-                    "perm_module_lock_cost": 0,
-                    "lock_details": {},
-                }
+                return self._satisfied_cost_result()
 
             lock_map = resolved_locks or self.resolve_slot_lock_types(
                 gear, ordered_locks, "reset_attributes", stage1_rolls=0.0, stage2_rolls=s2_rolls
@@ -1081,13 +1436,80 @@ class SingleGearDPSolver:
             perm_fee = sum(info["perm_module_fee"] for info in lock_map.values())
             key_per_roll_0 = sum(info["key_per_roll"] for info in lock_map.values())
 
-            # Stage 2 modules and keys: existing module locks contribute 0 new cost,
-            # newly added key locks pay key_per_roll_0 across Stage 2, and sequential newly-locked slots add extra_keys_rolls
             y_mod = round(perm_fee + s2_data["expected_modules_rolls"], 1)
             x_mod, x_key = 0.0, 0
             y_key = int(round(s2_rolls * key_per_roll_0 + s2_data["extra_keys_rolls"]))
             z_mod = round(x_mod + y_mod, 1)
             z_key = x_key + y_key
+
+            grad_pmf = s2_data["pmf"]
+            shift = int(perm_fee)
+            grad_p50 = pmf_quantile(grad_pmf, 0.50, shift=shift, step_hint=module_cost_per_roll)
+            grad_p90 = max(grad_p50, pmf_quantile(grad_pmf, 0.90, shift=shift, step_hint=module_cost_per_roll))
+            grad_p95 = max(grad_p90, pmf_quantile(grad_pmf, 0.95, shift=shift, step_hint=module_cost_per_roll))
+
+            if s2_data["n_unmet"] <= 1:
+                st_exp_mods = y_mod
+                st_p50 = grad_p50
+                st_p90 = grad_p90
+                st_p95 = grad_p95
+                st_exp_keys = y_key
+                same_as_short = True
+            else:
+                st_exp_mods = round(perm_fee + s2_data["next_hit_modules"], 1)
+                st_p50 = min(grad_p50, shift + int(s2_data["next_hit_p50_modules"]))
+                st_p90 = min(grad_p90, max(st_p50, shift + int(s2_data["next_hit_p90_modules"])))
+                st_p95 = min(grad_p95, max(st_p90, shift + int(s2_data["next_hit_p95_modules"])))
+                st_exp_keys = int(round(s2_data["next_hit_rolls"] * key_per_roll_0))
+                same_as_short = False
+
+            grad_dist = summarize_pmf_distribution(
+                grad_pmf,
+                shift=shift,
+                expected_modules=z_mod,
+                num_bins=32,
+                inventory_modules=self.inventory_modules,
+            )
+
+            cost_budget = {
+                "status": "stage2",
+                "short_term": {
+                    "kind": "next_tier_hit",
+                    "label": "下1条达标",
+                    "expected_modules": st_exp_mods,
+                    "p50_modules": st_p50,
+                    "p90_modules": st_p90,
+                    "p95_modules": st_p95,
+                    "expected_keys": st_exp_keys,
+                    "distribution": grad_dist if same_as_short else None,
+                },
+                "graduation": {
+                    "label": "本件毕业",
+                    "expected_modules": z_mod,
+                    "p50_modules": grad_p50,
+                    "p90_modules": grad_p90,
+                    "p95_modules": grad_p95,
+                    "expected_keys": z_key,
+                    "same_as_short_term": same_as_short,
+                    "distribution": grad_dist,
+                },
+                "next_step": {
+                    "expected_modules": st_exp_mods,
+                    "p90_modules": st_p90,
+                },
+                "meta": {
+                    "stage1_modules": x_mod,
+                    "stage2_modules": y_mod,
+                    "cost_per_roll": module_cost_per_roll,
+                    "key_cost_per_roll": key_per_roll_0,
+                    "perm_fee": perm_fee,
+                },
+            }
+            exact_cdf = (
+                pmf_cdf_at(grad_pmf, self.inventory_modules, shift)
+                if self.inventory_modules is not None
+                else 1.0
+            )
 
             return {
                 "stage1_modules": x_mod,
@@ -1102,55 +1524,27 @@ class SingleGearDPSolver:
                 "key_cost_per_roll": key_per_roll_0,
                 "perm_module_lock_cost": perm_fee,
                 "lock_details": lock_map,
+                "cost_budget": cost_budget,
+                "exact_cdf_prob": exact_cdf,
+                "_grad_pmf": grad_pmf,
+                "_grad_shift": shift,
             }
 
         # Case 3: Change Effects
         locked_attrs = {gear.lines[i].attribute for i in lock_indices if gear.lines[i].attribute}
         needed_primary = set(self.target_keys) - locked_attrs
-        unlocked_slots = [i for i in range(3) if i not in lock_indices]
+        unlocked_slots = [i for i in range(3) if i not in lock_indices] or []
 
-        if not unlocked_slots:
-            unlocked_slots = []
+        # Build Stage 1 DP graph once & compute exact post-Stage-1 Stage 2 mixture expectation
+        s1_graph = self._solve_stage1_dp_graph(gear, lock_indices)
+        stage1_rolls = s1_graph["expected_rolls"]
 
-        # Compute Stage 1 DP rolls
-        s1_dp = self._compute_stage1_dp(gear, lock_indices)
-        stage1_rolls = s1_dp["expected_rolls"]
-
-        # Estimate Stage 2 upgrade burden after hitting Stage 1 targets (used for both total cost & EV hold horizon)
-        stage2_rolls_per_new_attr: List[float] = []
-        target_count = len(self.target_keys) + self.secondary_needed
-        stage2_locks = min(2, max(0, target_count - 1))
-        s2_mod_cost = float(REROLL_MODULE_COST.get(stage2_locks, 2))
-        s2_key_cost = 0
-        if self.lock_mode == "key":
-            if stage2_locks == 1:
-                s2_key_cost = CUSTOM_LOCK_KEY_COST[1]
-            elif stage2_locks >= 2:
-                s2_key_cost = CUSTOM_LOCK_KEY_COST[1] + CUSTOM_LOCK_KEY_COST[2]
-
-        substandard_locked_attrs = [
-            gear.lines[i].attribute
-            for i in lock_indices
-            if gear.lines[i].attribute
-            and gear.lines[i].attribute in self.target_attrs
-            and gear.lines[i].tier < self.target_attrs[gear.lines[i].attribute]
-        ]
-
-        stage2_reset_modules = 0.0
-        stage2_reset_keys = 0.0
-        total_s2_rolls = 0.0
-
-        for attr in list(needed_primary) + substandard_locked_attrs:
-            min_t = self.target_attrs[attr]
-            if min_t > 1:
-                p_tier_ok = sum(TIER_WEIGHTS[min_t - 1 :])
-                prob_needs_reset = (1.0 - p_tier_ok) if attr in needed_primary else 1.0
-                cond_p = max(0.02, min(1.0, p_tier_ok / 0.90))
-                exp_resets = prob_needs_reset * (1.0 / cond_p)
-                total_s2_rolls += exp_resets
-                stage2_reset_modules += exp_resets * s2_mod_cost
-                stage2_reset_keys += exp_resets * s2_key_cost
-                stage2_rolls_per_new_attr.append(exp_resets)
+        s2_mix_meta = self._compute_post_stage1_stage2_mixture(
+            gear, lock_indices, compute_pmf=False
+        )
+        total_s2_rolls = s2_mix_meta["expected_rolls"]
+        stage2_reset_modules = s2_mix_meta["expected_modules"]
+        stage2_reset_keys = s2_mix_meta["expected_keys"]
 
         # Resolve smart EV hybrid lock types now that Stage 1 + Stage 2 hold horizons are known
         lock_map = resolved_locks or self.resolve_slot_lock_types(
@@ -1164,8 +1558,18 @@ class SingleGearDPSolver:
         key_per_roll_0 = sum(info["key_per_roll"] for info in lock_map.values())
 
         # Stage 1 cost calculation
-        x_mod_raw = perm_fee + s1_dp["roll_modules_total"]
-        x_key_raw = (stage1_rolls * key_per_roll_0) + s1_dp["roll_keys_extra"]
+        x_mod_raw = perm_fee + s1_graph["roll_modules_total"]
+        x_key_raw = (stage1_rolls * key_per_roll_0) + s1_graph["roll_keys_extra"]
+
+        # Exact discrete PMFs over shared dynamic support [0..cap]
+        exp_total_roll_mods = s1_graph["roll_modules_total"] + stage2_reset_modules
+        cap = min(3000, max(240, int(math.ceil(3.6 * exp_total_roll_mods + 80))))
+        s2_mix_full = self._compute_post_stage1_stage2_mixture(
+            gear, lock_indices, compute_pmf=True, max_cost=cap
+        )
+        delta_term = [1.0] + [0.0] * cap
+        s1_pmf = self._eval_stage1_pmf(s1_graph, delta_term, cap)
+        grad_pmf = self._eval_stage1_pmf(s1_graph, s2_mix_full["pmf"], cap)
 
         # Next milestone cost (single next step hit prob, used for ROI comparison so multi-line & 0-line stay balanced)
         if num_locks == 0 and self.strategy_mode == "ceiling":
@@ -1188,6 +1592,74 @@ class SingleGearDPSolver:
         z_mod = round(x_mod + y_mod, 1)
         z_key = x_key + y_key
 
+        shift = int(perm_fee)
+        s1_p50 = pmf_quantile(s1_pmf, 0.50, shift=shift, step_hint=module_cost_per_roll)
+        s1_p90 = max(s1_p50, pmf_quantile(s1_pmf, 0.90, shift=shift, step_hint=module_cost_per_roll))
+        s1_p95 = max(s1_p90, pmf_quantile(s1_pmf, 0.95, shift=shift, step_hint=module_cost_per_roll))
+
+        grad_p50 = max(s1_p50, pmf_quantile(grad_pmf, 0.50, shift=shift, step_hint=module_cost_per_roll))
+        grad_p90 = max(s1_p90, grad_p50, pmf_quantile(grad_pmf, 0.90, shift=shift, step_hint=module_cost_per_roll))
+        grad_p95 = max(s1_p95, grad_p90, pmf_quantile(grad_pmf, 0.95, shift=shift, step_hint=module_cost_per_roll))
+
+        next_step_p_adv = max(1e-6, min(1.0, s1_graph["first_step_hit_prob"]))
+        next_step_exp_mods = round(perm_fee + (1.0 / next_step_p_adv) * module_cost_per_roll, 1)
+        next_step_p90 = shift + geometric_quantile_rolls(next_step_p_adv, next_step_p_adv, 0.90) * int(module_cost_per_roll)
+
+        st_dist = summarize_pmf_distribution(
+            s1_pmf,
+            shift=shift,
+            expected_modules=x_mod,
+            num_bins=32,
+            inventory_modules=self.inventory_modules,
+        )
+        grad_dist = summarize_pmf_distribution(
+            grad_pmf,
+            shift=shift,
+            expected_modules=z_mod,
+            num_bins=32,
+            inventory_modules=self.inventory_modules,
+        )
+
+        cost_budget = {
+            "status": "stage1",
+            "short_term": {
+                "kind": "stage1_complete",
+                "label": "词条成型",
+                "expected_modules": x_mod,
+                "p50_modules": s1_p50,
+                "p90_modules": s1_p90,
+                "p95_modules": s1_p95,
+                "expected_keys": x_key,
+                "distribution": st_dist,
+            },
+            "graduation": {
+                "label": "本件毕业",
+                "expected_modules": z_mod,
+                "p50_modules": grad_p50,
+                "p90_modules": grad_p90,
+                "p95_modules": grad_p95,
+                "expected_keys": z_key,
+                "same_as_short_term": (y_mod <= 0.0 and z_mod == x_mod),
+                "distribution": grad_dist,
+            },
+            "next_step": {
+                "expected_modules": next_step_exp_mods,
+                "p90_modules": next_step_p90,
+            },
+            "meta": {
+                "stage1_modules": x_mod,
+                "stage2_modules": y_mod,
+                "cost_per_roll": module_cost_per_roll,
+                "key_cost_per_roll": key_per_roll_0,
+                "perm_fee": perm_fee,
+            },
+        }
+        exact_cdf = (
+            pmf_cdf_at(grad_pmf, self.inventory_modules, shift)
+            if self.inventory_modules is not None
+            else 1.0
+        )
+
         return {
             "stage1_modules": x_mod,
             "stage1_keys": x_key,
@@ -1201,6 +1673,10 @@ class SingleGearDPSolver:
             "key_cost_per_roll": key_per_roll_0,
             "perm_module_lock_cost": perm_fee,
             "lock_details": lock_map,
+            "cost_budget": cost_budget,
+            "exact_cdf_prob": exact_cdf,
+            "_grad_pmf": grad_pmf,
+            "_grad_shift": shift,
         }
 
     def get_best_action_for_gear(self, gear: GearState) -> Dict[str, Any]:
@@ -1227,6 +1703,8 @@ class SingleGearDPSolver:
                 "cost_per_roll": 0,
                 "key_cost_per_roll": 0,
                 "perm_module_lock_cost": 0,
+                "cost_budget": self._empty_cost_budget("satisfied"),
+                "exact_cdf_prob": 1.0,
                 "rationale": "该部位已达成目标要求，无需继续洗练。",
             }
 
@@ -1258,4 +1736,8 @@ class SingleGearDPSolver:
             "cost_per_roll": REROLL_MODULE_COST.get(min(len(locks_set), 2), 1),
             "key_cost_per_roll": cost_data["key_cost_per_roll"],
             "perm_module_lock_cost": cost_data["perm_module_lock_cost"],
+            "cost_budget": cost_data["cost_budget"],
+            "exact_cdf_prob": cost_data["exact_cdf_prob"],
+            "_grad_pmf": cost_data.get("_grad_pmf"),
+            "_grad_shift": cost_data.get("_grad_shift", 0),
         }
