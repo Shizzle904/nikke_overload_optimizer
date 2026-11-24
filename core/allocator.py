@@ -16,6 +16,9 @@ from .constants import (
 )
 
 
+MAX_GLOBAL_ALLOC_CANDIDATES = 48
+
+
 class TargetAllocatorMixin:
     """Global stats aggregation, target allocation across 4 pieces, and dynamic deficit conversion."""
 
@@ -226,6 +229,28 @@ class TargetAllocatorMixin:
                     del piece_targets[ev_p][ev_sec]
                     piece_targets[ev_p][attr] = min_t
 
+        # Prune over-claimed primary attributes ONLY when > target_cnt pieces are pushed to
+        # 3-target incomplete grinds (preserving 2-target existing lines such as boots ele).
+        for attr, target_cnt in self.target_counts.items():
+            three_line_owners = [
+                p for p in PIECES
+                if attr in piece_targets[p] and len(piece_targets[p]) >= 3
+            ]
+            while len(three_line_owners) > target_cnt:
+                prune_candidates = [
+                    (_eviction_key(p, attr), p)
+                    for p in three_line_owners
+                    if not set(piece_targets[p].keys()).issubset(
+                        {l.attribute for l in self.gear_set[p].lines if l.attribute}
+                    )
+                ]
+                if not prune_candidates:
+                    break
+                prune_candidates.sort(key=lambda item: item[0])
+                _, worst_p = prune_candidates[0]
+                del piece_targets[worst_p][attr]
+                three_line_owners.remove(worst_p)
+
         if is_primary_satisfied and self.is_secondary_enabled:
             rem_sec = max(0, self.secondary_capacity - global_stats.get("total_secondary_count", 0))
             for p in PIECES:
@@ -373,3 +398,191 @@ class TargetAllocatorMixin:
                 if other_sum + floor_val >= target_sums.get(attr, 0.0) - 1e-4:
                     floor_safe[p].add(attr)
         return floor_safe
+
+    def compute_floor_required_tiers(
+        self, piece_targets: Dict[str, Dict[str, int]], global_stats: Dict[str, Any]
+    ) -> Dict[str, Dict[str, int]]:
+        """Compute minimum retention tier per primary attribute on each piece so global sum stays satisfied if unlocked."""
+        total_sums = global_stats.get("total_sums", {})
+        target_sums = global_stats.get("target_sums", {})
+        satisfied_by_sum = global_stats.get("satisfied_by_sum", {})
+        floor_req: Dict[str, Dict[str, int]] = {p: {} for p in PIECES}
+
+        for p in PIECES:
+            gear = self.gear_set[p]
+            for attr in piece_targets.get(p, {}):
+                if (attr in self.secondary_attrs and attr not in self.target_counts) or not satisfied_by_sum.get(attr, False):
+                    continue
+                curr_val = round(sum(l.value for l in gear.lines if l.attribute == attr), 2)
+                other_sum = round(total_sums.get(attr, 0.0) - curr_val, 2)
+                exact_needed = max(0.0, round(target_sums.get(attr, 0.0) - other_sum, 2))
+                req_t = min_tier_for_value(attr, exact_needed) if exact_needed > 1e-4 else 1
+                floor_req[p][attr] = req_t
+        return floor_req
+
+    def _project_global_stats_for_allocation(
+        self,
+        piece_targets: Dict[str, Dict[str, int]],
+        global_stats: Dict[str, Any],
+        baseline_targets: Optional[Dict[str, Dict[str, int]]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Project global attribute sums & deficits under a candidate allocation relative to baseline.
+        Subtracts line.value ONLY for primary attributes relocated off a donor piece
+        (in baseline_targets[p] and not in piece_targets[p]), preventing phantom-sum leaching
+        without disturbing unrelated baseline attributes.
+        Returns global_stats unchanged when baseline_targets is None.
+        """
+        if baseline_targets is None:
+            return global_stats
+
+        proj_total_sums = dict(global_stats.get("total_sums", {}))
+        target_sums = dict(global_stats.get("target_sums", {}))
+
+        for p in PIECES:
+            gear = self.gear_set[p]
+            base_pri = {a for a in baseline_targets.get(p, {}) if a in self.target_counts}
+            cand_pri = {a for a in piece_targets.get(p, {}) if a in self.target_counts}
+            relocated_off = base_pri - cand_pri
+            if not relocated_off:
+                continue
+            for line in gear.lines:
+                attr = line.attribute
+                if attr and attr in relocated_off:
+                    proj_total_sums[attr] = round(max(0.0, proj_total_sums.get(attr, 0.0) - line.value), 2)
+
+        proj_satisfied_by_sum: Dict[str, bool] = {}
+        proj_sum_deficits: Dict[str, float] = {}
+        for attr, t_sum in target_sums.items():
+            curr = round(proj_total_sums.get(attr, 0.0), 2)
+            is_sat = curr >= t_sum - 1e-4
+            proj_satisfied_by_sum[attr] = is_sat
+            proj_sum_deficits[attr] = max(0.0, round(t_sum - curr, 2)) if not is_sat else 0.0
+
+        proj = dict(global_stats)
+        proj["total_sums"] = proj_total_sums
+        proj["satisfied_by_sum"] = proj_satisfied_by_sum
+        proj["sum_deficits"] = proj_sum_deficits
+        proj["is_primary_satisfied"] = all(proj_satisfied_by_sum.values()) if proj_satisfied_by_sum else True
+        return proj
+
+    @staticmethod
+    def _allocation_primary_sig(piece_targets: Dict[str, Dict[str, int]], target_counts: Dict[str, int]) -> str:
+        return "|".join(
+            f"{p}:{','.join(sorted(a for a in piece_targets.get(p, {}) if a in target_counts))}"
+            for p in PIECES
+        )
+
+    def _generate_global_allocation_candidates(
+        self,
+        baseline_targets: Dict[str, Dict[str, int]],
+        global_stats: Dict[str, Any],
+        baseline_satisfied_pieces: Set[str],
+    ) -> List[Dict[str, Dict[str, int]]]:
+        """
+        Generate up to MAX_GLOBAL_ALLOC_CANDIDATES legal cross-piece target allocations
+        by reassigning primary targets whose required global count is < 4 while keeping
+        already-graduated pieces intact.
+        """
+        if global_stats.get("is_primary_satisfied"):
+            return []
+
+        movable_attrs = [a for a, c in self.target_counts.items() if 1 <= c < 4]
+        if not movable_attrs:
+            return []
+
+        baseline_sig = self._allocation_primary_sig(baseline_targets, self.target_counts)
+        fixed_pri: Dict[str, Set[str]] = {
+            p: {a for a in baseline_targets.get(p, {}) if a in self.target_counts and self.target_counts[a] >= 4}
+            for p in PIECES
+        }
+        baseline_sec: Dict[str, Dict[str, int]] = {
+            p: {
+                a: t for a, t in baseline_targets.get(p, {}).items()
+                if a in self.secondary_attrs and a not in self.target_counts
+            }
+            for p in PIECES
+        }
+
+        attr_subset_options: Dict[str, List[Tuple[str, ...]]] = {}
+        for attr in movable_attrs:
+            req_c = self.target_counts[attr]
+            baseline_owners = {p for p in PIECES if attr in baseline_targets.get(p, {})}
+            pinned = [p for p in PIECES if p in baseline_satisfied_pieces and attr in baseline_targets.get(p, {})]
+            if len(pinned) >= req_c:
+                attr_subset_options[attr] = [tuple(pinned)]
+                continue
+
+            pinned_set = set(pinned)
+            need_extra = req_c - len(pinned)
+            free_pool = [p for p in PIECES if p not in pinned_set]
+
+            raw_subsets: List[Tuple[Tuple[int, ...], Tuple[str, ...]]] = []
+
+            def _comb(start: int, cur: List[str]) -> None:
+                if len(cur) == need_extra:
+                    chosen = tuple(p for p in PIECES if p in pinned_set or p in cur)
+                    overlap = sum(1 for p in chosen if p in baseline_owners)
+                    phys_has = sum(
+                        1 for p in chosen
+                        if any(l.attribute == attr for l in self.gear_set[p].lines)
+                    )
+                    open_slot_score = sum(
+                        (2 if not self.gear_set[p].lines[1].attribute else 0)
+                        + (1 if not self.gear_set[p].lines[2].attribute else 0)
+                        for p in chosen
+                    )
+                    idx_tuple = tuple(PIECES.index(p) for p in chosen)
+                    raw_subsets.append(((-overlap, -phys_has, -open_slot_score, idx_tuple), chosen))
+                    return
+                for i in range(start, len(free_pool)):
+                    cur.append(free_pool[i])
+                    _comb(i + 1, cur)
+                    cur.pop()
+
+            _comb(0, [])
+            raw_subsets.sort(key=lambda item: item[0])
+            attr_subset_options[attr] = [chosen for _, chosen in raw_subsets]
+
+        movable_attrs.sort(key=lambda a: (len(attr_subset_options[a]), PIECES.index(next(iter(attr_subset_options[a][0]), "head")), a))
+
+        seen_sigs: Set[str] = {baseline_sig}
+        candidates: List[Dict[str, Dict[str, int]]] = []
+        loads = {p: len(fixed_pri[p]) for p in PIECES}
+        assigned_sets = {p: set(fixed_pri[p]) for p in PIECES}
+
+        def _backtrack(idx: int) -> None:
+            if len(candidates) >= MAX_GLOBAL_ALLOC_CANDIDATES:
+                return
+            if idx == len(movable_attrs):
+                sig = "|".join(f"{p}:{','.join(sorted(assigned_sets[p]))}" for p in PIECES)
+                if sig in seen_sigs:
+                    return
+                seen_sigs.add(sig)
+                alloc: Dict[str, Dict[str, int]] = {}
+                for p in PIECES:
+                    p_dict = {a: self.min_tiers.get(a, 11) for a in sorted(assigned_sets[p])}
+                    if self.is_secondary_enabled and len(p_dict) < 3:
+                        for sec_a, sec_t in baseline_sec[p].items():
+                            if sec_a not in p_dict and len(p_dict) < 3:
+                                p_dict[sec_a] = sec_t
+                    alloc[p] = p_dict
+                candidates.append(alloc)
+                return
+
+            attr = movable_attrs[idx]
+            for subset in attr_subset_options[attr]:
+                if len(candidates) >= MAX_GLOBAL_ALLOC_CANDIDATES:
+                    return
+                if any(loads[p] >= 3 for p in subset):
+                    continue
+                for p in subset:
+                    loads[p] += 1
+                    assigned_sets[p].add(attr)
+                _backtrack(idx + 1)
+                for p in subset:
+                    assigned_sets[p].remove(attr)
+                    loads[p] -= 1
+
+        _backtrack(0)
+        return candidates

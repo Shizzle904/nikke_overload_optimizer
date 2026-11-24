@@ -11,6 +11,11 @@
 
   let lastSyncedUrl = "";
   let lastSyncedNikkeId = null;
+  let lastSyncedHasGear = false;
+  let emptyGearRetries = 0;
+  let seenRouteUrl = window.location.href;
+  let seenNikkeId = parseInt(new URLSearchParams(window.location.search).get("nikke") || "0", 10);
+  let routeChangedAt = Date.now();
   let isExtracting = false;
 
   // BEGIN AUTO-GENERATED BLABLA_RULES
@@ -43,6 +48,7 @@
   const BLABLA_PROBE_AREAS = [81, 82, 83, 84, 85];
   const INVALID_NAME_EXACT_LIST = ["伺服器選擇", "服务器选择", "選擇伺服器", "选择服务器", "伺服器", "服务器", "篩選", "筛选", "篩選條件", "筛选条件", "篩選器", "筛选器", "排序", "搜尋", "搜索", "重置", "確認", "确认", "取消", "確定", "确定", "關閉", "关闭", "角色詳情", "角色详情", "妮姬圖鑑", "妮姬图鉴", "圖鑑", "图鉴", "改造裝備效果", "改造装备效果", "裝備能力值", "装备能力值", "進入戰鬥時生效", "进入战斗时生效", "登入", "登录", "設定", "设置", "系統設定", "系统设置", "通知", "公告", "首頁", "首页", "blablalink", "shifty", "shiftypad", "serverselect", "selectserver", "filter", "filters", "当前妮姬"];
   const INVALID_NAME_SUBS = ["伺服器", "服务器", "篩選", "筛选", "blablalink", "shifty", "釘宮", "釘宫", "改造裝備", "改造装备", "選擇器", "选择器", "server select"];
+  const BLABLA_TIMING = {"initial_delay_ms": 1800, "route_settle_delay_ms": 1200, "dom_wait_timeout_ms": 3500, "dom_poll_interval_ms": 350, "toggle_expand_delay_ms": 350, "empty_gear_retry_max": 4, "poll_interval_ms": 1500, "manual_tab_load_wait_ms": 2500};
   // END AUTO-GENERATED BLABLA_RULES
   const INVALID_NAME_EXACT = new Set(INVALID_NAME_EXACT_LIST);
 
@@ -167,18 +173,26 @@
     return null;
   }
 
-  async function extractDomGears() {
+  async function extractDomGears(maxWaitMs = 0) {
     try {
-      const toggleBtn = document.querySelector(".btn-toggle, [class*='btn-toggle']");
-      if (toggleBtn && !toggleBtn.classList.contains("expanded")) {
-        toggleBtn.click();
-        await new Promise((r) => setTimeout(r, 150));
-      }
+      const deadline = Date.now() + Math.max(0, maxWaitMs || 0);
+      let headings = [];
+      while (true) {
+        const toggleBtn = document.querySelector(".btn-toggle, [class*='btn-toggle']");
+        if (toggleBtn && !toggleBtn.classList.contains("expanded")) {
+          toggleBtn.click();
+          await new Promise((r) => setTimeout(r, BLABLA_TIMING.toggle_expand_delay_ms));
+        }
 
-      const headings = Array.from(document.querySelectorAll("*")).filter((el) => {
-        const t = (el.innerText || "").trim();
-        return (t === "改造裝備效果" || t === "改造装备效果") && el.children.length === 0;
-      });
+        headings = Array.from(document.querySelectorAll("*")).filter((el) => {
+          const t = (el.innerText || "").trim();
+          return (t === "改造裝備效果" || t === "改造装备效果") && el.children.length === 0;
+        });
+        if (headings.length >= 4 || Date.now() >= deadline) {
+          break;
+        }
+        await new Promise((r) => setTimeout(r, BLABLA_TIMING.dom_poll_interval_ms));
+      }
       if (headings.length < 4) return null;
 
       const pieces = ["head", "torso", "arms", "legs"];
@@ -250,23 +264,48 @@
   }
 
   async function runAutoExtraction(force = false) {
-    if (isExtracting) return;
+    if (isExtracting) return null;
     const currentUrl = window.location.href;
     const p = new URLSearchParams(window.location.search);
     const rawNikkeId = parseInt(p.get("nikke") || "0", 10);
     const op = p.get("openid") || p.get("uid") || "";
 
-    if (!rawNikkeId && !currentUrl.includes("/nikke")) return;
-    if (!force && currentUrl === lastSyncedUrl && rawNikkeId === lastSyncedNikkeId) return;
+    if (!rawNikkeId && !currentUrl.includes("/nikke")) return null;
+    if (!force) {
+      if (currentUrl !== seenRouteUrl || rawNikkeId !== seenNikkeId) {
+        seenRouteUrl = currentUrl;
+        seenNikkeId = rawNikkeId;
+        routeChangedAt = Date.now();
+        emptyGearRetries = 0;
+        lastSyncedHasGear = false;
+        return null;
+      }
+      if (Date.now() - routeChangedAt < BLABLA_TIMING.route_settle_delay_ms) {
+        return null;
+      }
+      if (currentUrl === lastSyncedUrl && rawNikkeId === lastSyncedNikkeId) {
+        if (lastSyncedHasGear || emptyGearRetries >= BLABLA_TIMING.empty_gear_retry_max) {
+          return null;
+        }
+      }
+    }
 
     isExtracting = true;
     try {
       const uid = decodeOpenIdUid(op);
-      const resolvedName = resolveCharacterName(rawNikkeId);
+      const initialName = resolveCharacterName(rawNikkeId);
       const queryData = await fetchApiCharacterDetails(uid, rawNikkeId);
-      const domGears = await extractDomGears();
+      const shouldWaitDom = !queryData && (rawNikkeId > 0 || (initialName && !isInvalidDomName(initialName)));
+      const domGears = await extractDomGears(shouldWaitDom ? BLABLA_TIMING.dom_wait_timeout_ms : 0);
+      const resolvedName = resolveCharacterName(rawNikkeId) || initialName;
 
       if (!rawNikkeId && !domGears && !queryData) return null;
+
+      // Avoid permanently locking SPA route while equipment cards are still hydrating
+      if (!force && !queryData && !domGears && emptyGearRetries + 1 < BLABLA_TIMING.empty_gear_retry_max) {
+        emptyGearRetries += 1;
+        return null;
+      }
 
       if (queryData || domGears || (resolvedName && !isInvalidDomName(resolvedName))) {
         const payload = {
@@ -289,6 +328,8 @@
 
         lastSyncedUrl = currentUrl;
         lastSyncedNikkeId = rawNikkeId;
+        lastSyncedHasGear = Boolean(queryData || domGears);
+        if (!lastSyncedHasGear) emptyGearRetries += 1;
         if (domGears || force) {
           showTransientNotification(domGears ? "已同步装备" : "未穿戴装备", resolvedName, 2800);
         }
@@ -333,7 +374,7 @@
       runAutoExtraction(false);
       ensureFloatingLauncher();
     }
-  }, 1200);
+  }, BLABLA_TIMING.poll_interval_ms);
 
   function initialSetup() {
     setTimeout(() => {
@@ -341,7 +382,7 @@
       if (window.location.pathname.includes("/nikke") || window.location.search.includes("nikke=")) {
         ensureFloatingLauncher();
       }
-    }, 800);
+    }, BLABLA_TIMING.initial_delay_ms);
   }
 
   if (document.readyState === "complete" || document.readyState === "interactive") {

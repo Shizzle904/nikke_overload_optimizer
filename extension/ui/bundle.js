@@ -442,8 +442,26 @@
           return;
         }
 
-        updateSyncBanner(true, "正在读取当前页装备数据...");
-        actions.showToast("正在读取当前页装备数据...");
+        updateSyncBanner(true, "正在等待页面与装备数据加载...");
+        actions.showToast("正在等待页面与装备数据加载...");
+
+        const timingCfg =
+          (global.NIKKE_CONFIG &&
+            global.NIKKE_CONFIG.blablalink &&
+            global.NIKKE_CONFIG.blablalink.timing) ||
+          {};
+        const manualWaitMs = timingCfg.manual_tab_load_wait_ms || 2500;
+        if (activeTab.status === "loading" && chrome.tabs.get) {
+          const loadDeadline = Date.now() + manualWaitMs;
+          while (Date.now() < loadDeadline) {
+            await new Promise((r) => setTimeout(r, 250));
+            const tabState = await new Promise((resolve) => {
+              chrome.tabs.get(activeTab.id, (t) => resolve(chrome.runtime.lastError ? null : t));
+            });
+            if (!tabState || tabState.status === "complete") break;
+          }
+          await new Promise((r) => setTimeout(r, 300));
+        }
 
         let syncSuccess = false;
         let contentAlive = false;
@@ -1808,6 +1826,38 @@
         allTargetsStrip.innerHTML = "";
       }
 
+      let reallocNote = card.querySelector(".gear-realloc-note");
+      if (!reallocNote) {
+        reallocNote = document.createElement("div");
+        reallocNote.className = "gear-realloc-note";
+        card.insertBefore(reallocNote, slotsContainer);
+      }
+      const realloc = res && res.global_reallocation;
+      if (realloc && realloc.active && Array.isArray(realloc.moves) && realloc.moves.length > 0) {
+        const noteMsgs = [];
+        const p90Part = realloc.p90_saving > 0 ? ` · P90 -${realloc.p90_saving} 石` : "";
+        realloc.moves.forEach((m) => {
+          if (m.to_piece === pieceKey) {
+            noteMsgs.push(`全局改派：承接【${_escapeAttr(m.attr_short)}】（原${_escapeAttr(m.from_piece_name)}），全套省 ~${realloc.ev_saving} 石${p90Part}`);
+          } else if (m.from_piece === pieceKey) {
+            noteMsgs.push(`全局改派：【${_escapeAttr(m.attr_short)}】已挪至${_escapeAttr(m.to_piece_name)}，本件降为轻量洗练`);
+          }
+        });
+        if (noteMsgs.length > 0) {
+          reallocNote.style.display = "";
+          reallocNote.innerHTML = noteMsgs.map((msg) => `<span class="realloc-note-line">${msg}</span>`).join("");
+          reallocNote.title = realloc.summary || "";
+        } else {
+          reallocNote.style.display = "none";
+          reallocNote.innerHTML = "";
+          reallocNote.title = "";
+        }
+      } else {
+        reallocNote.style.display = "none";
+        reallocNote.innerHTML = "";
+        reallocNote.title = "";
+      }
+
       const slotChances = ["100%", "50%", "30%"];
       const pieceAct = (res && res.piece_actions && res.piece_actions[pieceKey]) || (res ? res.action_type : "");
 
@@ -1911,9 +1961,15 @@
             posInnerHtml = `<span class="slot-rec-badge rec-key" title="${_escapeAttr(slotHint + " 系统推荐钥匙临时锁: " + reasonTip)}">${UI_SVGS.key("ui-svg-xs")}<span>荐·钥匙锁</span></span>`;
             posKey = `key:${reasonTip}`;
           } else if (isRec && ltype === "module" && (res.unlocks || []).includes(slotIdx)) {
+            const hasKeptRecLocks = Object.keys(recLockMap).length > 0;
+            const unlockTip = pieceAct === "change_effects"
+              ? (hasKeptRecLocks
+                ? `${slotHint} 双锁前/中槽或非目标锁会拖累出货率与花费，建议先解除此模块锁`
+                : `${slotHint} 凑3词条时锁此槽会严重拖累3槽出货率，建议先解除模块锁改0锁重洗`)
+              : `${slotHint} 该词条尚未达标，需先解除模块永久锁才能洗数值`;
             posColClass = "slot-pos-col is-badge-slot";
-            posInnerHtml = `<span class="slot-rec-badge rec-unlock" title="${slotHint} 该词条尚未达标，需先解除模块永久锁才能洗数值">${UI_SVGS.unlock("ui-svg-xs")}<span>解·模块锁</span></span>`;
-            posKey = "unlock-mod";
+            posInnerHtml = `<span class="slot-rec-badge rec-unlock" title="${unlockTip}">${UI_SVGS.unlock("ui-svg-xs")}<span>解·模块锁</span></span>`;
+            posKey = pieceAct === "change_effects" ? "unlock-mod-ce" : "unlock-mod";
           } else if (isRec && ltype === "key") {
             posColClass = "slot-pos-col is-badge-slot";
             posInnerHtml = `<span class="slot-rec-badge rec-unlock" title="${slotHint} 系统建议解锁此栏位">${UI_SVGS.unlock("ui-svg-xs")}<span>解·钥匙锁</span></span>`;

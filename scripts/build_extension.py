@@ -155,6 +155,7 @@ def render_content_rules_block(rules: dict) -> str:
         f"  const BLABLA_PROBE_AREAS = {json.dumps(bl['probe_areas'])};",
         f"  const INVALID_NAME_EXACT_LIST = {json.dumps(bl['invalid_character_names_exact'], ensure_ascii=False)};",
         f"  const INVALID_NAME_SUBS = {json.dumps(bl['invalid_character_name_substrings'], ensure_ascii=False)};",
+        f"  const BLABLA_TIMING = {json.dumps(bl['timing'])};",
         "  // END AUTO-GENERATED BLABLA_RULES",
     ])
 
@@ -181,6 +182,7 @@ def render_inpage_rules_block(rules: dict) -> str:
         f"    const BLABLA_PROBE_AREAS = {json.dumps(bl['probe_areas'])};",
         f"    const OFFICIAL_TIER_VALUES = {json.dumps(rules['tier_values'], ensure_ascii=False)};",
         f"    const ATTR_DEFINITIONS = {json.dumps(bl['attr_definitions'], ensure_ascii=False)};",
+        f"    const BLABLA_TIMING = {json.dumps(bl['timing'])};",
         "    // END AUTO-GENERATED INPAGE_RULES",
     ])
 

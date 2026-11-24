@@ -685,7 +685,17 @@
       "未獲得效果",
       "未获得效果",
       "未生效"
-    ]
+    ],
+    "timing": {
+      "initial_delay_ms": 1800,
+      "route_settle_delay_ms": 1200,
+      "dom_wait_timeout_ms": 3500,
+      "dom_poll_interval_ms": 350,
+      "toggle_expand_delay_ms": 350,
+      "empty_gear_retry_max": 4,
+      "poll_interval_ms": 1500,
+      "manual_tab_load_wait_ms": 2500
+    }
   }
 };
   global.NIKKE_CONFIG = GAME_CONFIG;

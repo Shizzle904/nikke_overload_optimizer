@@ -4,14 +4,14 @@ Composes potential analysis, target allocation, single-gear MDP solving, and dec
 """
 
 import math
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from .allocator import TargetAllocatorMixin
 from .constants import ATTRIBUTE_NAMES_CN, ATTRIBUTE_PRIORITIES, ATTRIBUTE_SHORT_CN, PIECES, PIECE_NAMES_CN
 from .mdp_solver import SingleGearDPSolver
 from .mechanics import GearState
 from .potential import PotentialAnalysisMixin
-from .prob_math import convolve_sparse_pmfs, pmf_cdf_at
+from .prob_math import convolve_sparse_pmfs, pmf_cdf_at, pmf_quantile
 
 
 class OverloadOptimizer(PotentialAnalysisMixin, TargetAllocatorMixin):
@@ -82,6 +82,8 @@ class OverloadOptimizer(PotentialAnalysisMixin, TargetAllocatorMixin):
             "short_term_modules": 0.0, "short_term_p90_modules": 0, "short_term_p95_modules": 0,
             "graduation_p90_modules": 0, "graduation_p95_modules": 0, "piece_exact_cdf_prob": 1.0,
             "total_remaining_modules": 0.0, "total_remaining_keys": 0,
+            "total_remaining_p50_modules": 0, "total_remaining_p90_modules": 0,
+            "global_reallocation": {"active": False, "moves": [], "summary": ""},
             "formula_modules": "0.0 + 0.0 = 0.0", "formula_keys": "0 + 0 = 0",
             "lock_mode": self.lock_mode, "strategy_mode": self.strategy_mode,
             "rationale": (
@@ -175,11 +177,15 @@ class OverloadOptimizer(PotentialAnalysisMixin, TargetAllocatorMixin):
         best_plan: Dict[str, Any], global_stats: Dict[str, Any],
         recommended_unlocks: List[int], recommended_lock_details: List[Dict[str, Any]],
         grad_p90: int, grad_p95: int, speed_warning: Dict[str, Any],
+        global_reallocation: Optional[Dict[str, Any]] = None,
     ) -> str:
         """Assemble concise rationale lines without residual system emojis."""
         mode_title = "**速成达标**" if self.strategy_mode == "speed" else "**极限上限**"
         action_short = "变更效果" if best_plan["recommended_action"] == "change_effects" else "重设数值"
         lines = [f"{mode_title}：当前最推荐洗练【{PIECE_NAMES_CN[best_p]}】执行 **{action_short}**。"]
+
+        if global_reallocation and global_reallocation.get("active") and global_reallocation.get("summary"):
+            lines.append(f"**全局跨件改派**：{global_reallocation['summary']}。")
 
         if global_stats.get("is_primary_satisfied", False) and not global_stats.get("is_all_satisfied", False):
             lines.append(f"**副词条补充阶段**：主词条总和已全部达成！正在为【{PIECE_NAMES_CN[best_p]}】补充副词条冲刺 12 词条。")
@@ -193,14 +199,38 @@ class OverloadOptimizer(PotentialAnalysisMixin, TargetAllocatorMixin):
             if recommended_lock_details:
                 lock_descs = [f"{ld['slot'] + 1}槽 {ld['attr_short']}T{ld['tier']} -> {'模块锁' if ld['lock_type'] == 'module' else '钥匙锁'} ({ld['reason']})" for ld in recommended_lock_details]
                 lines.append("**EV 混锁建议**：" + "；".join(lock_descs) + "。")
-        elif recommended_lock_details:
-            lock_descs = [f"{ld['slot'] + 1}槽 {ld['attr_short']}T{ld['tier']} -> {'模块锁' if ld['lock_type'] == 'module' else '钥匙锁'} ({ld['reason']})" for ld in recommended_lock_details]
-            lines.append("**智能锁位分配**：" + "；".join(lock_descs) + "。")
+            rec_lock_set = {ld["slot"] for ld in recommended_lock_details}
+            low_met_unlocked = [
+                f"{idx + 1}槽 {ATTRIBUTE_SHORT_CN.get(line.attribute, line.attribute or '')}T{line.tier}"
+                for idx, line in enumerate(chosen_gear.lines)
+                if idx not in rec_lock_set
+                and line.lock_type != "module"
+                and line.attribute in best_analysis["assigned_targets"]
+                and line.tier >= best_analysis["assigned_targets"][line.attribute]
+                and line.tier < 11
+            ]
+            if low_met_unlocked:
+                lines.append(
+                    "**低阶已达标槽不锁**："
+                    + "、".join(low_met_unlocked)
+                    + " 虽已满足当前总和/门槛，但锁住会拉高每抽耗石；不锁顺带重随可显著省石并顺手拉高阶数。"
+                )
         else:
-            lines.append("**0 锁直接洗**：仅 1 石/抽，利用 2/3 槽稀缺位置出高价值词条再锁。")
-            if chosen_gear.lines[0].attribute in best_analysis["assigned_targets"] and chosen_gear.lines[0].tier < 12:
-                s1_attr = ATTRIBUTE_SHORT_CN.get(chosen_gear.lines[0].attribute, "")
-                lines.append(f"**1 槽白字不锁**：1 槽【{s1_attr} T{chosen_gear.lines[0].tier}】100% 必出，白字不值得浪费锁资源。")
+            mod_unlocks_ce = [u for u in recommended_unlocks if chosen_gear.lines[u].lock_type == "module"]
+            if recommended_lock_details:
+                lock_descs = [f"{ld['slot'] + 1}槽 {ld['attr_short']}T{ld['tier']} -> {'模块锁' if ld['lock_type'] == 'module' else '钥匙锁'} ({ld['reason']})" for ld in recommended_lock_details]
+                lines.append("**智能锁位分配**：" + "；".join(lock_descs) + "。")
+                if mod_unlocks_ce:
+                    unlock_descs_ce = [f"{u + 1}槽 {ATTRIBUTE_SHORT_CN.get(chosen_gear.lines[u].attribute, chosen_gear.lines[u].attribute or '')}T{chosen_gear.lines[u].tier}" for u in mod_unlocks_ce]
+                    lines.append("**建议先解除多余前/中槽模块锁**：" + "、".join(unlock_descs_ce) + "，仅保留高价值锁定槽以降低 3 槽(30%)卡槽成本与长尾风险。")
+            else:
+                if mod_unlocks_ce:
+                    unlock_descs_ce = [f"{u + 1}槽 {ATTRIBUTE_SHORT_CN.get(chosen_gear.lines[u].attribute, chosen_gear.lines[u].attribute or '')}T{chosen_gear.lines[u].tier}" for u in mod_unlocks_ce]
+                    lines.append("**建议解锁前/中槽模块锁改0锁重洗**：" + "、".join(unlock_descs_ce) + " 在 3 词条目标下锁住会严重压低 3 槽(30%)出货率并抬高总耗石，建议先解除模块锁，以 0 锁(1石/抽)优先赌 3 槽出货后再锁。")
+                lines.append("**0 锁直接洗**：仅 1 石/抽，利用 2/3 槽稀缺位置出高价值词条再锁。")
+                if chosen_gear.lines[0].attribute in best_analysis["assigned_targets"] and chosen_gear.lines[0].tier < 12:
+                    s1_attr = ATTRIBUTE_SHORT_CN.get(chosen_gear.lines[0].attribute, "")
+                    lines.append(f"**1 槽白字不锁**：1 槽【{s1_attr} T{chosen_gear.lines[0].tier}】100% 必出，白字不值得浪费锁资源。")
 
         if speed_warning["active"]:
             lines.append(f"**后期路线风险提醒**：{speed_warning['reason']}")
@@ -210,34 +240,61 @@ class OverloadOptimizer(PotentialAnalysisMixin, TargetAllocatorMixin):
             lines.append(f"**花费拆解**：洗词条阶段 **~{best_plan['stage1_modules']} 颗石头** + 单独洗数值阶段 **~{best_plan['stage2_modules']} 颗石头** = 总计 **~{best_plan['expected_modules']} 颗石头**（90% 概率 ≤{grad_p90} 石 / 95% ≤{grad_p95} 石）。")
         return "\n\n".join(lines)
 
-    def compute_next_best_action(self) -> Dict[str, Any]:
-        """Find globally optimal next piece, action, per-slot locks, cost budgets, and decision tree."""
-        global_stats = self.get_global_stats()
-        piece_potentials = self.compute_piece_potentials(global_stats)
-        ceiling_analysis = self.compute_ceiling_analysis(global_stats=global_stats, potentials=piece_potentials)
+    def _compute_global_p50_p90(self, global_pmf_pairs: List[Any], total_ev: float) -> Tuple[int, int]:
+        if not global_pmf_pairs:
+            return 0, 0
+        if len(global_pmf_pairs) == 1:
+            pmf, shift = global_pmf_pairs[0]
+            s = int(shift or 0)
+            p50 = pmf_quantile(pmf, 0.50, shift=s)
+            p90 = max(p50, pmf_quantile(pmf, 0.90, shift=s))
+            return p50, p90
+        cap = min(3000, max(400, int(math.ceil(float(total_ev or 0.0) * 3.5 + 120))))
+        g_pmf, g_shift = convolve_sparse_pmfs(global_pmf_pairs, max_cap=cap)
+        p50 = pmf_quantile(g_pmf, 0.50, shift=g_shift)
+        p90 = max(p50, pmf_quantile(g_pmf, 0.90, shift=g_shift))
+        return p50, p90
 
-        if not self.target_counts:
-            return self._terminal_action_payload("no_targets", piece_potentials, global_stats, ceiling_analysis)
-        if global_stats["is_all_satisfied"]:
-            return self._terminal_action_payload("completed", piece_potentials, global_stats, ceiling_analysis)
+    def _evaluate_allocation(
+        self,
+        piece_targets: Dict[str, Dict[str, int]],
+        global_stats: Dict[str, Any],
+        piece_potentials: Dict[str, Any],
+        sec_pool: List[str],
+        baseline_targets: Optional[Dict[str, Dict[str, int]]] = None,
+    ) -> Dict[str, Any]:
+        proj_stats = (
+            self._project_global_stats_for_allocation(piece_targets, global_stats, baseline_targets)
+            if baseline_targets is not None
+            else global_stats
+        )
+        eff_targets_map, target_details_map, sec_needed_map = self.compute_effective_piece_targets(piece_targets, proj_stats)
+        floor_safe_map = self.compute_floor_safe_attrs(piece_targets, proj_stats)
+        floor_req_map = self.compute_floor_required_tiers(piece_targets, proj_stats)
+        urgencies = self._get_attr_urgencies(proj_stats)
 
-        piece_targets = self.allocate_targets_to_pieces(global_stats)
-        eff_targets_map, target_details_map, sec_needed_map = self.compute_effective_piece_targets(piece_targets, global_stats)
-        floor_safe_map = self.compute_floor_safe_attrs(piece_targets, global_stats)
-        urgencies = self._get_attr_urgencies(global_stats)
-        sec_pool = self.secondary_attrs if self.is_secondary_enabled else []
-
-        pieces_analysis, piece_cost_budgets, piece_lock_maps, piece_actions = {}, {}, {}, {}
+        pieces_analysis: Dict[str, Any] = {}
+        piece_cost_budgets: Dict[str, Any] = {}
+        piece_lock_maps: Dict[str, Any] = {}
+        piece_actions: Dict[str, str] = {}
+        satisfied_pieces: Set[str] = set()
+        pinned_pieces: Set[str] = set()
         total_rem_mods, total_rem_keys = 0.0, 0
         global_pmf_pairs: List[Any] = []
 
         for p in PIECES:
             gear, targets_for_p, sec_needed_p = self.gear_set[p], eff_targets_map[p], sec_needed_map[p]
+            pri_assigned = {a for a in piece_targets.get(p, {}) if a in self.target_counts}
+            present_attrs = {l.attribute for l in gear.lines if l.attribute}
+            if pri_assigned and all(a in present_attrs for a in pri_assigned):
+                pinned_pieces.add(p)
+
             solver = SingleGearDPSolver(
                 targets_for_p, lock_mode=self.lock_mode, strategy_mode=self.strategy_mode,
                 secondary_pool=sec_pool, secondary_needed=sec_needed_p, secondary_min_tier=self.secondary_min_tier,
                 inventory_modules=self.inventory_modules, inventory_keys=self.inventory_keys,
                 attr_urgencies=urgencies, floor_safe_attrs=floor_safe_map[p],
+                floor_required_tiers=floor_req_map[p],
             )
             plan = solver.get_best_action_for_gear(gear)
             curr_sat, target_sat = solver.count_satisfied_targets(gear), len(targets_for_p) + sec_needed_p
@@ -247,7 +304,7 @@ class OverloadOptimizer(PotentialAnalysisMixin, TargetAllocatorMixin):
             for td in target_details_map[p]:
                 if td["is_secondary"]:
                     continue
-                glob_def = global_stats["sum_deficits"].get(td["attr"], 0.0)
+                glob_def = proj_stats["sum_deficits"].get(td["attr"], 0.0)
                 if glob_def > 0 and td["min_value"] > 0:
                     val_gap = min(glob_def, max(0.0, td["min_value"] - td["current_value"]))
                     piece_val_gain += val_gap
@@ -269,7 +326,7 @@ class OverloadOptimizer(PotentialAnalysisMixin, TargetAllocatorMixin):
             if needed_gain > 0 and plan["recommended_action"] != "none":
                 total_rem_mods += plan["expected_modules"]
                 total_rem_keys += plan["expected_keys"]
-                if self.inventory_modules is not None and plan.get("_grad_pmf"):
+                if plan.get("_grad_pmf"):
                     global_pmf_pairs.append((plan["_grad_pmf"], plan.get("_grad_shift", 0)))
 
             plan.pop("_grad_pmf", None)
@@ -279,6 +336,8 @@ class OverloadOptimizer(PotentialAnalysisMixin, TargetAllocatorMixin):
                 piece_cost_budgets[p] = self._default_piece_budget("no_targets")
             elif plan.get("is_satisfied") or (needed_gain == 0 and plan.get("recommended_action") == "none"):
                 piece_cost_budgets[p] = self._default_piece_budget("satisfied")
+                satisfied_pieces.add(p)
+                pinned_pieces.add(p)
             else:
                 piece_cost_budgets[p] = plan.get("cost_budget") or self._default_piece_budget("satisfied")
 
@@ -286,9 +345,10 @@ class OverloadOptimizer(PotentialAnalysisMixin, TargetAllocatorMixin):
             piece_actions[p] = p_action
             p_locks = list(plan.get("lock_indices") or [])
             p_lock_types = dict(plan.get("lock_types") or {})
+            allow_unlock_p = set(plan.get("allow_unlock_perm") or [])
             if p_action == "change_effects":
                 for idx, line in enumerate(gear.lines):
-                    if line.lock_type == "module":
+                    if line.lock_type == "module" and idx not in allow_unlock_p:
                         if idx not in p_locks:
                             p_locks.append(idx)
                         p_lock_types[idx] = "module"
@@ -310,6 +370,114 @@ class OverloadOptimizer(PotentialAnalysisMixin, TargetAllocatorMixin):
                 "plan": plan, "roi": roi,
             }
 
+        return {
+            "piece_targets": piece_targets,
+            "target_details_map": target_details_map,
+            "pieces_analysis": pieces_analysis,
+            "piece_cost_budgets": piece_cost_budgets,
+            "piece_lock_maps": piece_lock_maps,
+            "piece_actions": piece_actions,
+            "satisfied_pieces": satisfied_pieces,
+            "pinned_pieces": pinned_pieces,
+            "total_rem_mods": total_rem_mods,
+            "total_rem_keys": total_rem_keys,
+            "global_pmf_pairs": global_pmf_pairs,
+        }
+
+    def compute_next_best_action(self) -> Dict[str, Any]:
+        """Find globally optimal next piece, action, per-slot locks, cost budgets, and decision tree."""
+        global_stats = self.get_global_stats()
+        piece_potentials = self.compute_piece_potentials(global_stats)
+        ceiling_analysis = self.compute_ceiling_analysis(global_stats=global_stats, potentials=piece_potentials)
+
+        if not self.target_counts:
+            return self._terminal_action_payload("no_targets", piece_potentials, global_stats, ceiling_analysis)
+        if global_stats["is_all_satisfied"]:
+            return self._terminal_action_payload("completed", piece_potentials, global_stats, ceiling_analysis)
+
+        sec_pool = self.secondary_attrs if self.is_secondary_enabled else []
+        baseline_targets = self.allocate_targets_to_pieces(global_stats)
+        baseline_eval = self._evaluate_allocation(baseline_targets, global_stats, piece_potentials, sec_pool)
+        baseline_ev = round(baseline_eval["total_rem_mods"], 1)
+        baseline_keys = int(round(baseline_eval["total_rem_keys"]))
+        baseline_p50, baseline_p90 = self._compute_global_p50_p90(baseline_eval["global_pmf_pairs"], baseline_ev)
+
+        chosen_eval = baseline_eval
+        chosen_ev = baseline_ev
+        chosen_p50 = baseline_p50
+        chosen_p90 = baseline_p90
+        global_reallocation: Dict[str, Any] = {"active": False, "moves": [], "summary": ""}
+
+        candidates = self._generate_global_allocation_candidates(baseline_targets, global_stats, baseline_eval["pinned_pieces"])
+        if candidates:
+            best_cand = None
+            for cand_targets in candidates:
+                cand_sig = self._allocation_primary_sig(cand_targets, self.target_counts)
+                cand_eval = self._evaluate_allocation(cand_targets, global_stats, piece_potentials, sec_pool, baseline_targets=baseline_targets)
+                cand_ev = round(cand_eval["total_rem_mods"], 1)
+                cand_keys = int(round(cand_eval["total_rem_keys"]))
+                ev_saving = round(baseline_ev - cand_ev, 1)
+                if ev_saving < 3.0:
+                    continue
+                if self.lock_mode == "key" and cand_keys > baseline_keys and ev_saving < 5.0:
+                    continue
+                cand_p50, cand_p90 = self._compute_global_p50_p90(cand_eval["global_pmf_pairs"], cand_ev)
+                if cand_p90 > baseline_p90:
+                    continue
+                p90_saving = baseline_p90 - cand_p90
+                if not (ev_saving >= max(5.0, baseline_ev * 0.08) or (ev_saving >= 3.0 and p90_saving >= 20)):
+                    continue
+                rank_key = (cand_ev, cand_p90, cand_keys, cand_sig)
+                if best_cand is None or rank_key < best_cand[0]:
+                    best_cand = (rank_key, cand_eval, cand_ev, cand_p50, cand_p90, ev_saving, p90_saving)
+
+            if best_cand is not None:
+                _, chosen_eval, chosen_ev, chosen_p50, chosen_p90, win_ev_sav, win_p90_sav = best_cand
+                chosen_targets = chosen_eval["piece_targets"]
+                moves: List[Dict[str, str]] = []
+                for attr in self.target_counts:
+                    from_ps = [p for p in PIECES if (attr in baseline_targets.get(p, {})) and (attr not in chosen_targets.get(p, {}))]
+                    to_ps = [p for p in PIECES if (attr not in baseline_targets.get(p, {})) and (attr in chosen_targets.get(p, {}))]
+                    for fp, tp in zip(from_ps, to_ps):
+                        moves.append({
+                            "attr": attr,
+                            "attr_short": ATTRIBUTE_SHORT_CN.get(attr, attr),
+                            "from_piece": fp,
+                            "from_piece_name": PIECE_NAMES_CN[fp],
+                            "to_piece": tp,
+                            "to_piece_name": PIECE_NAMES_CN[tp],
+                        })
+                move_str = "、".join(
+                    f"将【{m['attr_short']}】从{m['from_piece_name']}挪至{m['to_piece_name']}"
+                    for m in moves
+                )
+                if move_str:
+                    summary = f"{move_str}，全套总期望省 ~{win_ev_sav} 石"
+                    if win_p90_sav > 0:
+                        summary += f"（P90 降 {win_p90_sav} 石：{baseline_p90}→{chosen_p90} 石）"
+                else:
+                    summary = f"全套重分配总期望省 ~{win_ev_sav} 石"
+                global_reallocation = {
+                    "active": True,
+                    "ev_saving": win_ev_sav,
+                    "p90_saving": win_p90_sav,
+                    "baseline_ev": baseline_ev,
+                    "optimized_ev": chosen_ev,
+                    "baseline_p90": baseline_p90,
+                    "optimized_p90": chosen_p90,
+                    "moves": moves,
+                    "summary": summary,
+                }
+
+        pieces_analysis = chosen_eval["pieces_analysis"]
+        piece_cost_budgets = chosen_eval["piece_cost_budgets"]
+        piece_lock_maps = chosen_eval["piece_lock_maps"]
+        piece_actions = chosen_eval["piece_actions"]
+        target_details_map = chosen_eval["target_details_map"]
+        total_rem_mods = chosen_eval["total_rem_mods"]
+        total_rem_keys = chosen_eval["total_rem_keys"]
+        global_pmf_pairs = chosen_eval["global_pmf_pairs"]
+
         pieces_with_sub2_satisfied = [p for p in PIECES if pieces_analysis[p]["currently_satisfied"] < min(2, len(pieces_analysis[p]["assigned_targets"]))]
         best_p, best_score = None, -9999.0
         for p in PIECES:
@@ -330,9 +498,10 @@ class OverloadOptimizer(PotentialAnalysisMixin, TargetAllocatorMixin):
         lock_types_raw = dict(best_plan.get("lock_types", {}))
         lock_details_raw = dict(best_plan.get("lock_details", {}))
 
+        best_allow_unlock = set(best_plan.get("allow_unlock_perm") or [])
         if best_plan["recommended_action"] == "change_effects":
             for idx, line in enumerate(chosen_gear.lines):
-                if line.lock_type == "module":
+                if line.lock_type == "module" and idx not in best_allow_unlock:
                     if idx not in recommended_locks:
                         recommended_locks.append(idx)
                     lock_types_raw[idx] = "module"
@@ -345,7 +514,7 @@ class OverloadOptimizer(PotentialAnalysisMixin, TargetAllocatorMixin):
         recommended_unlocks = [
             idx for idx, line in enumerate(chosen_gear.lines)
             if idx not in recommended_locks and line.lock_type in ("key", "module", "locked")
-            and (line.lock_type != "module" or best_plan["recommended_action"] == "reset_attributes")
+            and (line.lock_type != "module" or best_plan["recommended_action"] == "reset_attributes" or idx in best_allow_unlock)
         ]
         recommended_lock_map = {str(idx): lock_types_raw.get(idx, "key") for idx in recommended_locks}
         recommended_lock_details = [
@@ -375,7 +544,7 @@ class OverloadOptimizer(PotentialAnalysisMixin, TargetAllocatorMixin):
                 global_exact_cdf_prob = pmf_cdf_at(g_pmf, self.inventory_modules, shift=g_shift)
         else:
             global_exact_cdf_prob = 1.0
-        rationale = self._build_rationale(best_p, chosen_gear, best_analysis, best_plan, global_stats, recommended_unlocks, recommended_lock_details, grad_p90, grad_p95, speed_warning)
+        rationale = self._build_rationale(best_p, chosen_gear, best_analysis, best_plan, global_stats, recommended_unlocks, recommended_lock_details, grad_p90, grad_p95, speed_warning, global_reallocation=global_reallocation)
         decision_tree = self._build_decision_tree(best_p, chosen_gear, best_plan, best_analysis["target_details"], recommended_locks)
 
         return {
@@ -398,6 +567,8 @@ class OverloadOptimizer(PotentialAnalysisMixin, TargetAllocatorMixin):
             "piece_exact_cdf_prob": best_plan.get("exact_cdf_prob", 1.0),
             "global_exact_cdf_prob": global_exact_cdf_prob,
             "total_remaining_modules": round(total_rem_mods, 1), "total_remaining_keys": int(round(total_rem_keys)),
+            "total_remaining_p50_modules": chosen_p50, "total_remaining_p90_modules": chosen_p90,
+            "global_reallocation": global_reallocation,
             "formula_modules": best_plan["formula_modules"], "formula_keys": best_plan["formula_keys"],
             "lock_mode": self.lock_mode, "strategy_mode": self.strategy_mode,
             "rationale": rationale, "decision_tree": decision_tree,

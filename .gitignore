@@ -8,6 +8,7 @@ _backup_*/
 userdata/
 *.pem
 *.crx
+extension.zip
 *.exe
 *.log
 *.tmp

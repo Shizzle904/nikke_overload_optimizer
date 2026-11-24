@@ -14,11 +14,13 @@
   var REROLL_MODULE_COST = C.REROLL_MODULE_COST;
   var CUSTOM_LOCK_KEY_COST = C.CUSTOM_LOCK_KEY_COST;
   var CUSTOM_MODULE_PERM_LOCK_COST = C.CUSTOM_MODULE_PERM_LOCK_COST;
+  var TIER_WEIGHTS = C.TIER_WEIGHTS;
   var compute_effective_exchange_rate = PMF.compute_effective_exchange_rate;
   var pmf_quantile = PMF.pmf_quantile;
   var pmf_cdf_at = PMF.pmf_cdf_at;
   var summarize_pmf_distribution = PMF.summarize_pmf_distribution;
   var geometric_quantile_rolls = PMF.geometric_quantile_rolls;
+  var convolve_sparse_pmfs = PMF.convolve_sparse_pmfs;
   var compute_prob_hitting_any_target = S1.compute_prob_hitting_any_target;
 
   var _GEAR_ACTION_LRU = new Map();
@@ -36,7 +38,8 @@
       inventory_modules = null,
       inventory_keys = null,
       attr_urgencies = null,
-      floor_safe_attrs = null
+      floor_safe_attrs = null,
+      floor_required_tiers = null
     ) {
       this.target_attrs = Object.assign({}, target_attrs || {});
       this.target_keys = Object.keys(this.target_attrs);
@@ -50,6 +53,7 @@
       this.inventory_keys = inventory_keys;
       this.attr_urgencies = Object.assign({}, attr_urgencies || {});
       this.floor_safe_attrs = new Set(floor_safe_attrs || []);
+      this.floor_required_tiers = Object.assign({}, floor_required_tiers || {});
     }
 
     /** Determine lock_type ('key' vs 'module') per selected slot via EV break-even analysis. */
@@ -295,14 +299,63 @@
         var perm_fee = Object.values(lock_map).reduce(function (s, info) { return s + info.perm_module_fee; }, 0);
         var key_per_roll_0 = Object.values(lock_map).reduce(function (s, info) { return s + info.key_per_roll; }, 0);
 
+        var rec_mods_extra = 0.0;
+        var rec_keys_extra = 0.0;
+        var rec_pmf_pairs = [];
+        for (var ridx = 0; ridx < gear.lines.length; ridx++) {
+          if (lockSet.has(ridx)) continue;
+          var rline = gear.lines[ridx];
+          var rattr = rline && rline.attribute;
+          if (!rattr) continue;
+          var rmin_t, eff_req_t;
+          if (rattr in this.target_attrs) {
+            rmin_t = this.target_attrs[rattr];
+            eff_req_t = Math.max(rmin_t, this.floor_required_tiers[rattr] || 1);
+          } else if (this.secondary_needed > 0 && this.secondary_pool.includes(rattr)) {
+            rmin_t = this.secondary_min_tier;
+            eff_req_t = rmin_t;
+          } else {
+            continue;
+          }
+          if (rline.tier < rmin_t) continue;
+          if (eff_req_t >= 2) {
+            var p_ok = 0.0;
+            for (var twi = eff_req_t - 1; twi < TIER_WEIGHTS.length; twi++) p_ok += TIER_WEIGHTS[twi];
+            p_ok = Math.max(0.0, Math.min(1.0, p_ok));
+            var p_retry = this._average_retry_prob_for_tier(eff_req_t);
+            var rec_locks = Math.min(2, lockSet.size + s2_data.n_unmet);
+            var rec_step_mod = Math.round(REROLL_MODULE_COST[rec_locks] || 1);
+            var rec_rolls = (1.0 - p_ok) / Math.max(1e-6, p_retry);
+            rec_mods_extra += rec_rolls * rec_step_mod;
+            if (this.lock_mode !== 'module') {
+              var rec_k_roll = 0;
+              for (var rlk = 1; rlk <= rec_locks; rlk++) rec_k_roll += (CUSTOM_LOCK_KEY_COST[rlk] || 0);
+              rec_keys_extra += rec_rolls * rec_k_roll;
+            }
+            var cap_rec = Math.min(1500, Math.max(120, Math.ceil(rec_rolls * rec_step_mod * 6 + 60)));
+            var pmf_rec = new Float64Array(cap_rec + 1);
+            pmf_rec[0] = p_ok;
+            for (var rk = 1; rk * rec_step_mod <= cap_rec; rk++) {
+              pmf_rec[rk * rec_step_mod] = (1.0 - p_ok) * Math.pow(1.0 - p_retry, rk - 1) * p_retry;
+            }
+            rec_pmf_pairs.push({ pmf: pmf_rec, shift: 0 });
+          }
+        }
+
         var x_mod = 0.0;
         var x_key = 0;
-        var y_mod = Number((perm_fee + s2_data.expected_modules_rolls).toFixed(1));
-        var y_key = Math.round(s2_rolls * key_per_roll_0 + s2_data.extra_keys_rolls);
+        var y_mod = Number((perm_fee + s2_data.expected_modules_rolls + rec_mods_extra).toFixed(1));
+        var y_key = Math.round(s2_rolls * key_per_roll_0 + s2_data.extra_keys_rolls + rec_keys_extra);
         var z_mod = Number((x_mod + y_mod).toFixed(1));
         var z_key = x_key + y_key;
 
-        var grad_pmf = s2_data.pmf;
+        var grad_pmf;
+        if (rec_pmf_pairs.length > 0) {
+          var cap_grad = Math.min(3000, Math.max(240, Math.ceil(y_mod * 3.6 + 80)));
+          grad_pmf = convolve_sparse_pmfs([{ pmf: s2_data.pmf, shift: 0 }].concat(rec_pmf_pairs), cap_grad).pmf;
+        } else {
+          grad_pmf = s2_data.pmf;
+        }
         var shift = Math.round(perm_fee);
         var grad_p50 = pmf_quantile(grad_pmf, 0.50, shift, module_cost_per_roll);
         var grad_p90 = Math.max(grad_p50, pmf_quantile(grad_pmf, 0.90, shift, module_cost_per_roll));
@@ -509,6 +562,9 @@
         return k + '=' + this.attr_urgencies[k];
       }, this).join(',');
       var safeSig = Array.from(this.floor_safe_attrs).sort().join(',');
+      var freqSig = Object.keys(this.floor_required_tiers).sort().map(function (k) {
+        return k + '=' + this.floor_required_tiers[k];
+      }, this).join(',');
       return [
         linesSig,
         targetSig,
@@ -519,6 +575,7 @@
         this.secondary_min_tier,
         urgSig,
         safeSig,
+        freqSig,
         this.inventory_modules === null || this.inventory_modules === undefined ? 'null' : String(this.inventory_modules),
         this.inventory_keys === null || this.inventory_keys === undefined ? 'null' : String(this.inventory_keys)
       ].join('#');
@@ -552,6 +609,7 @@
           perm_module_lock_cost: 0,
           cost_budget: this._empty_cost_budget('satisfied'),
           exact_cdf_prob: 1.0,
+          allow_unlock_perm: [],
           rationale: '该部位已达成目标要求，无需继续洗练。'
         };
       } else {
@@ -560,6 +618,163 @@
         var locks_set = new Set(ranked_locks);
 
         var cost_data = this.evaluate_lock_candidate_cost(gear, locks_set, act);
+        var allow_unlock_perm = [];
+
+        if (act === 'change_effects' && locks_set.size >= 1) {
+          var orig_locks = new Set(locks_set);
+          var _selfEv = this;
+          var _is_assigned_target = function (line) {
+            var attr = line && line.attribute;
+            return Boolean(
+              attr && (
+                (attr in _selfEv.target_attrs) ||
+                (_selfEv.secondary_needed > 0 && _selfEv.secondary_pool.includes(attr))
+              )
+            );
+          };
+          var _cmpTuples = function (a, b) {
+            for (var ti = 0; ti < Math.min(a.length, b.length); ti++) {
+              if (a[ti] !== b[ti]) return a[ti] - b[ti];
+            }
+            return a.length - b.length;
+          };
+
+          var cand_by_key = {};
+          var orig_arr = Array.from(orig_locks).sort(function (a, b) { return a - b; });
+          var non_target_droppable = orig_arr.filter(function (idx) {
+            return !_is_assigned_target(gear.lines[idx]) && gear.lines[idx].tier < 12;
+          });
+          if (non_target_droppable.length > 0) {
+            var nt_drop_set = new Set(non_target_droppable);
+            var sub_nt = new Set(orig_arr.filter(function (idx) { return !nt_drop_set.has(idx); }));
+            var nt_key = Array.from(sub_nt).sort(function (a, b) { return a - b; });
+            cand_by_key[nt_key.join(',')] = { keyArr: nt_key, set: sub_nt };
+          }
+
+          var s3_is_target = Boolean(gear.lines.length > 2 && _is_assigned_target(gear.lines[2]));
+          if (
+            (this.target_keys.length + this.secondary_needed) >= 3 &&
+            !orig_locks.has(2) &&
+            !s3_is_target
+          ) {
+            var maxMask = (1 << orig_arr.length) - 1;
+            for (var mask = 0; mask < maxMask; mask++) {
+              var subArr = [];
+              for (var bit = 0; bit < orig_arr.length; bit++) {
+                if ((mask >> bit) & 1) subArr.push(orig_arr[bit]);
+              }
+              var subSet = new Set(subArr);
+              var allDroppable = orig_arr.every(function (d) {
+                return subSet.has(d) || gear.lines[d].tier < 12;
+              });
+              if (allDroppable) {
+                cand_by_key[subArr.join(',')] = { keyArr: subArr, set: subSet };
+              }
+            }
+          }
+
+          var candEntries = Object.values(cand_by_key).sort(function (a, b) {
+            return (a.keyArr.length - b.keyArr.length) || _cmpTuples(a.keyArr, b.keyArr);
+          });
+
+          var best_choice = null;
+          for (var ci = 0; ci < candEntries.length; ci++) {
+            var entry = candEntries[ci];
+            var cand_set = entry.set;
+            var cand_cost = this.evaluate_lock_candidate_cost(gear, cand_set, 'change_effects');
+            var dropped = orig_arr.filter(function (idx) { return !cand_set.has(idx); });
+            var dropped_perm_cnt = dropped.filter(function (idx) {
+              return gear.lines[idx].lock_type === 'module';
+            }).length;
+            var margin = dropped_perm_cnt > 0 ? (1.5 * dropped_perm_cnt) : 0.5;
+            if (
+              cand_cost.stage1_modules < cost_data.stage1_modules &&
+              cand_cost.expected_modules + margin < cost_data.expected_modules
+            ) {
+              var candP90 = cand_cost.cost_budget && cand_cost.cost_budget.graduation
+                ? cand_cost.cost_budget.graduation.p90_modules
+                : 0;
+              var rank_key = [
+                cand_cost.expected_modules,
+                candP90,
+                dropped_perm_cnt,
+                cand_set.size
+              ].concat(entry.keyArr);
+              if (best_choice === null || _cmpTuples(rank_key, best_choice.rank_key) < 0) {
+                best_choice = { rank_key: rank_key, set: cand_set, cost: cand_cost };
+              }
+            }
+          }
+
+          if (best_choice !== null) {
+            locks_set = best_choice.set;
+            cost_data = best_choice.cost;
+            allow_unlock_perm = orig_arr.filter(function (idx) {
+              return !locks_set.has(idx) && gear.lines[idx].lock_type === 'module';
+            });
+          }
+        } else if (act === 'reset_attributes' && locks_set.size >= 1) {
+          var orig_locks_r = new Set(locks_set);
+          var orig_arr_r = Array.from(orig_locks_r).sort(function (a, b) { return a - b; });
+          var droppableSet = new Set(orig_arr_r.filter(function (idx) {
+            return gear.lines[idx].lock_type !== 'module' && gear.lines[idx].tier < 11;
+          }));
+          if (droppableSet.size > 0) {
+            var _cmpTuplesR = function (a, b) {
+              for (var ti = 0; ti < Math.min(a.length, b.length); ti++) {
+                if (a[ti] !== b[ti]) return a[ti] - b[ti];
+              }
+              return a.length - b.length;
+            };
+            var cand_by_key_r = {};
+            var maxMaskR = (1 << orig_arr_r.length) - 1;
+            for (var maskR = 0; maskR < maxMaskR; maskR++) {
+              var subArrR = [];
+              for (var bitR = 0; bitR < orig_arr_r.length; bitR++) {
+                if ((maskR >> bitR) & 1) subArrR.push(orig_arr_r[bitR]);
+              }
+              var subSetR = new Set(subArrR);
+              var allDroppableR = orig_arr_r.every(function (d) {
+                return subSetR.has(d) || droppableSet.has(d);
+              });
+              if (allDroppableR) {
+                cand_by_key_r[subArrR.join(',')] = { keyArr: subArrR, set: subSetR };
+              }
+            }
+            var candEntriesR = Object.values(cand_by_key_r).sort(function (a, b) {
+              return (a.keyArr.length - b.keyArr.length) || _cmpTuplesR(a.keyArr, b.keyArr);
+            });
+            var best_choice_r = null;
+            var base_p90_r = cost_data.cost_budget && cost_data.cost_budget.graduation
+              ? cost_data.cost_budget.graduation.p90_modules
+              : 0;
+            for (var cri = 0; cri < candEntriesR.length; cri++) {
+              var entryR = candEntriesR[cri];
+              var cand_cost_r = this.evaluate_lock_candidate_cost(gear, entryR.set, 'reset_attributes');
+              var cand_p90_r = cand_cost_r.cost_budget && cand_cost_r.cost_budget.graduation
+                ? cand_cost_r.cost_budget.graduation.p90_modules
+                : 0;
+              if (
+                cand_cost_r.expected_modules + 1.5 < cost_data.expected_modules &&
+                cand_p90_r <= base_p90_r
+              ) {
+                var rank_key_r = [
+                  cand_cost_r.expected_modules,
+                  cand_p90_r,
+                  entryR.set.size
+                ].concat(entryR.keyArr);
+                if (best_choice_r === null || _cmpTuplesR(rank_key_r, best_choice_r.rank_key) < 0) {
+                  best_choice_r = { rank_key: rank_key_r, set: entryR.set, cost: cand_cost_r };
+                }
+              }
+            }
+            if (best_choice_r !== null) {
+              locks_set = best_choice_r.set;
+              cost_data = best_choice_r.cost;
+            }
+          }
+        }
+
         var lock_details = cost_data.lock_details || {};
         var lock_types = {};
         var entries = Object.entries(lock_details);
@@ -582,6 +797,7 @@
           lock_indices: Array.from(locks_set).sort(function (a, b) { return a - b; }),
           lock_types: lock_types,
           lock_details: lock_details,
+          allow_unlock_perm: allow_unlock_perm,
           cost_per_roll: REROLL_MODULE_COST[Math.min(locks_set.size, 2)] || 1,
           key_cost_per_roll: cost_data.key_cost_per_roll,
           perm_module_lock_cost: cost_data.perm_module_lock_cost,

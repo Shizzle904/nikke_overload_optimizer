@@ -470,6 +470,7 @@
     const BLABLA_PROBE_AREAS = [81, 82, 83, 84, 85];
     const OFFICIAL_TIER_VALUES = {"elemental_damage": [9.54, 10.94, 12.34, 13.75, 15.15, 16.55, 17.95, 19.35, 20.75, 22.15, 23.56, 24.96, 26.36, 27.76, 29.16], "hit_rate": [4.77, 5.47, 6.18, 6.88, 7.59, 8.29, 9.0, 9.7, 10.4, 11.11, 11.81, 12.52, 13.22, 13.93, 14.63], "max_ammo": [27.84, 31.95, 36.06, 40.17, 44.28, 48.39, 52.5, 56.6, 60.71, 64.82, 68.93, 73.04, 77.15, 81.26, 85.37], "atk": [4.77, 5.47, 6.18, 6.88, 7.59, 8.29, 9.0, 9.7, 10.4, 11.11, 11.81, 12.52, 13.22, 13.93, 14.63], "charge_damage": [4.77, 5.47, 6.18, 6.88, 7.59, 8.29, 9.0, 9.7, 10.4, 11.11, 11.81, 12.52, 13.22, 13.93, 14.63], "charge_speed": [1.98, 2.28, 2.57, 2.86, 3.16, 3.45, 3.75, 4.04, 4.33, 4.63, 4.92, 5.21, 5.51, 5.8, 6.09], "crit_rate": [2.3, 2.64, 2.98, 3.32, 3.66, 4.0, 4.35, 4.69, 5.03, 5.37, 5.7, 6.05, 6.39, 6.73, 7.07], "crit_damage": [6.64, 7.62, 8.6, 9.58, 10.56, 11.54, 12.52, 13.5, 14.48, 15.46, 16.44, 17.42, 18.4, 19.38, 20.36], "def": [4.77, 5.47, 6.18, 6.88, 7.59, 8.29, 9.0, 9.7, 10.4, 11.11, 11.81, 12.52, 13.22, 13.93, 14.63]};
     const ATTR_DEFINITIONS = [{"key": "charge_damage", "name": "蓄力伤害", "kws": ["蓄力伤害", "蓄力傷害", "charge damage", "차댐"]}, {"key": "charge_speed", "name": "蓄力速度", "kws": ["蓄力速度", "charge speed", "차속"]}, {"key": "elemental_damage", "name": "优越代码伤害", "kws": ["优越", "優越", "elemental", "우월", "우코"]}, {"key": "max_ammo", "name": "最大装弹数", "kws": ["装弹", "裝彈", "ammo", "ammunition", "装填", "장탄"]}, {"key": "crit_damage", "name": "暴击伤害", "kws": ["暴击伤害", "暴擊傷害", "crit damage", "크뎀"]}, {"key": "crit_rate", "name": "暴击率", "kws": ["暴击率", "暴擊率", "crit rate", "크확"]}, {"key": "hit_rate", "name": "命中率", "kws": ["命中", "hit rate", "명중"]}, {"key": "def", "name": "防御力", "kws": ["防御", "防禦", "def", "방어"]}, {"key": "atk", "name": "攻击力", "kws": ["攻击", "攻擊", "atk", "공격", "공증"]}];
+    const BLABLA_TIMING = {"initial_delay_ms": 1800, "route_settle_delay_ms": 1200, "dom_wait_timeout_ms": 3500, "dom_poll_interval_ms": 350, "toggle_expand_delay_ms": 350, "empty_gear_retry_max": 4, "poll_interval_ms": 1500, "manual_tab_load_wait_ms": 2500};
     // END AUTO-GENERATED INPAGE_RULES
 
     const currentUrl = window.location.href;
@@ -500,26 +501,31 @@
       return true;
     }
 
-    let resolvedName = "";
-    const tier1Els = Array.from(document.querySelectorAll(".charinfo-name, .nikke-detail-name, [class*='char-name'], [class*='character-name'], [class*='nikke-name']"));
-    const tier2Els = Array.from(document.querySelectorAll("h1, h2, [class*='title']"));
-    for (const el of [...tier1Els, ...tier2Els]) {
-      if (!isValidNameNode(el)) continue;
-      const t = (el.innerText || "").trim();
-      if (!isBadExtractName(t)) {
-        resolvedName = t;
-        break;
+    function resolveNameFromDom() {
+      let picked = "";
+      const tier1Els = Array.from(document.querySelectorAll(".charinfo-name, .nikke-detail-name, [class*='char-name'], [class*='character-name'], [class*='nikke-name']"));
+      const tier2Els = Array.from(document.querySelectorAll("h1, h2, [class*='title']"));
+      for (const el of [...tier1Els, ...tier2Els]) {
+        if (!isValidNameNode(el)) continue;
+        const t = (el.innerText || "").trim();
+        if (!isBadExtractName(t)) {
+          picked = t;
+          break;
+        }
       }
-    }
-    if (!resolvedName && document.title) {
-      const cleanDoc = document.title.split(/[-_|]/)[0].trim();
-      if (!isBadExtractName(cleanDoc)) {
-        resolvedName = cleanDoc;
+      if (!picked && document.title) {
+        const cleanDoc = document.title.split(/[-_|]/)[0].trim();
+        if (!isBadExtractName(cleanDoc)) {
+          picked = cleanDoc;
+        }
       }
+      if (!picked && rawNikkeId) {
+        picked = BASE_NAMES[rawNikkeId] || `妮姬 #${rawNikkeId}`;
+      }
+      return picked;
     }
-    if (!resolvedName && rawNikkeId) {
-      resolvedName = BASE_NAMES[rawNikkeId] || `妮姬 #${rawNikkeId}`;
-    }
+
+    let resolvedName = resolveNameFromDom();
 
     let queryData = null;
     let uid = "";
@@ -555,12 +561,6 @@
 
     let domGears = null;
     try {
-      const toggleBtn = document.querySelector(".btn-toggle, [class*='btn-toggle']");
-      if (toggleBtn && !toggleBtn.classList.contains("expanded")) {
-        toggleBtn.click();
-        await new Promise((r) => setTimeout(r, 150));
-      }
-
       function calcClosestTier(attr, val) {
         if (!attr || !OFFICIAL_TIER_VALUES[attr] || val == null) return 11;
         const list = OFFICIAL_TIER_VALUES[attr];
@@ -577,10 +577,28 @@
         return bestT;
       }
 
-      const headings = Array.from(document.querySelectorAll('*')).filter(el => {
-        const t = (el.innerText || '').trim();
-        return (t === '改造裝備效果' || t === '改造装备效果') && el.children.length === 0;
-      });
+      const maxWaitMs = (!queryData && (rawNikkeId > 0 || window.location.hostname.includes("blablalink.com")))
+        ? BLABLA_TIMING.dom_wait_timeout_ms
+        : 0;
+      const waitDeadline = Date.now() + maxWaitMs;
+      let headings = [];
+      while (true) {
+        const toggleBtn = document.querySelector(".btn-toggle, [class*='btn-toggle']");
+        if (toggleBtn && !toggleBtn.classList.contains("expanded")) {
+          toggleBtn.click();
+          await new Promise((r) => setTimeout(r, BLABLA_TIMING.toggle_expand_delay_ms));
+        }
+
+        headings = Array.from(document.querySelectorAll('*')).filter(el => {
+          const t = (el.innerText || '').trim();
+          return (t === '改造裝備效果' || t === '改造装备效果') && el.children.length === 0;
+        });
+        if (headings.length >= 4 || Date.now() >= waitDeadline) {
+          break;
+        }
+        await new Promise((r) => setTimeout(r, BLABLA_TIMING.dom_poll_interval_ms));
+      }
+      if (!resolvedName) resolvedName = resolveNameFromDom();
 
       if (headings.length >= 4) {
         const pieces = ['head', 'torso', 'arms', 'legs'];

@@ -392,6 +392,36 @@
         }
       }
 
+      // Prune over-claimed primary attributes only when > target_cnt pieces hit 3 targets
+      var tcEntries = Object.entries(this.target_counts);
+      for (var tci = 0; tci < tcEntries.length; tci++) {
+        var tcAttr = tcEntries[tci][0];
+        var tcCnt = tcEntries[tci][1];
+        var threeLineOwners = PIECES.filter(function (p) {
+          return (tcAttr in piece_targets[p]) && Object.keys(piece_targets[p]).length >= 3;
+        });
+        while (threeLineOwners.length > tcCnt) {
+          var pruneCandidates = [];
+          for (var oi = 0; oi < threeLineOwners.length; oi++) {
+            var op = threeLineOwners[oi];
+            var targetKeysP = Object.keys(piece_targets[op]);
+            var presentSetP = new Set();
+            self.gear_set[op].lines.forEach(function (l) {
+              if (l.attribute) presentSetP.add(l.attribute);
+            });
+            var allPresent = targetKeysP.every(function (tk) { return presentSetP.has(tk); });
+            if (!allPresent) {
+              pruneCandidates.push({ key: _evictionKey(op, tcAttr), p: op });
+            }
+          }
+          if (pruneCandidates.length === 0) break;
+          pruneCandidates.sort(function (a, b) { return _cmpKeys(a.key, b.key); });
+          var worstP = pruneCandidates[0].p;
+          delete piece_targets[worstP][tcAttr];
+          threeLineOwners = threeLineOwners.filter(function (op) { return op !== worstP; });
+        }
+      }
+
       if (is_primary_satisfied && this.is_secondary_enabled) {
         var remaining_sec = Math.max(0, this.secondary_capacity - (global_stats.total_secondary_count || 0));
         if (remaining_sec > 0) {
@@ -632,6 +662,248 @@
       }
 
       return floor_safe;
+    },
+
+    compute_floor_required_tiers: function (piece_targets, global_stats) {
+      var total_sums = global_stats.total_sums || {};
+      var target_sums = global_stats.target_sums || {};
+      var satisfied_by_sum = global_stats.satisfied_by_sum || {};
+      var floor_req = { head: {}, torso: {}, arms: {}, legs: {} };
+
+      for (var pi = 0; pi < PIECES.length; pi++) {
+        var p = PIECES[pi];
+        var gear = this.gear_set[p];
+        var raw_targets = piece_targets[p] || {};
+        var keys = Object.keys(raw_targets);
+        for (var ki = 0; ki < keys.length; ki++) {
+          var attr = keys[ki];
+          if (this.secondary_attrs.includes(attr) && !(attr in this.target_counts)) continue;
+          if (!satisfied_by_sum[attr]) continue;
+          var t_sum = target_sums[attr] || 0.0;
+          var glob_sum = total_sums[attr] || 0.0;
+          var curr_val = Number(
+            gear.lines.filter(function (l) { return l.attribute === attr; }).reduce(function (s, l) { return s + l.value; }, 0.0).toFixed(2)
+          );
+          var other_sum = Number((glob_sum - curr_val).toFixed(2));
+          var exact_needed = Math.max(0.0, Number((t_sum - other_sum).toFixed(2)));
+          var req_t = exact_needed > 1e-4 ? min_tier_for_value(attr, exact_needed) : 1;
+          floor_req[p][attr] = req_t;
+        }
+      }
+
+      return floor_req;
+    },
+
+    _project_global_stats_for_allocation: function (piece_targets, global_stats, baseline_targets) {
+      if (!baseline_targets) return global_stats;
+      var proj_total_sums = Object.assign({}, global_stats.total_sums || {});
+      var target_sums = Object.assign({}, global_stats.target_sums || {});
+      var self = this;
+
+      for (var pi = 0; pi < PIECES.length; pi++) {
+        var p = PIECES[pi];
+        var gear = this.gear_set[p];
+        var baseP = baseline_targets[p] || {};
+        var candP = piece_targets[p] || {};
+        var relocated_off = new Set(
+          Object.keys(baseP).filter(function (a) { return (a in self.target_counts) && !(a in candP); })
+        );
+        if (relocated_off.size === 0) continue;
+
+        for (var li = 0; li < gear.lines.length; li++) {
+          var line = gear.lines[li];
+          var attr = line && line.attribute;
+          if (attr && relocated_off.has(attr)) {
+            var nextVal = Math.max(0.0, (proj_total_sums[attr] || 0.0) - (line.value || 0.0));
+            proj_total_sums[attr] = Number(nextVal.toFixed(2));
+          }
+        }
+      }
+
+      var proj_satisfied_by_sum = {};
+      var proj_sum_deficits = {};
+      var tEntries = Object.entries(target_sums);
+      for (var te = 0; te < tEntries.length; te++) {
+        var attrK = tEntries[te][0];
+        var t_sum = tEntries[te][1];
+        var curr = Number((proj_total_sums[attrK] || 0.0).toFixed(2));
+        var is_sat = (curr >= t_sum - 1e-4);
+        proj_satisfied_by_sum[attrK] = is_sat;
+        proj_sum_deficits[attrK] = is_sat ? 0.0 : Math.max(0.0, Number((t_sum - curr).toFixed(2)));
+      }
+
+      var proj = Object.assign({}, global_stats);
+      proj.total_sums = proj_total_sums;
+      proj.satisfied_by_sum = proj_satisfied_by_sum;
+      proj.sum_deficits = proj_sum_deficits;
+      proj.is_primary_satisfied = Object.keys(proj_satisfied_by_sum).length > 0
+        ? Object.values(proj_satisfied_by_sum).every(Boolean)
+        : true;
+      return proj;
+    },
+
+    _allocation_primary_sig: function (piece_targets) {
+      var self = this;
+      return PIECES.map(function (p) {
+        var keys = Object.keys(piece_targets[p] || {}).filter(function (a) { return a in self.target_counts; }).sort();
+        return p + ':' + keys.join(',');
+      }).join('|');
+    },
+
+    _generate_global_allocation_candidates: function (baseline_targets, global_stats, baseline_satisfied_pieces) {
+      if (global_stats && global_stats.is_primary_satisfied) return [];
+      var self = this;
+      var MAX_CANDIDATES = 48;
+      var movable_attrs = Object.entries(this.target_counts)
+        .filter(function (kv) { return kv[1] >= 1 && kv[1] < 4; })
+        .map(function (kv) { return kv[0]; });
+      if (movable_attrs.length === 0) return [];
+
+      var baseline_sig = this._allocation_primary_sig(baseline_targets);
+      var satSet = baseline_satisfied_pieces instanceof Set
+        ? baseline_satisfied_pieces
+        : new Set(baseline_satisfied_pieces || []);
+
+      var fixed_pri = {};
+      var baseline_sec = {};
+      PIECES.forEach(function (p) {
+        var baseP = baseline_targets[p] || {};
+        fixed_pri[p] = new Set();
+        baseline_sec[p] = {};
+        Object.entries(baseP).forEach(function (kv) {
+          var a = kv[0];
+          var t = kv[1];
+          if ((a in self.target_counts) && self.target_counts[a] >= 4) {
+            fixed_pri[p].add(a);
+          } else if (self.secondary_attrs.includes(a) && !(a in self.target_counts)) {
+            baseline_sec[p][a] = t;
+          }
+        });
+      });
+
+      var cmpTuple = function (a, b) {
+        for (var i = 0; i < Math.min(a.length, b.length); i++) {
+          if (a[i] !== b[i]) return a[i] - b[i];
+        }
+        return a.length - b.length;
+      };
+
+      var attr_subset_options = {};
+      for (var mi = 0; mi < movable_attrs.length; mi++) {
+        var attr = movable_attrs[mi];
+        var req_c = this.target_counts[attr];
+        var baseline_owners = new Set(PIECES.filter(function (p) { return baseline_targets[p] && (attr in baseline_targets[p]); }));
+        var pinned = PIECES.filter(function (p) { return satSet.has(p) && baseline_targets[p] && (attr in baseline_targets[p]); });
+        if (pinned.length >= req_c) {
+          attr_subset_options[attr] = [pinned];
+          continue;
+        }
+        var pinnedSet = new Set(pinned);
+        var need_extra = req_c - pinned.length;
+        var free_pool = PIECES.filter(function (p) { return !pinnedSet.has(p); });
+        var raw_subsets = [];
+
+        var _comb = function (start, cur) {
+          if (cur.length === need_extra) {
+            var curSet = new Set(cur);
+            var chosen = PIECES.filter(function (p) { return pinnedSet.has(p) || curSet.has(p); });
+            var overlap = chosen.filter(function (p) { return baseline_owners.has(p); }).length;
+            var phys_has = chosen.filter(function (p) {
+              return self.gear_set[p].lines.some(function (l) { return l && l.attribute === attr; });
+            }).length;
+            var open_slot_score = chosen.reduce(function (acc, p) {
+              var g = self.gear_set[p];
+              return acc + ((g.lines[1] && !g.lines[1].attribute) ? 2 : 0) + ((g.lines[2] && !g.lines[2].attribute) ? 1 : 0);
+            }, 0);
+            var idxTuple = chosen.map(function (p) { return PIECES.indexOf(p); });
+            raw_subsets.push({
+              rank: [-overlap, -phys_has, -open_slot_score].concat(idxTuple),
+              chosen: chosen
+            });
+            return;
+          }
+          for (var i = start; i < free_pool.length; i++) {
+            cur.push(free_pool[i]);
+            _comb(i + 1, cur);
+            cur.pop();
+          }
+        };
+        _comb(0, []);
+        raw_subsets.sort(function (a, b) { return cmpTuple(a.rank, b.rank); });
+        attr_subset_options[attr] = raw_subsets.map(function (it) { return it.chosen; });
+      }
+
+      movable_attrs.sort(function (a, b) {
+        var optA = attr_subset_options[a];
+        var optB = attr_subset_options[b];
+        if (optA.length !== optB.length) return optA.length - optB.length;
+        var firstA = optA[0] && optA[0][0] ? PIECES.indexOf(optA[0][0]) : 0;
+        var firstB = optB[0] && optB[0][0] ? PIECES.indexOf(optB[0][0]) : 0;
+        if (firstA !== firstB) return firstA - firstB;
+        return a < b ? -1 : (a > b ? 1 : 0);
+      });
+
+      var seen_sigs = new Set([baseline_sig]);
+      var candidates = [];
+      var loads = {};
+      var assigned_sets = {};
+      PIECES.forEach(function (p) {
+        loads[p] = fixed_pri[p].size;
+        assigned_sets[p] = new Set(fixed_pri[p]);
+      });
+
+      var _backtrack = function (idx) {
+        if (candidates.length >= MAX_CANDIDATES) return;
+        if (idx === movable_attrs.length) {
+          var sig = PIECES.map(function (p) {
+            return p + ':' + Array.from(assigned_sets[p]).sort().join(',');
+          }).join('|');
+          if (seen_sigs.has(sig)) return;
+          seen_sigs.add(sig);
+
+          var alloc = {};
+          PIECES.forEach(function (p) {
+            var pObj = {};
+            Array.from(assigned_sets[p]).sort().forEach(function (a) {
+              pObj[a] = self.min_tiers[a] || 11;
+            });
+            if (self.is_secondary_enabled && Object.keys(pObj).length < 3) {
+              var secEntries = Object.entries(baseline_sec[p]);
+              for (var si = 0; si < secEntries.length; si++) {
+                var secA = secEntries[si][0];
+                var secT = secEntries[si][1];
+                if (!(secA in pObj) && Object.keys(pObj).length < 3) {
+                  pObj[secA] = secT;
+                }
+              }
+            }
+            alloc[p] = pObj;
+          });
+          candidates.push(alloc);
+          return;
+        }
+
+        var attrK = movable_attrs[idx];
+        var subsets = attr_subset_options[attrK];
+        for (var si = 0; si < subsets.length; si++) {
+          if (candidates.length >= MAX_CANDIDATES) return;
+          var sub = subsets[si];
+          var full = sub.some(function (p) { return loads[p] >= 3; });
+          if (full) continue;
+          for (var pi = 0; pi < sub.length; pi++) {
+            loads[sub[pi]]++;
+            assigned_sets[sub[pi]].add(attrK);
+          }
+          _backtrack(idx + 1);
+          for (var pi2 = 0; pi2 < sub.length; pi2++) {
+            assigned_sets[sub[pi2]].delete(attrK);
+            loads[sub[pi2]]--;
+          }
+        }
+      };
+
+      _backtrack(0);
+      return candidates;
     }
   };
 

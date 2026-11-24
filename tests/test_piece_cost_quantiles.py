@@ -5,6 +5,7 @@ import random
 import re
 import socketserver
 import threading
+import time
 import unittest
 from functools import partial
 
@@ -1406,6 +1407,439 @@ class TestExtensionParityAndUI(unittest.TestCase):
             self.assertIn("神罰", names_after["charNames"])
         finally:
             ctx3.close()
+
+    def test_excess_ammo_pruning_and_slot2_unlock_parity(self):
+        """Regression test for user screenshot: excess 1-quota ammo must not overload 2 pieces, and 3-target Slot-2 lock yields to 0-lock."""
+        raw_gear_full = {
+            "head": [
+                {"attribute": "elemental_damage", "tier": 9, "lock_type": "none"},
+                {"attribute": "atk", "tier": 11, "lock_type": "module"},
+                {"attribute": "crit_damage", "tier": 11, "lock_type": "module"},
+            ],
+            "torso": [
+                {"attribute": None, "tier": 1, "lock_type": "none"},
+                {"attribute": "max_ammo", "tier": 4, "lock_type": "module"},
+                {"attribute": None, "tier": 11, "lock_type": "none"},
+            ],
+            "arms": [
+                {"attribute": "atk", "tier": 8, "lock_type": "key"},
+                {"attribute": "elemental_damage", "tier": 9, "lock_type": "none"},
+                {"attribute": None, "tier": 11, "lock_type": "none"},
+            ],
+            "legs": [
+                {"attribute": "max_ammo", "tier": 10, "lock_type": "none"},
+                {"attribute": "elemental_damage", "tier": 2, "lock_type": "none"},
+                {"attribute": "hit_rate", "tier": 4, "lock_type": "none"},
+            ],
+        }
+        # Scenario B: after legs graduates on 优+攻, only torso remains (3 targets with #2 max_ammo T4 [module])
+        raw_gear_torso_only = json.loads(json.dumps(raw_gear_full))
+        raw_gear_torso_only["legs"] = [
+            {"attribute": "atk", "tier": 6, "lock_type": "module"},
+            {"attribute": "elemental_damage", "tier": 9, "lock_type": "module"},
+            {"attribute": None, "tier": 11, "lock_type": "none"},
+        ]
+
+        targets = {"elemental_damage": 4, "atk": 4, "max_ammo": 1}
+        min_tiers = {"elemental_damage": 9, "atk": 6, "max_ammo": 7}
+        sec_attrs = ["crit_damage", "crit_rate", "charge_speed", "charge_damage"]
+
+        for label, g_dict in (("full_screenshot", raw_gear_full), ("torso_unlock", raw_gear_torso_only)):
+            py_gs = {
+                p: mechanics.GearState([mechanics.LineState(l["attribute"], l["tier"], lock_type=l["lock_type"]) for l in g_dict[p]])
+                for p in constants.PIECES
+            }
+            py_opt = optimizer.OverloadOptimizer(
+                gear_set=py_gs,
+                target_counts=targets,
+                min_tiers=min_tiers,
+                lock_mode="smart",
+                strategy_mode="speed",
+                secondary_attrs=sec_attrs,
+                secondary_min_tier=11,
+                inventory_modules=100,
+                inventory_keys=200,
+            )
+            py_res = py_opt.compute_next_best_action()
+            py_alloc = py_opt.allocate_targets_to_pieces()
+
+            if label == "full_screenshot":
+                self.assertEqual(set(py_alloc["legs"].keys()), {"elemental_damage", "atk"})
+                self.assertLess(py_res["pieces_analysis"]["legs"]["plan"]["expected_modules"], 30.0)
+                self.assertEqual(py_res["pieces_analysis"]["legs"]["plan"]["lock_indices"], [1])
+                self.assertEqual(py_res["recommended_piece"], "torso")
+                self.assertEqual(py_res["action_type"], "change_effects")
+                self.assertEqual(py_res["locks"], [])
+                self.assertEqual(py_res["unlocks"], [1])
+                self.assertEqual(py_res["piece_lock_maps"]["torso"], {})
+                self.assertIn("解锁", py_res["rationale"])
+            else:
+                self.assertEqual(py_res["recommended_piece"], "torso")
+                self.assertEqual(py_res["action_type"], "change_effects")
+                self.assertEqual(py_res["locks"], [])
+                self.assertEqual(py_res["unlocks"], [1])
+                self.assertIn("解锁", py_res["rationale"])
+
+            # Verify strict JS parity
+            p_js = self.browser.new_page()
+            try:
+                p_js.goto(f"{self.base_url}/sidepanel.html", wait_until="domcontentloaded")
+                js_res = p_js.evaluate(
+                    """([gDict, tCounts, mTiers, sAttrs]) => {
+                        const opts = {
+                            target_counts: tCounts,
+                            min_tiers: mTiers,
+                            lock_mode: 'smart',
+                            strategy_mode: 'speed',
+                            secondary_attrs: sAttrs,
+                            secondary_min_tier: 11,
+                            inventory: { modules: 100, keys: 200 }
+                        };
+                        const wrapped = {};
+                        for (const p of Object.keys(gDict)) wrapped[p] = { lines: gDict[p] };
+                        const o = new window.NIKKE_CORE.OverloadOptimizer(wrapped, opts);
+                        return o.compute_next_best_action();
+                    }""",
+                    [g_dict, targets, min_tiers, sec_attrs],
+                )
+                self.assertEqual(js_res["recommended_piece"], py_res["recommended_piece"], label)
+                self.assertEqual(js_res["locks"], py_res["locks"], label)
+                self.assertEqual(js_res["unlocks"], py_res["unlocks"], label)
+                self.assertEqual(js_res["piece_lock_maps"], py_res["piece_lock_maps"], label)
+                self.assertAlmostEqual(js_res["expected_modules"], py_res["expected_modules"], places=1, msg=label)
+            finally:
+                p_js.close()
+
+    def test_blablalink_delayed_dom_extraction(self):
+        """Verify content.js waits for asynchronously rendered 4-piece gear DOM cards on /nikke?nikke=... pages."""
+        page = self.browser.new_page()
+        try:
+            def _serve_delayed_nikke(route):
+                route.fulfill(
+                    status=200,
+                    content_type="text/html; charset=utf-8",
+                    body="""<!doctype html><html><head><title>BlablaLink</title></head><body>
+                    <div class="nikke-detail-name">拉普拉斯</div>
+                    <div id="gear-mount"></div>
+                    <script>
+                      setTimeout(() => {
+                        const mount = document.getElementById('gear-mount');
+                        mount.innerHTML = `
+                          <div class="gear-card"><div class="h"><div>改造裝備效果</div></div><div data-cname="equip-effect">優越代碼傷害 +23.56%</div><div data-cname="equip-effect">攻擊力 +11.81%</div><div data-cname="equip-effect">未獲得效果</div></div>
+                          <div class="gear-card"><div class="h"><div>改造裝備效果</div></div><div data-cname="equip-effect">最大裝彈數 +68.93%</div><div data-cname="equip-effect">暴擊傷害 +15.46%</div><div data-cname="equip-effect">未獲得效果</div></div>
+                          <div class="gear-card"><div class="h"><div>改造裝備效果</div></div><div data-cname="equip-effect">未獲得效果</div><div data-cname="equip-effect">未獲得效果</div><div data-cname="equip-effect">未獲得效果</div></div>
+                          <div class="gear-card"><div class="h"><div>改造裝備效果</div></div><div data-cname="equip-effect">未獲得效果</div><div data-cname="equip-effect">未獲得效果</div><div data-cname="equip-effect">未獲得效果</div></div>
+                        `;
+                      }, 750);
+                    </script>
+                    </body></html>""",
+                )
+
+            page.route("**/nikke**", _serve_delayed_nikke)
+            page.add_init_script(
+                """
+                window.__sentMessages = [];
+                window.__contentListeners = [];
+                window.chrome = {
+                    runtime: {
+                        onMessage: { addListener: (fn) => window.__contentListeners.push(fn) },
+                        sendMessage: (msg, cb) => { window.__sentMessages.push(msg); if (cb) cb({}); },
+                        getURL: (p) => p
+                    }
+                };
+                """
+            )
+            page.goto(f"{self.base_url}/nikke?nikke=100", wait_until="domcontentloaded")
+            page.add_script_tag(url=f"{self.base_url}/content.js")
+            res = page.evaluate(
+                """() => new Promise((resolve) => {
+                    const fn = window.__contentListeners[0];
+                    fn({ type: "FORCE_EXTRACT" }, {}, (resp) => resolve(resp));
+                })"""
+            )
+            self.assertTrue(res["success"])
+            payload = res["payload"]
+            self.assertIsNotNone(payload)
+            self.assertEqual(payload["character_name"], "拉普拉斯")
+            self.assertIsNotNone(payload["gear_set"])
+            self.assertEqual(payload["gear_set"]["head"]["lines"][0]["attribute"], "elemental_damage")
+            self.assertEqual(payload["gear_set"]["torso"]["lines"][1]["attribute"], "crit_damage")
+        finally:
+            page.close()
+
+    def test_two_to_one_lock_downgrade_and_global_reallocation_parity(self):
+        """
+        Verify:
+        1. Single-piece 2->1 downgrade drops non-blue Slot-2 module lock under 3-target Slot-3 bottleneck while protecting T12+ Blue.
+        2. Hysteresis-gated global cross-piece reallocation finds optimal head (#1 100%) / legs (#2 50%) moves and resists jitter.
+        3. Exact Py <-> JS parity across SS1, SS2, multi-combo sets (<200ms), plus sidepanel .gear-realloc-note UI hints.
+        """
+        # 1. Single-piece 2->1 downgrade (Screenshot 2 Arms isolated)
+        arms_ss2 = mechanics.GearState([
+            mechanics.LineState("elemental_damage", 13, "module"),
+            mechanics.LineState("max_ammo", 9, "module"),
+            mechanics.LineState("def", 6, "none"),
+        ])
+        s_arms = mdp_solver.SingleGearDPSolver({"elemental_damage": 13, "max_ammo": 7, "atk": 2}, lock_mode="smart")
+        p_arms = s_arms.get_best_action_for_gear(arms_ss2)
+        self.assertEqual(p_arms["lock_indices"], [0])
+        self.assertEqual(p_arms["allow_unlock_perm"], [1])
+        self.assertLess(p_arms["expected_modules"], 78.0)
+        self.assertLess(p_arms["cost_budget"]["graduation"]["p90_modules"], 165)
+
+        # Blue/Black T12 protection on Slot 2
+        arms_blue = mechanics.GearState([
+            mechanics.LineState("elemental_damage", 13, "module"),
+            mechanics.LineState("max_ammo", 12, "module"),
+            mechanics.LineState("def", 6, "none"),
+        ])
+        p_blue = s_arms.get_best_action_for_gear(arms_blue)
+        self.assertEqual(p_blue["lock_indices"], [0, 1])
+        self.assertEqual(p_blue["allow_unlock_perm"], [])
+
+        # 2. Global cross-piece reallocation (Screenshot 2 exact 4-piece set: arms -> head)
+        ss2_raw = {
+            "head": [
+                {"attribute": "crit_damage", "tier": 1, "lock_type": "none"},
+                {"attribute": "elemental_damage", "tier": 8, "lock_type": "none"},
+                {"attribute": "atk", "tier": 10, "lock_type": "module"},
+            ],
+            "torso": [
+                {"attribute": "max_ammo", "tier": 8, "lock_type": "none"},
+                {"attribute": "elemental_damage", "tier": 6, "lock_type": "module"},
+                {"attribute": "atk", "tier": 8, "lock_type": "module"},
+            ],
+            "arms": [
+                {"attribute": "elemental_damage", "tier": 13, "lock_type": "module"},
+                {"attribute": "max_ammo", "tier": 9, "lock_type": "module"},
+                {"attribute": "def", "tier": 6, "lock_type": "none"},
+            ],
+            "legs": [
+                {"attribute": "atk", "tier": 9, "lock_type": "none"},
+                {"attribute": None, "tier": 11, "lock_type": "none"},
+                {"attribute": "elemental_damage", "tier": 9, "lock_type": "key"},
+            ],
+        }
+        ss2_gs = {
+            p: mechanics.GearState([mechanics.LineState(l["attribute"], l["tier"], l["lock_type"]) for l in ss2_raw[p]])
+            for p in constants.PIECES
+        }
+        ss2_opt = optimizer.OverloadOptimizer(
+            gear_set=ss2_gs,
+            target_counts={"elemental_damage": 4, "atk": 4, "max_ammo": 2},
+            min_tiers={"elemental_damage": 9, "atk": 7, "max_ammo": 7},
+            lock_mode="smart",
+            strategy_mode="speed",
+            secondary_attrs=["crit_damage"],
+            secondary_min_tier=2,
+        )
+        r_ss2 = ss2_opt.compute_next_best_action()
+        self.assertTrue(r_ss2["global_reallocation"]["active"])
+        self.assertEqual(r_ss2["recommended_piece"], "head")
+        self.assertLess(r_ss2["total_remaining_modules"], 55.0)
+        self.assertLessEqual(r_ss2["total_remaining_p90_modules"], 95)
+        self.assertEqual(r_ss2["pieces_analysis"]["arms"]["plan"]["allow_unlock_perm"], [1])
+        self.assertEqual(r_ss2["pieces_analysis"]["arms"]["plan"]["lock_indices"], [0])
+        self.assertIn("全局跨件改派", r_ss2["rationale"])
+
+        # Anti-jitter stability after missing a roll on Head
+        ss2_miss_gs = {
+            "head": mechanics.GearState([
+                mechanics.LineState("hit_rate", 6, "none"),
+                mechanics.LineState("elemental_damage", 8, "module"),
+                mechanics.LineState("atk", 10, "module"),
+            ]),
+            "torso": ss2_gs["torso"],
+            "arms": ss2_gs["arms"],
+            "legs": ss2_gs["legs"],
+        }
+        r_miss = optimizer.OverloadOptimizer(
+            gear_set=ss2_miss_gs,
+            target_counts={"elemental_damage": 4, "atk": 4, "max_ammo": 2},
+            min_tiers={"elemental_damage": 9, "atk": 7, "max_ammo": 7},
+            lock_mode="smart",
+            strategy_mode="speed",
+            secondary_attrs=["crit_damage"],
+            secondary_min_tier=2,
+        ).compute_next_best_action()
+        self.assertTrue(r_miss["global_reallocation"]["active"])
+        self.assertEqual(r_miss["recommended_piece"], "head")
+        self.assertEqual(r_miss["global_reallocation"]["moves"][0]["to_piece"], "head")
+
+        # 3. Variant where Head has 3 lines -> relocates max_ammo arms -> legs
+        ss2_legs_gs = dict(ss2_gs)
+        ss2_legs_gs["head"] = mechanics.GearState([
+            mechanics.LineState("elemental_damage", 12, "module"),
+            mechanics.LineState("atk", 10, "module"),
+            mechanics.LineState("crit_damage", 5, "module"),
+        ])
+        r_legs = optimizer.OverloadOptimizer(
+            gear_set=ss2_legs_gs,
+            target_counts={"elemental_damage": 4, "atk": 4, "max_ammo": 2},
+            min_tiers={"elemental_damage": 9, "atk": 7, "max_ammo": 7},
+            lock_mode="smart",
+            strategy_mode="speed",
+            secondary_attrs=["crit_damage"],
+            secondary_min_tier=2,
+        ).compute_next_best_action()
+        self.assertTrue(r_legs["global_reallocation"]["active"])
+        self.assertEqual(r_legs["global_reallocation"]["moves"][0]["from_piece"], "arms")
+        self.assertEqual(r_legs["global_reallocation"]["moves"][0]["to_piece"], "legs")
+        self.assertEqual(r_legs["recommended_piece"], "legs")
+        self.assertLess(r_legs["total_remaining_modules"], 75.0)
+        self.assertLess(r_legs["total_remaining_p90_modules"], 130)
+
+        # 4. Near-tie hysteresis stability check (small EV gain < 3.0 must NOT trigger switch)
+        near_tie_gs = {
+            "head": mechanics.GearState([mechanics.LineState("elemental_damage", 11, "module"), mechanics.LineState("atk", 11, "module"), mechanics.LineState(None, 11, "none")]),
+            "torso": mechanics.GearState([mechanics.LineState("elemental_damage", 11, "module"), mechanics.LineState("atk", 7, "none"), mechanics.LineState(None, 11, "none")]),
+            "arms": mechanics.GearState([mechanics.LineState("max_ammo", 1, "none"), mechanics.LineState("elemental_damage", 11, "module"), mechanics.LineState("def", 5, "none")]),
+            "legs": mechanics.GearState([mechanics.LineState("atk", 10, "none"), mechanics.LineState("hit_rate", 4, "none"), mechanics.LineState("elemental_damage", 11, "module")]),
+        }
+        r_tie = optimizer.OverloadOptimizer(
+            gear_set=near_tie_gs,
+            target_counts={"elemental_damage": 4, "atk": 4, "max_ammo": 1},
+            min_tiers={"elemental_damage": 11, "atk": 11, "max_ammo": 11},
+            lock_mode="smart",
+        ).compute_next_best_action()
+        self.assertFalse(r_tie["global_reallocation"]["active"])
+
+        # 5. Multi-combo Py <-> JS parity, latency (<200ms), and Chrome sidepanel UI hints
+        ss1_raw = {
+            "head": [
+                {"attribute": "elemental_damage", "tier": 5, "lock_type": "none"},
+                {"attribute": "charge_speed", "tier": 4, "lock_type": "none"},
+                {"attribute": "atk", "tier": 10, "lock_type": "none"},
+            ],
+            "torso": [
+                {"attribute": "charge_speed", "tier": 6, "lock_type": "none"},
+                {"attribute": "elemental_damage", "tier": 6, "lock_type": "none"},
+                {"attribute": "atk", "tier": 8, "lock_type": "none"},
+            ],
+            "arms": [
+                {"attribute": "elemental_damage", "tier": 11, "lock_type": "none"},
+                {"attribute": None, "tier": 11, "lock_type": "none"},
+                {"attribute": "charge_speed", "tier": 11, "lock_type": "none"},
+            ],
+            "legs": [
+                {"attribute": "atk", "tier": 3, "lock_type": "none"},
+                {"attribute": None, "tier": 11, "lock_type": "none"},
+                {"attribute": "elemental_damage", "tier": 9, "lock_type": "none"},
+            ],
+        }
+        parity_cases = [
+            ("SS2_exact", ss2_raw, {"elemental_damage": 4, "atk": 4, "max_ammo": 2}, {"elemental_damage": 9, "atk": 7, "max_ammo": 7}, ["crit_damage"], 2),
+            ("SS1_4ele_4atk_2ammo", ss1_raw, {"elemental_damage": 4, "atk": 4, "max_ammo": 2}, {"elemental_damage": 9, "atk": 7, "max_ammo": 7}, [], 11),
+            ("SS1_4ele_2chg_3ammo", ss1_raw, {"elemental_damage": 4, "charge_speed": 2, "max_ammo": 3}, {"elemental_damage": 9, "charge_speed": 5, "max_ammo": 7}, [], 11),
+            ("SS1_4ele_4atk_1ammo", ss1_raw, {"elemental_damage": 4, "atk": 4, "max_ammo": 1}, {"elemental_damage": 9, "atk": 7, "max_ammo": 7}, [], 11),
+        ]
+
+        seeded_store = {
+            "activeCharacterId": "ss2_ui_check",
+            "activeTemplateId": "custom",
+            "strategyMode": "speed",
+            "lockMode": "smart",
+            "calcScope": "piece",
+            "characters": {
+                "ss2_ui_check": {
+                    "id": "ss2_ui_check",
+                    "name": "SS2测试角色",
+                    "template_id": "custom",
+                    "target_counts": {"elemental_damage": 4, "atk": 4, "max_ammo": 2},
+                    "min_tiers": {"elemental_damage": 9, "atk": 7, "max_ammo": 7},
+                    "secondary_attrs": ["crit_damage"],
+                    "secondary_min_tier": 2,
+                    "gear_set": {
+                        p: {
+                            "lines": [
+                                {
+                                    "attribute": l["attribute"],
+                                    "tier": l["tier"],
+                                    "value": constants.TIER_VALUES[l["attribute"]][l["tier"] - 1] if l["attribute"] else 0.0,
+                                    "lock_type": l["lock_type"],
+                                }
+                                for l in ss2_raw[p]
+                            ]
+                        }
+                        for p in constants.PIECES
+                    },
+                }
+            },
+        }
+        ctx = self._new_sidepanel_context({"nikke_sidepanel_profiles_v2": json.dumps(seeded_store, ensure_ascii=False)})
+        page = ctx.new_page()
+        try:
+            page.goto(f"{self.base_url}/sidepanel.html", wait_until="domcontentloaded")
+            page.wait_for_selector("#gear-card-head.recommended-focus")
+
+            for label, g_raw, tc, mt, sa, st in parity_cases:
+                py_gs = {
+                    p: mechanics.GearState([mechanics.LineState(l["attribute"], l["tier"], l["lock_type"]) for l in g_raw[p]])
+                    for p in constants.PIECES
+                }
+                t0 = time.perf_counter()
+                py_res = optimizer.OverloadOptimizer(
+                    gear_set=py_gs,
+                    target_counts=tc,
+                    min_tiers=mt,
+                    lock_mode="smart",
+                    strategy_mode="speed",
+                    secondary_attrs=sa,
+                    secondary_min_tier=st,
+                ).compute_next_best_action()
+                py_ms = (time.perf_counter() - t0) * 1000.0
+                self.assertLess(py_ms, 200.0, msg=f"{label} exceeded 200ms budget ({py_ms:.1f}ms)")
+
+                js_res = page.evaluate(
+                    """([gDict, tCounts, mTiers, sAttrs, sTier]) => {
+                        const wrapped = {};
+                        for (const p of Object.keys(gDict)) wrapped[p] = { lines: gDict[p] };
+                        const o = new window.NIKKE_CORE.OverloadOptimizer(wrapped, {
+                            target_counts: tCounts,
+                            min_tiers: mTiers,
+                            lock_mode: 'smart',
+                            strategy_mode: 'speed',
+                            secondary_attrs: sAttrs,
+                            secondary_min_tier: sTier
+                        });
+                        return o.compute_next_best_action();
+                    }""",
+                    [g_raw, tc, mt, sa, st],
+                )
+                self.assertEqual(js_res["recommended_piece"], py_res["recommended_piece"], label)
+                self.assertEqual(js_res["locks"], py_res["locks"], label)
+                self.assertEqual(js_res["unlocks"], py_res["unlocks"], label)
+                self.assertAlmostEqual(js_res["total_remaining_modules"], py_res["total_remaining_modules"], places=1, msg=label)
+                self.assertEqual(js_res["total_remaining_p90_modules"], py_res["total_remaining_p90_modules"], label)
+                self.assertEqual(js_res["global_reallocation"]["active"], py_res["global_reallocation"]["active"], label)
+
+            # Check rendered UI reallocation notes and zero 360px mobile overflow
+            page.set_viewport_size({"width": 360, "height": 800})
+            page.wait_for_timeout(100)
+            ui_obs = page.evaluate(
+                """() => {
+                    const headNote = document.querySelector("#gear-card-head .gear-realloc-note");
+                    const armsNote = document.querySelector("#gear-card-arms .gear-realloc-note");
+                    const torsoNote = document.querySelector("#gear-card-torso .gear-realloc-note");
+                    return {
+                        scrollWidth: document.documentElement.scrollWidth,
+                        innerWidth: window.innerWidth,
+                        headText: headNote ? headNote.textContent.trim() : "",
+                        headVisible: Boolean(headNote && getComputedStyle(headNote).display !== "none"),
+                        armsText: armsNote ? armsNote.textContent.trim() : "",
+                        armsVisible: Boolean(armsNote && getComputedStyle(armsNote).display !== "none"),
+                        torsoVisible: Boolean(torsoNote && getComputedStyle(torsoNote).display !== "none"),
+                    };
+                }"""
+            )
+            self.assertLessEqual(ui_obs["scrollWidth"], ui_obs["innerWidth"])
+            self.assertTrue(ui_obs["headVisible"])
+            self.assertIn("承接【装弹】", ui_obs["headText"])
+            self.assertTrue(ui_obs["armsVisible"])
+            self.assertIn("已挪至头部", ui_obs["armsText"])
+            self.assertFalse(ui_obs["torsoVisible"])
+        finally:
+            ctx.close()
 
 
 if __name__ == "__main__":

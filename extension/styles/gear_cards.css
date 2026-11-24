@@ -312,6 +312,23 @@
   min-width: 0;
 }
 
+.gear-realloc-note {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-bottom: 6px;
+  padding: 4px 6px;
+  border-radius: 5px;
+  background: rgba(56, 189, 248, 0.10);
+  border: 1px solid rgba(56, 189, 248, 0.28);
+  color: #7dd3fc;
+  font-size: 10px;
+  line-height: 1.35;
+}
+.realloc-note-line {
+  display: block;
+}
+
 .gear-cost-strip {
   display: flex;
   align-items: center;
@@ -580,6 +597,7 @@
 .gear-section.collapsed .slot-chance-tag,
 .gear-section.collapsed .gear-rec-strip,
 .gear-section.collapsed .gear-all-targets-strip,
+.gear-section.collapsed .gear-realloc-note,
 .gear-section.collapsed .gear-cost-strip {
   display: none !important;
 }

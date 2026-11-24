@@ -179,8 +179,26 @@
           return;
         }
 
-        updateSyncBanner(true, "正在读取当前页装备数据...");
-        actions.showToast("正在读取当前页装备数据...");
+        updateSyncBanner(true, "正在等待页面与装备数据加载...");
+        actions.showToast("正在等待页面与装备数据加载...");
+
+        const timingCfg =
+          (global.NIKKE_CONFIG &&
+            global.NIKKE_CONFIG.blablalink &&
+            global.NIKKE_CONFIG.blablalink.timing) ||
+          {};
+        const manualWaitMs = timingCfg.manual_tab_load_wait_ms || 2500;
+        if (activeTab.status === "loading" && chrome.tabs.get) {
+          const loadDeadline = Date.now() + manualWaitMs;
+          while (Date.now() < loadDeadline) {
+            await new Promise((r) => setTimeout(r, 250));
+            const tabState = await new Promise((resolve) => {
+              chrome.tabs.get(activeTab.id, (t) => resolve(chrome.runtime.lastError ? null : t));
+            });
+            if (!tabState || tabState.status === "complete") break;
+          }
+          await new Promise((r) => setTimeout(r, 300));
+        }
 
         let syncSuccess = false;
         let contentAlive = false;

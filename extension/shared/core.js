@@ -688,7 +688,17 @@
       "未獲得效果",
       "未获得效果",
       "未生效"
-    ]
+    ],
+    "timing": {
+      "initial_delay_ms": 1800,
+      "route_settle_delay_ms": 1200,
+      "dom_wait_timeout_ms": 3500,
+      "dom_poll_interval_ms": 350,
+      "toggle_expand_delay_ms": 350,
+      "empty_gear_retry_max": 4,
+      "poll_interval_ms": 1500,
+      "manual_tab_load_wait_ms": 2500
+    }
   }
 };
   global.NIKKE_CONFIG = GAME_CONFIG;
@@ -2768,11 +2778,13 @@
   var REROLL_MODULE_COST = C.REROLL_MODULE_COST;
   var CUSTOM_LOCK_KEY_COST = C.CUSTOM_LOCK_KEY_COST;
   var CUSTOM_MODULE_PERM_LOCK_COST = C.CUSTOM_MODULE_PERM_LOCK_COST;
+  var TIER_WEIGHTS = C.TIER_WEIGHTS;
   var compute_effective_exchange_rate = PMF.compute_effective_exchange_rate;
   var pmf_quantile = PMF.pmf_quantile;
   var pmf_cdf_at = PMF.pmf_cdf_at;
   var summarize_pmf_distribution = PMF.summarize_pmf_distribution;
   var geometric_quantile_rolls = PMF.geometric_quantile_rolls;
+  var convolve_sparse_pmfs = PMF.convolve_sparse_pmfs;
   var compute_prob_hitting_any_target = S1.compute_prob_hitting_any_target;
 
   var _GEAR_ACTION_LRU = new Map();
@@ -2790,7 +2802,8 @@
       inventory_modules = null,
       inventory_keys = null,
       attr_urgencies = null,
-      floor_safe_attrs = null
+      floor_safe_attrs = null,
+      floor_required_tiers = null
     ) {
       this.target_attrs = Object.assign({}, target_attrs || {});
       this.target_keys = Object.keys(this.target_attrs);
@@ -2804,6 +2817,7 @@
       this.inventory_keys = inventory_keys;
       this.attr_urgencies = Object.assign({}, attr_urgencies || {});
       this.floor_safe_attrs = new Set(floor_safe_attrs || []);
+      this.floor_required_tiers = Object.assign({}, floor_required_tiers || {});
     }
 
     /** Determine lock_type ('key' vs 'module') per selected slot via EV break-even analysis. */
@@ -3049,14 +3063,63 @@
         var perm_fee = Object.values(lock_map).reduce(function (s, info) { return s + info.perm_module_fee; }, 0);
         var key_per_roll_0 = Object.values(lock_map).reduce(function (s, info) { return s + info.key_per_roll; }, 0);
 
+        var rec_mods_extra = 0.0;
+        var rec_keys_extra = 0.0;
+        var rec_pmf_pairs = [];
+        for (var ridx = 0; ridx < gear.lines.length; ridx++) {
+          if (lockSet.has(ridx)) continue;
+          var rline = gear.lines[ridx];
+          var rattr = rline && rline.attribute;
+          if (!rattr) continue;
+          var rmin_t, eff_req_t;
+          if (rattr in this.target_attrs) {
+            rmin_t = this.target_attrs[rattr];
+            eff_req_t = Math.max(rmin_t, this.floor_required_tiers[rattr] || 1);
+          } else if (this.secondary_needed > 0 && this.secondary_pool.includes(rattr)) {
+            rmin_t = this.secondary_min_tier;
+            eff_req_t = rmin_t;
+          } else {
+            continue;
+          }
+          if (rline.tier < rmin_t) continue;
+          if (eff_req_t >= 2) {
+            var p_ok = 0.0;
+            for (var twi = eff_req_t - 1; twi < TIER_WEIGHTS.length; twi++) p_ok += TIER_WEIGHTS[twi];
+            p_ok = Math.max(0.0, Math.min(1.0, p_ok));
+            var p_retry = this._average_retry_prob_for_tier(eff_req_t);
+            var rec_locks = Math.min(2, lockSet.size + s2_data.n_unmet);
+            var rec_step_mod = Math.round(REROLL_MODULE_COST[rec_locks] || 1);
+            var rec_rolls = (1.0 - p_ok) / Math.max(1e-6, p_retry);
+            rec_mods_extra += rec_rolls * rec_step_mod;
+            if (this.lock_mode !== 'module') {
+              var rec_k_roll = 0;
+              for (var rlk = 1; rlk <= rec_locks; rlk++) rec_k_roll += (CUSTOM_LOCK_KEY_COST[rlk] || 0);
+              rec_keys_extra += rec_rolls * rec_k_roll;
+            }
+            var cap_rec = Math.min(1500, Math.max(120, Math.ceil(rec_rolls * rec_step_mod * 6 + 60)));
+            var pmf_rec = new Float64Array(cap_rec + 1);
+            pmf_rec[0] = p_ok;
+            for (var rk = 1; rk * rec_step_mod <= cap_rec; rk++) {
+              pmf_rec[rk * rec_step_mod] = (1.0 - p_ok) * Math.pow(1.0 - p_retry, rk - 1) * p_retry;
+            }
+            rec_pmf_pairs.push({ pmf: pmf_rec, shift: 0 });
+          }
+        }
+
         var x_mod = 0.0;
         var x_key = 0;
-        var y_mod = Number((perm_fee + s2_data.expected_modules_rolls).toFixed(1));
-        var y_key = Math.round(s2_rolls * key_per_roll_0 + s2_data.extra_keys_rolls);
+        var y_mod = Number((perm_fee + s2_data.expected_modules_rolls + rec_mods_extra).toFixed(1));
+        var y_key = Math.round(s2_rolls * key_per_roll_0 + s2_data.extra_keys_rolls + rec_keys_extra);
         var z_mod = Number((x_mod + y_mod).toFixed(1));
         var z_key = x_key + y_key;
 
-        var grad_pmf = s2_data.pmf;
+        var grad_pmf;
+        if (rec_pmf_pairs.length > 0) {
+          var cap_grad = Math.min(3000, Math.max(240, Math.ceil(y_mod * 3.6 + 80)));
+          grad_pmf = convolve_sparse_pmfs([{ pmf: s2_data.pmf, shift: 0 }].concat(rec_pmf_pairs), cap_grad).pmf;
+        } else {
+          grad_pmf = s2_data.pmf;
+        }
         var shift = Math.round(perm_fee);
         var grad_p50 = pmf_quantile(grad_pmf, 0.50, shift, module_cost_per_roll);
         var grad_p90 = Math.max(grad_p50, pmf_quantile(grad_pmf, 0.90, shift, module_cost_per_roll));
@@ -3263,6 +3326,9 @@
         return k + '=' + this.attr_urgencies[k];
       }, this).join(',');
       var safeSig = Array.from(this.floor_safe_attrs).sort().join(',');
+      var freqSig = Object.keys(this.floor_required_tiers).sort().map(function (k) {
+        return k + '=' + this.floor_required_tiers[k];
+      }, this).join(',');
       return [
         linesSig,
         targetSig,
@@ -3273,6 +3339,7 @@
         this.secondary_min_tier,
         urgSig,
         safeSig,
+        freqSig,
         this.inventory_modules === null || this.inventory_modules === undefined ? 'null' : String(this.inventory_modules),
         this.inventory_keys === null || this.inventory_keys === undefined ? 'null' : String(this.inventory_keys)
       ].join('#');
@@ -3306,6 +3373,7 @@
           perm_module_lock_cost: 0,
           cost_budget: this._empty_cost_budget('satisfied'),
           exact_cdf_prob: 1.0,
+          allow_unlock_perm: [],
           rationale: '该部位已达成目标要求，无需继续洗练。'
         };
       } else {
@@ -3314,6 +3382,163 @@
         var locks_set = new Set(ranked_locks);
 
         var cost_data = this.evaluate_lock_candidate_cost(gear, locks_set, act);
+        var allow_unlock_perm = [];
+
+        if (act === 'change_effects' && locks_set.size >= 1) {
+          var orig_locks = new Set(locks_set);
+          var _selfEv = this;
+          var _is_assigned_target = function (line) {
+            var attr = line && line.attribute;
+            return Boolean(
+              attr && (
+                (attr in _selfEv.target_attrs) ||
+                (_selfEv.secondary_needed > 0 && _selfEv.secondary_pool.includes(attr))
+              )
+            );
+          };
+          var _cmpTuples = function (a, b) {
+            for (var ti = 0; ti < Math.min(a.length, b.length); ti++) {
+              if (a[ti] !== b[ti]) return a[ti] - b[ti];
+            }
+            return a.length - b.length;
+          };
+
+          var cand_by_key = {};
+          var orig_arr = Array.from(orig_locks).sort(function (a, b) { return a - b; });
+          var non_target_droppable = orig_arr.filter(function (idx) {
+            return !_is_assigned_target(gear.lines[idx]) && gear.lines[idx].tier < 12;
+          });
+          if (non_target_droppable.length > 0) {
+            var nt_drop_set = new Set(non_target_droppable);
+            var sub_nt = new Set(orig_arr.filter(function (idx) { return !nt_drop_set.has(idx); }));
+            var nt_key = Array.from(sub_nt).sort(function (a, b) { return a - b; });
+            cand_by_key[nt_key.join(',')] = { keyArr: nt_key, set: sub_nt };
+          }
+
+          var s3_is_target = Boolean(gear.lines.length > 2 && _is_assigned_target(gear.lines[2]));
+          if (
+            (this.target_keys.length + this.secondary_needed) >= 3 &&
+            !orig_locks.has(2) &&
+            !s3_is_target
+          ) {
+            var maxMask = (1 << orig_arr.length) - 1;
+            for (var mask = 0; mask < maxMask; mask++) {
+              var subArr = [];
+              for (var bit = 0; bit < orig_arr.length; bit++) {
+                if ((mask >> bit) & 1) subArr.push(orig_arr[bit]);
+              }
+              var subSet = new Set(subArr);
+              var allDroppable = orig_arr.every(function (d) {
+                return subSet.has(d) || gear.lines[d].tier < 12;
+              });
+              if (allDroppable) {
+                cand_by_key[subArr.join(',')] = { keyArr: subArr, set: subSet };
+              }
+            }
+          }
+
+          var candEntries = Object.values(cand_by_key).sort(function (a, b) {
+            return (a.keyArr.length - b.keyArr.length) || _cmpTuples(a.keyArr, b.keyArr);
+          });
+
+          var best_choice = null;
+          for (var ci = 0; ci < candEntries.length; ci++) {
+            var entry = candEntries[ci];
+            var cand_set = entry.set;
+            var cand_cost = this.evaluate_lock_candidate_cost(gear, cand_set, 'change_effects');
+            var dropped = orig_arr.filter(function (idx) { return !cand_set.has(idx); });
+            var dropped_perm_cnt = dropped.filter(function (idx) {
+              return gear.lines[idx].lock_type === 'module';
+            }).length;
+            var margin = dropped_perm_cnt > 0 ? (1.5 * dropped_perm_cnt) : 0.5;
+            if (
+              cand_cost.stage1_modules < cost_data.stage1_modules &&
+              cand_cost.expected_modules + margin < cost_data.expected_modules
+            ) {
+              var candP90 = cand_cost.cost_budget && cand_cost.cost_budget.graduation
+                ? cand_cost.cost_budget.graduation.p90_modules
+                : 0;
+              var rank_key = [
+                cand_cost.expected_modules,
+                candP90,
+                dropped_perm_cnt,
+                cand_set.size
+              ].concat(entry.keyArr);
+              if (best_choice === null || _cmpTuples(rank_key, best_choice.rank_key) < 0) {
+                best_choice = { rank_key: rank_key, set: cand_set, cost: cand_cost };
+              }
+            }
+          }
+
+          if (best_choice !== null) {
+            locks_set = best_choice.set;
+            cost_data = best_choice.cost;
+            allow_unlock_perm = orig_arr.filter(function (idx) {
+              return !locks_set.has(idx) && gear.lines[idx].lock_type === 'module';
+            });
+          }
+        } else if (act === 'reset_attributes' && locks_set.size >= 1) {
+          var orig_locks_r = new Set(locks_set);
+          var orig_arr_r = Array.from(orig_locks_r).sort(function (a, b) { return a - b; });
+          var droppableSet = new Set(orig_arr_r.filter(function (idx) {
+            return gear.lines[idx].lock_type !== 'module' && gear.lines[idx].tier < 11;
+          }));
+          if (droppableSet.size > 0) {
+            var _cmpTuplesR = function (a, b) {
+              for (var ti = 0; ti < Math.min(a.length, b.length); ti++) {
+                if (a[ti] !== b[ti]) return a[ti] - b[ti];
+              }
+              return a.length - b.length;
+            };
+            var cand_by_key_r = {};
+            var maxMaskR = (1 << orig_arr_r.length) - 1;
+            for (var maskR = 0; maskR < maxMaskR; maskR++) {
+              var subArrR = [];
+              for (var bitR = 0; bitR < orig_arr_r.length; bitR++) {
+                if ((maskR >> bitR) & 1) subArrR.push(orig_arr_r[bitR]);
+              }
+              var subSetR = new Set(subArrR);
+              var allDroppableR = orig_arr_r.every(function (d) {
+                return subSetR.has(d) || droppableSet.has(d);
+              });
+              if (allDroppableR) {
+                cand_by_key_r[subArrR.join(',')] = { keyArr: subArrR, set: subSetR };
+              }
+            }
+            var candEntriesR = Object.values(cand_by_key_r).sort(function (a, b) {
+              return (a.keyArr.length - b.keyArr.length) || _cmpTuplesR(a.keyArr, b.keyArr);
+            });
+            var best_choice_r = null;
+            var base_p90_r = cost_data.cost_budget && cost_data.cost_budget.graduation
+              ? cost_data.cost_budget.graduation.p90_modules
+              : 0;
+            for (var cri = 0; cri < candEntriesR.length; cri++) {
+              var entryR = candEntriesR[cri];
+              var cand_cost_r = this.evaluate_lock_candidate_cost(gear, entryR.set, 'reset_attributes');
+              var cand_p90_r = cand_cost_r.cost_budget && cand_cost_r.cost_budget.graduation
+                ? cand_cost_r.cost_budget.graduation.p90_modules
+                : 0;
+              if (
+                cand_cost_r.expected_modules + 1.5 < cost_data.expected_modules &&
+                cand_p90_r <= base_p90_r
+              ) {
+                var rank_key_r = [
+                  cand_cost_r.expected_modules,
+                  cand_p90_r,
+                  entryR.set.size
+                ].concat(entryR.keyArr);
+                if (best_choice_r === null || _cmpTuplesR(rank_key_r, best_choice_r.rank_key) < 0) {
+                  best_choice_r = { rank_key: rank_key_r, set: entryR.set, cost: cand_cost_r };
+                }
+              }
+            }
+            if (best_choice_r !== null) {
+              locks_set = best_choice_r.set;
+              cost_data = best_choice_r.cost;
+            }
+          }
+        }
+
         var lock_details = cost_data.lock_details || {};
         var lock_types = {};
         var entries = Object.entries(lock_details);
@@ -3336,6 +3561,7 @@
           lock_indices: Array.from(locks_set).sort(function (a, b) { return a - b; }),
           lock_types: lock_types,
           lock_details: lock_details,
+          allow_unlock_perm: allow_unlock_perm,
           cost_per_roll: REROLL_MODULE_COST[Math.min(locks_set.size, 2)] || 1,
           key_cost_per_roll: cost_data.key_cost_per_roll,
           perm_module_lock_cost: cost_data.perm_module_lock_cost,
@@ -4017,6 +4243,36 @@
         }
       }
 
+      // Prune over-claimed primary attributes only when > target_cnt pieces hit 3 targets
+      var tcEntries = Object.entries(this.target_counts);
+      for (var tci = 0; tci < tcEntries.length; tci++) {
+        var tcAttr = tcEntries[tci][0];
+        var tcCnt = tcEntries[tci][1];
+        var threeLineOwners = PIECES.filter(function (p) {
+          return (tcAttr in piece_targets[p]) && Object.keys(piece_targets[p]).length >= 3;
+        });
+        while (threeLineOwners.length > tcCnt) {
+          var pruneCandidates = [];
+          for (var oi = 0; oi < threeLineOwners.length; oi++) {
+            var op = threeLineOwners[oi];
+            var targetKeysP = Object.keys(piece_targets[op]);
+            var presentSetP = new Set();
+            self.gear_set[op].lines.forEach(function (l) {
+              if (l.attribute) presentSetP.add(l.attribute);
+            });
+            var allPresent = targetKeysP.every(function (tk) { return presentSetP.has(tk); });
+            if (!allPresent) {
+              pruneCandidates.push({ key: _evictionKey(op, tcAttr), p: op });
+            }
+          }
+          if (pruneCandidates.length === 0) break;
+          pruneCandidates.sort(function (a, b) { return _cmpKeys(a.key, b.key); });
+          var worstP = pruneCandidates[0].p;
+          delete piece_targets[worstP][tcAttr];
+          threeLineOwners = threeLineOwners.filter(function (op) { return op !== worstP; });
+        }
+      }
+
       if (is_primary_satisfied && this.is_secondary_enabled) {
         var remaining_sec = Math.max(0, this.secondary_capacity - (global_stats.total_secondary_count || 0));
         if (remaining_sec > 0) {
@@ -4257,6 +4513,248 @@
       }
 
       return floor_safe;
+    },
+
+    compute_floor_required_tiers: function (piece_targets, global_stats) {
+      var total_sums = global_stats.total_sums || {};
+      var target_sums = global_stats.target_sums || {};
+      var satisfied_by_sum = global_stats.satisfied_by_sum || {};
+      var floor_req = { head: {}, torso: {}, arms: {}, legs: {} };
+
+      for (var pi = 0; pi < PIECES.length; pi++) {
+        var p = PIECES[pi];
+        var gear = this.gear_set[p];
+        var raw_targets = piece_targets[p] || {};
+        var keys = Object.keys(raw_targets);
+        for (var ki = 0; ki < keys.length; ki++) {
+          var attr = keys[ki];
+          if (this.secondary_attrs.includes(attr) && !(attr in this.target_counts)) continue;
+          if (!satisfied_by_sum[attr]) continue;
+          var t_sum = target_sums[attr] || 0.0;
+          var glob_sum = total_sums[attr] || 0.0;
+          var curr_val = Number(
+            gear.lines.filter(function (l) { return l.attribute === attr; }).reduce(function (s, l) { return s + l.value; }, 0.0).toFixed(2)
+          );
+          var other_sum = Number((glob_sum - curr_val).toFixed(2));
+          var exact_needed = Math.max(0.0, Number((t_sum - other_sum).toFixed(2)));
+          var req_t = exact_needed > 1e-4 ? min_tier_for_value(attr, exact_needed) : 1;
+          floor_req[p][attr] = req_t;
+        }
+      }
+
+      return floor_req;
+    },
+
+    _project_global_stats_for_allocation: function (piece_targets, global_stats, baseline_targets) {
+      if (!baseline_targets) return global_stats;
+      var proj_total_sums = Object.assign({}, global_stats.total_sums || {});
+      var target_sums = Object.assign({}, global_stats.target_sums || {});
+      var self = this;
+
+      for (var pi = 0; pi < PIECES.length; pi++) {
+        var p = PIECES[pi];
+        var gear = this.gear_set[p];
+        var baseP = baseline_targets[p] || {};
+        var candP = piece_targets[p] || {};
+        var relocated_off = new Set(
+          Object.keys(baseP).filter(function (a) { return (a in self.target_counts) && !(a in candP); })
+        );
+        if (relocated_off.size === 0) continue;
+
+        for (var li = 0; li < gear.lines.length; li++) {
+          var line = gear.lines[li];
+          var attr = line && line.attribute;
+          if (attr && relocated_off.has(attr)) {
+            var nextVal = Math.max(0.0, (proj_total_sums[attr] || 0.0) - (line.value || 0.0));
+            proj_total_sums[attr] = Number(nextVal.toFixed(2));
+          }
+        }
+      }
+
+      var proj_satisfied_by_sum = {};
+      var proj_sum_deficits = {};
+      var tEntries = Object.entries(target_sums);
+      for (var te = 0; te < tEntries.length; te++) {
+        var attrK = tEntries[te][0];
+        var t_sum = tEntries[te][1];
+        var curr = Number((proj_total_sums[attrK] || 0.0).toFixed(2));
+        var is_sat = (curr >= t_sum - 1e-4);
+        proj_satisfied_by_sum[attrK] = is_sat;
+        proj_sum_deficits[attrK] = is_sat ? 0.0 : Math.max(0.0, Number((t_sum - curr).toFixed(2)));
+      }
+
+      var proj = Object.assign({}, global_stats);
+      proj.total_sums = proj_total_sums;
+      proj.satisfied_by_sum = proj_satisfied_by_sum;
+      proj.sum_deficits = proj_sum_deficits;
+      proj.is_primary_satisfied = Object.keys(proj_satisfied_by_sum).length > 0
+        ? Object.values(proj_satisfied_by_sum).every(Boolean)
+        : true;
+      return proj;
+    },
+
+    _allocation_primary_sig: function (piece_targets) {
+      var self = this;
+      return PIECES.map(function (p) {
+        var keys = Object.keys(piece_targets[p] || {}).filter(function (a) { return a in self.target_counts; }).sort();
+        return p + ':' + keys.join(',');
+      }).join('|');
+    },
+
+    _generate_global_allocation_candidates: function (baseline_targets, global_stats, baseline_satisfied_pieces) {
+      if (global_stats && global_stats.is_primary_satisfied) return [];
+      var self = this;
+      var MAX_CANDIDATES = 48;
+      var movable_attrs = Object.entries(this.target_counts)
+        .filter(function (kv) { return kv[1] >= 1 && kv[1] < 4; })
+        .map(function (kv) { return kv[0]; });
+      if (movable_attrs.length === 0) return [];
+
+      var baseline_sig = this._allocation_primary_sig(baseline_targets);
+      var satSet = baseline_satisfied_pieces instanceof Set
+        ? baseline_satisfied_pieces
+        : new Set(baseline_satisfied_pieces || []);
+
+      var fixed_pri = {};
+      var baseline_sec = {};
+      PIECES.forEach(function (p) {
+        var baseP = baseline_targets[p] || {};
+        fixed_pri[p] = new Set();
+        baseline_sec[p] = {};
+        Object.entries(baseP).forEach(function (kv) {
+          var a = kv[0];
+          var t = kv[1];
+          if ((a in self.target_counts) && self.target_counts[a] >= 4) {
+            fixed_pri[p].add(a);
+          } else if (self.secondary_attrs.includes(a) && !(a in self.target_counts)) {
+            baseline_sec[p][a] = t;
+          }
+        });
+      });
+
+      var cmpTuple = function (a, b) {
+        for (var i = 0; i < Math.min(a.length, b.length); i++) {
+          if (a[i] !== b[i]) return a[i] - b[i];
+        }
+        return a.length - b.length;
+      };
+
+      var attr_subset_options = {};
+      for (var mi = 0; mi < movable_attrs.length; mi++) {
+        var attr = movable_attrs[mi];
+        var req_c = this.target_counts[attr];
+        var baseline_owners = new Set(PIECES.filter(function (p) { return baseline_targets[p] && (attr in baseline_targets[p]); }));
+        var pinned = PIECES.filter(function (p) { return satSet.has(p) && baseline_targets[p] && (attr in baseline_targets[p]); });
+        if (pinned.length >= req_c) {
+          attr_subset_options[attr] = [pinned];
+          continue;
+        }
+        var pinnedSet = new Set(pinned);
+        var need_extra = req_c - pinned.length;
+        var free_pool = PIECES.filter(function (p) { return !pinnedSet.has(p); });
+        var raw_subsets = [];
+
+        var _comb = function (start, cur) {
+          if (cur.length === need_extra) {
+            var curSet = new Set(cur);
+            var chosen = PIECES.filter(function (p) { return pinnedSet.has(p) || curSet.has(p); });
+            var overlap = chosen.filter(function (p) { return baseline_owners.has(p); }).length;
+            var phys_has = chosen.filter(function (p) {
+              return self.gear_set[p].lines.some(function (l) { return l && l.attribute === attr; });
+            }).length;
+            var open_slot_score = chosen.reduce(function (acc, p) {
+              var g = self.gear_set[p];
+              return acc + ((g.lines[1] && !g.lines[1].attribute) ? 2 : 0) + ((g.lines[2] && !g.lines[2].attribute) ? 1 : 0);
+            }, 0);
+            var idxTuple = chosen.map(function (p) { return PIECES.indexOf(p); });
+            raw_subsets.push({
+              rank: [-overlap, -phys_has, -open_slot_score].concat(idxTuple),
+              chosen: chosen
+            });
+            return;
+          }
+          for (var i = start; i < free_pool.length; i++) {
+            cur.push(free_pool[i]);
+            _comb(i + 1, cur);
+            cur.pop();
+          }
+        };
+        _comb(0, []);
+        raw_subsets.sort(function (a, b) { return cmpTuple(a.rank, b.rank); });
+        attr_subset_options[attr] = raw_subsets.map(function (it) { return it.chosen; });
+      }
+
+      movable_attrs.sort(function (a, b) {
+        var optA = attr_subset_options[a];
+        var optB = attr_subset_options[b];
+        if (optA.length !== optB.length) return optA.length - optB.length;
+        var firstA = optA[0] && optA[0][0] ? PIECES.indexOf(optA[0][0]) : 0;
+        var firstB = optB[0] && optB[0][0] ? PIECES.indexOf(optB[0][0]) : 0;
+        if (firstA !== firstB) return firstA - firstB;
+        return a < b ? -1 : (a > b ? 1 : 0);
+      });
+
+      var seen_sigs = new Set([baseline_sig]);
+      var candidates = [];
+      var loads = {};
+      var assigned_sets = {};
+      PIECES.forEach(function (p) {
+        loads[p] = fixed_pri[p].size;
+        assigned_sets[p] = new Set(fixed_pri[p]);
+      });
+
+      var _backtrack = function (idx) {
+        if (candidates.length >= MAX_CANDIDATES) return;
+        if (idx === movable_attrs.length) {
+          var sig = PIECES.map(function (p) {
+            return p + ':' + Array.from(assigned_sets[p]).sort().join(',');
+          }).join('|');
+          if (seen_sigs.has(sig)) return;
+          seen_sigs.add(sig);
+
+          var alloc = {};
+          PIECES.forEach(function (p) {
+            var pObj = {};
+            Array.from(assigned_sets[p]).sort().forEach(function (a) {
+              pObj[a] = self.min_tiers[a] || 11;
+            });
+            if (self.is_secondary_enabled && Object.keys(pObj).length < 3) {
+              var secEntries = Object.entries(baseline_sec[p]);
+              for (var si = 0; si < secEntries.length; si++) {
+                var secA = secEntries[si][0];
+                var secT = secEntries[si][1];
+                if (!(secA in pObj) && Object.keys(pObj).length < 3) {
+                  pObj[secA] = secT;
+                }
+              }
+            }
+            alloc[p] = pObj;
+          });
+          candidates.push(alloc);
+          return;
+        }
+
+        var attrK = movable_attrs[idx];
+        var subsets = attr_subset_options[attrK];
+        for (var si = 0; si < subsets.length; si++) {
+          if (candidates.length >= MAX_CANDIDATES) return;
+          var sub = subsets[si];
+          var full = sub.some(function (p) { return loads[p] >= 3; });
+          if (full) continue;
+          for (var pi = 0; pi < sub.length; pi++) {
+            loads[sub[pi]]++;
+            assigned_sets[sub[pi]].add(attrK);
+          }
+          _backtrack(idx + 1);
+          for (var pi2 = 0; pi2 < sub.length; pi2++) {
+            assigned_sets[sub[pi2]].delete(attrK);
+            loads[sub[pi2]]--;
+          }
+        }
+      };
+
+      _backtrack(0);
+      return candidates;
     }
   };
 
@@ -4290,6 +4788,7 @@
 
   var convolve_sparse_pmfs = PMF.convolve_sparse_pmfs;
   var pmf_cdf_at = PMF.pmf_cdf_at;
+  var pmf_quantile = PMF.pmf_quantile;
 
   var PIECES = C.PIECES;
   var PIECE_NAMES_CN = C.PIECE_NAMES_CN;
@@ -4406,6 +4905,204 @@
       this.secondary_capacity = this.is_secondary_enabled ? Math.max(0, 12 - totalPrimary) : 0;
     }
 
+    _compute_global_p50_p90(global_pmf_pairs, total_ev) {
+      if (!global_pmf_pairs || global_pmf_pairs.length === 0) return [0, 0];
+      if (global_pmf_pairs.length === 1) {
+        var pair0 = global_pmf_pairs[0];
+        var pmf0 = pair0.pmf || pair0[0];
+        var s0 = parseInt(pair0.shift !== undefined ? pair0.shift : (pair0[1] || 0), 10) || 0;
+        var p50_1 = pmf_quantile(pmf0, 0.50, s0);
+        var p90_1 = Math.max(p50_1, pmf_quantile(pmf0, 0.90, s0));
+        return [p50_1, p90_1];
+      }
+      var cap = Math.min(3000, Math.max(400, Math.ceil(Number(total_ev || 0.0) * 3.5 + 120)));
+      var conv = convolve_sparse_pmfs(global_pmf_pairs, cap);
+      var p50 = pmf_quantile(conv.pmf, 0.50, conv.shift);
+      var p90 = Math.max(p50, pmf_quantile(conv.pmf, 0.90, conv.shift));
+      return [p50, p90];
+    }
+
+    _evaluate_allocation(piece_targets, global_stats, piece_potentials, sec_pool, baseline_targets) {
+      var self = this;
+      var proj_stats = baseline_targets
+        ? this._project_global_stats_for_allocation(piece_targets, global_stats, baseline_targets)
+        : global_stats;
+      var effRes = this.compute_effective_piece_targets(piece_targets, proj_stats);
+      var eff_targets_map = effRes[0];
+      var target_details_map = effRes[1];
+      var sec_needed_map = effRes[2];
+      var floor_safe_map = this.compute_floor_safe_attrs(piece_targets, proj_stats);
+      var floor_req_map = this.compute_floor_required_tiers(piece_targets, proj_stats);
+      var urgencies = this._get_attr_urgencies(proj_stats);
+
+      var pieces_analysis = {};
+      var piece_cost_budgets = {};
+      var piece_lock_maps = {};
+      var piece_actions = {};
+      var satisfied_pieces = new Set();
+      var pinned_pieces = new Set();
+      var total_rem_mods = 0.0;
+      var total_rem_keys = 0;
+      var global_pmf_pairs = [];
+
+      for (var pi = 0; pi < PIECES.length; pi++) {
+        var p = PIECES[pi];
+        var gear = this.gear_set[p];
+        var targets_for_p = eff_targets_map[p];
+        var sec_needed_p = sec_needed_map[p];
+        var pri_assigned = Object.keys(piece_targets[p] || {}).filter(function (a) { return a in self.target_counts; });
+        var present_attrs = new Set();
+        gear.lines.forEach(function (l) {
+          if (l && l.attribute) present_attrs.add(l.attribute);
+        });
+        if (pri_assigned.length > 0 && pri_assigned.every(function (a) { return present_attrs.has(a); })) {
+          pinned_pieces.add(p);
+        }
+
+        var solver = new SingleGearDPSolver(
+          targets_for_p,
+          this.lock_mode,
+          this.strategy_mode,
+          sec_pool,
+          sec_needed_p,
+          this.secondary_min_tier,
+          this.inventory_modules,
+          this.inventory_keys,
+          urgencies,
+          floor_safe_map[p],
+          floor_req_map[p]
+        );
+        var plan = solver.get_best_action_for_gear(gear);
+
+        var curr_sat = solver.count_satisfied_targets(gear);
+        var target_sat = Object.keys(targets_for_p).length + sec_needed_p;
+        var needed_gain = Math.max(0, target_sat - curr_sat);
+
+        var piece_val_gain = 0.0;
+        var piece_weighted_val_gain = 0.0;
+        for (var tdi = 0; tdi < target_details_map[p].length; tdi++) {
+          var td = target_details_map[p][tdi];
+          if (td.is_secondary) continue;
+          var t_attr = td.attr;
+          var t_val = td.min_value;
+          var curr_attr_val = td.current_value;
+          var glob_def = proj_stats.sum_deficits[t_attr] || 0.0;
+          if (glob_def > 0 && t_val > 0) {
+            var val_gap = Math.min(glob_def, Math.max(0.0, t_val - curr_attr_val));
+            var attr_w = (ATTRIBUTE_PRIORITIES[t_attr] || 50) / 100.0;
+            piece_val_gain += val_gap;
+            piece_weighted_val_gain += val_gap * attr_w;
+          }
+        }
+
+        if (needed_gain === 0 && piece_weighted_val_gain > 0.1 && plan.recommended_action !== 'none') {
+          needed_gain = 1;
+        }
+
+        var eff_cost = plan.next_milestone_modules !== undefined
+          ? plan.next_milestone_modules
+          : (plan.recommended_action === 'change_effects' ? plan.stage1_modules : plan.stage2_modules);
+
+        var roi = 0.0;
+        if (plan.recommended_action === 'reset_attributes' && eff_cost <= 0.0) {
+          roi = 0.0;
+        } else if (this.strategy_mode === 'ceiling' && piece_weighted_val_gain > 0) {
+          roi = piece_weighted_val_gain / Math.max(0.5, eff_cost);
+        } else if (needed_gain > 0) {
+          roi = needed_gain / Math.max(0.5, eff_cost);
+        }
+
+        if (needed_gain > 0 && plan.recommended_action !== 'none') {
+          total_rem_mods += plan.expected_modules;
+          total_rem_keys += plan.expected_keys;
+          if (plan._grad_pmf && plan._grad_pmf.length > 0) {
+            global_pmf_pairs.push({ pmf: plan._grad_pmf, shift: plan._grad_shift || 0 });
+          }
+        }
+
+        delete plan._grad_pmf;
+        delete plan._grad_shift;
+
+        if (target_sat === 0) {
+          piece_cost_budgets[p] = this._default_piece_budget('no_targets');
+        } else if (plan.is_satisfied || (needed_gain === 0 && plan.recommended_action === 'none')) {
+          piece_cost_budgets[p] = this._default_piece_budget('satisfied');
+          satisfied_pieces.add(p);
+          pinned_pieces.add(p);
+        } else {
+          piece_cost_budgets[p] = plan.cost_budget || this._default_piece_budget('satisfied');
+        }
+
+        var p_action = plan.recommended_action || 'none';
+        piece_actions[p] = p_action;
+        var p_locks = Array.from(plan.lock_indices || []);
+        var p_lock_types = Object.assign({}, plan.lock_types || {});
+        var allow_unlock_p = new Set(plan.allow_unlock_perm || []);
+        if (p_action === 'change_effects') {
+          gear.lines.forEach(function (line, idx) {
+            if (line && line.lock_type === 'module' && !allow_unlock_p.has(idx)) {
+              if (!p_locks.includes(idx)) p_locks.push(idx);
+              p_lock_types[idx] = 'module';
+            }
+          });
+        }
+        p_locks.sort(function (a, b) { return a - b; });
+        var p_lock_map = {};
+        for (var pli = 0; pli < p_locks.length; pli++) {
+          var lIdx = p_locks[pli];
+          p_lock_map[String(lIdx)] = p_lock_types[lIdx] || 'key';
+        }
+        piece_lock_maps[p] = p_lock_map;
+        var kept_set = new Set(p_locks);
+        for (var kti = 0; kti < target_details_map[p].length; kti++) {
+          var tdItem = target_details_map[p][kti];
+          var is_kept = (tdItem.is_secondary || tdItem.attr === 'secondary_pool')
+            ? Array.from(kept_set).some(function (idx) {
+                return gear.lines[idx] &&
+                  gear.lines[idx].attribute &&
+                  self.secondary_attrs.includes(gear.lines[idx].attribute) &&
+                  !(gear.lines[idx].attribute in self.target_counts);
+              })
+            : Array.from(kept_set).some(function (idx) {
+                return gear.lines[idx] && gear.lines[idx].attribute === tdItem.attr;
+              });
+          tdItem.is_unkept = Boolean(
+            p_action === 'change_effects' &&
+            (tdItem.status === 'upgrade' || tdItem.status === 'satisfied') &&
+            !is_kept
+          );
+        }
+
+        pieces_analysis[p] = {
+          piece: p,
+          piece_name: PIECE_NAMES_CN[p],
+          assigned_targets: targets_for_p,
+          target_details: target_details_map[p],
+          potential: piece_potentials[p],
+          currently_satisfied: curr_sat,
+          needed_gain: needed_gain,
+          piece_val_gain: Number(piece_val_gain.toFixed(2)),
+          piece_weighted_val_gain: Number(piece_weighted_val_gain.toFixed(2)),
+          plan: plan,
+          roi: roi
+        };
+      }
+
+      return {
+        piece_targets: piece_targets,
+        target_details_map: target_details_map,
+        pieces_analysis: pieces_analysis,
+        piece_cost_budgets: piece_cost_budgets,
+        piece_lock_maps: piece_lock_maps,
+        piece_actions: piece_actions,
+        satisfied_pieces: satisfied_pieces,
+        pinned_pieces: pinned_pieces,
+        total_rem_mods: total_rem_mods,
+        total_rem_keys: total_rem_keys,
+        global_pmf_pairs: global_pmf_pairs
+      };
+    }
+
     compute_next_best_action() {
       var self = this;
       var global_stats = this.get_global_stats();
@@ -4452,6 +5149,9 @@
           piece_exact_cdf_prob: 1.0,
           total_remaining_modules: 0.0,
           total_remaining_keys: 0,
+          total_remaining_p50_modules: 0,
+          total_remaining_p90_modules: 0,
+          global_reallocation: { active: false, moves: [], summary: '' },
           formula_modules: '0.0 + 0.0 = 0.0',
           formula_keys: '0 + 0 = 0',
           lock_mode: this.lock_mode,
@@ -4504,6 +5204,9 @@
           piece_exact_cdf_prob: 1.0,
           total_remaining_modules: 0.0,
           total_remaining_keys: 0,
+          total_remaining_p50_modules: 0,
+          total_remaining_p90_modules: 0,
+          global_reallocation: { active: false, moves: [], summary: '' },
           formula_modules: '0.0 + 0.0 = 0.0',
           formula_keys: '0 + 0 = 0',
           lock_mode: this.lock_mode,
@@ -4516,153 +5219,118 @@
         };
       }
 
-      var piece_targets = this.allocate_targets_to_pieces(global_stats);
-      var effRes = this.compute_effective_piece_targets(piece_targets, global_stats);
-      var eff_targets_map = effRes[0];
-      var target_details_map = effRes[1];
-      var sec_needed_map = effRes[2];
-      var floor_safe_map = this.compute_floor_safe_attrs(piece_targets, global_stats);
-      var urgencies = this._get_attr_urgencies(global_stats);
       var sec_pool = this.is_secondary_enabled ? this.secondary_attrs : [];
+      var baseline_targets = this.allocate_targets_to_pieces(global_stats);
+      var baseline_eval = this._evaluate_allocation(baseline_targets, global_stats, piece_potentials, sec_pool);
+      var baseline_ev = Number(baseline_eval.total_rem_mods.toFixed(1));
+      var baseline_keys = Math.round(baseline_eval.total_rem_keys);
+      var baseQ = this._compute_global_p50_p90(baseline_eval.global_pmf_pairs, baseline_ev);
+      var baseline_p50 = baseQ[0];
+      var baseline_p90 = baseQ[1];
 
-      var pieces_analysis = {};
-      var piece_cost_budgets = {};
-      var piece_lock_maps = {};
-      var piece_actions = {};
-      var total_rem_mods = 0.0;
-      var total_rem_keys = 0;
-      var global_pmf_pairs = [];
+      var chosen_eval = baseline_eval;
+      var chosen_ev = baseline_ev;
+      var chosen_p50 = baseline_p50;
+      var chosen_p90 = baseline_p90;
+      var global_reallocation = { active: false, moves: [], summary: '' };
 
-      for (var pi = 0; pi < PIECES.length; pi++) {
-        var p = PIECES[pi];
-        var gear = this.gear_set[p];
-        var targets_for_p = eff_targets_map[p];
-        var sec_needed_p = sec_needed_map[p];
+      var candidates = this._generate_global_allocation_candidates(baseline_targets, global_stats, baseline_eval.pinned_pieces);
+      if (candidates.length > 0) {
+        var best_cand = null;
+        for (var ci = 0; ci < candidates.length; ci++) {
+          var cand_targets = candidates[ci];
+          var cand_sig = this._allocation_primary_sig(cand_targets);
+          var cand_eval = this._evaluate_allocation(cand_targets, global_stats, piece_potentials, sec_pool, baseline_targets);
+          var cand_ev = Number(cand_eval.total_rem_mods.toFixed(1));
+          var cand_keys = Math.round(cand_eval.total_rem_keys);
+          var ev_saving = Number((baseline_ev - cand_ev).toFixed(1));
+          if (ev_saving < 3.0) continue;
+          if (this.lock_mode === 'key' && cand_keys > baseline_keys && ev_saving < 5.0) continue;
+          var candQ = this._compute_global_p50_p90(cand_eval.global_pmf_pairs, cand_ev);
+          var cand_p50 = candQ[0];
+          var cand_p90 = candQ[1];
+          if (cand_p90 > baseline_p90) continue;
+          var p90_saving = baseline_p90 - cand_p90;
+          if (!(ev_saving >= Math.max(5.0, baseline_ev * 0.08) || (ev_saving >= 3.0 && p90_saving >= 20))) continue;
 
-        var solver = new SingleGearDPSolver(
-          targets_for_p,
-          this.lock_mode,
-          this.strategy_mode,
-          sec_pool,
-          sec_needed_p,
-          this.secondary_min_tier,
-          this.inventory_modules,
-          this.inventory_keys,
-          urgencies,
-          floor_safe_map[p]
-        );
-        var plan = solver.get_best_action_for_gear(gear);
-
-        var curr_sat = solver.count_satisfied_targets(gear);
-        var target_sat = Object.keys(targets_for_p).length + sec_needed_p;
-        var needed_gain = Math.max(0, target_sat - curr_sat);
-
-        var piece_val_gain = 0.0;
-        var piece_weighted_val_gain = 0.0;
-        for (var tdi = 0; tdi < target_details_map[p].length; tdi++) {
-          var td = target_details_map[p][tdi];
-          if (td.is_secondary) continue;
-          var t_attr = td.attr;
-          var t_val = td.min_value;
-          var curr_attr_val = td.current_value;
-          var glob_def = global_stats.sum_deficits[t_attr] || 0.0;
-          if (glob_def > 0 && t_val > 0) {
-            var val_gap = Math.min(glob_def, Math.max(0.0, t_val - curr_attr_val));
-            var attr_w = (ATTRIBUTE_PRIORITIES[t_attr] || 50) / 100.0;
-            piece_val_gain += val_gap;
-            piece_weighted_val_gain += val_gap * attr_w;
+          var isBetter = false;
+          if (!best_cand) {
+            isBetter = true;
+          } else if (cand_ev !== best_cand.ev) {
+            isBetter = cand_ev < best_cand.ev;
+          } else if (cand_p90 !== best_cand.p90) {
+            isBetter = cand_p90 < best_cand.p90;
+          } else if (cand_keys !== best_cand.keys) {
+            isBetter = cand_keys < best_cand.keys;
+          } else {
+            isBetter = cand_sig < best_cand.sig;
+          }
+          if (isBetter) {
+            best_cand = {
+              eval: cand_eval,
+              ev: cand_ev,
+              p50: cand_p50,
+              p90: cand_p90,
+              keys: cand_keys,
+              sig: cand_sig,
+              ev_saving: ev_saving,
+              p90_saving: p90_saving
+            };
           }
         }
 
-        if (needed_gain === 0 && piece_weighted_val_gain > 0.1 && plan.recommended_action !== 'none') {
-          needed_gain = 1;
-        }
-
-        var eff_cost = plan.next_milestone_modules !== undefined
-          ? plan.next_milestone_modules
-          : (plan.recommended_action === 'change_effects' ? plan.stage1_modules : plan.stage2_modules);
-
-        var roi = 0.0;
-        if (plan.recommended_action === 'reset_attributes' && eff_cost <= 0.0) {
-          roi = 0.0;
-        } else if (this.strategy_mode === 'ceiling' && piece_weighted_val_gain > 0) {
-          roi = piece_weighted_val_gain / Math.max(0.5, eff_cost);
-        } else if (needed_gain > 0) {
-          roi = needed_gain / Math.max(0.5, eff_cost);
-        }
-
-        if (needed_gain > 0 && plan.recommended_action !== 'none') {
-          total_rem_mods += plan.expected_modules;
-          total_rem_keys += plan.expected_keys;
-          if (this.inventory_modules !== null && this.inventory_modules !== undefined && plan._grad_pmf && plan._grad_pmf.length > 0) {
-            global_pmf_pairs.push({ pmf: plan._grad_pmf, shift: plan._grad_shift || 0 });
-          }
-        }
-
-        delete plan._grad_pmf;
-        delete plan._grad_shift;
-
-        if (target_sat === 0) {
-          piece_cost_budgets[p] = this._default_piece_budget('no_targets');
-        } else if (plan.is_satisfied || (needed_gain === 0 && plan.recommended_action === 'none')) {
-          piece_cost_budgets[p] = this._default_piece_budget('satisfied');
-        } else {
-          piece_cost_budgets[p] = plan.cost_budget || this._default_piece_budget('satisfied');
-        }
-
-        var p_action = plan.recommended_action || 'none';
-        piece_actions[p] = p_action;
-        var p_locks = Array.from(plan.lock_indices || []);
-        var p_lock_types = Object.assign({}, plan.lock_types || {});
-        if (p_action === 'change_effects') {
-          gear.lines.forEach(function (line, idx) {
-            if (line && line.lock_type === 'module') {
-              if (!p_locks.includes(idx)) p_locks.push(idx);
-              p_lock_types[idx] = 'module';
-            }
-          });
-        }
-        p_locks.sort(function (a, b) { return a - b; });
-        var p_lock_map = {};
-        for (var pli = 0; pli < p_locks.length; pli++) {
-          var lIdx = p_locks[pli];
-          p_lock_map[String(lIdx)] = p_lock_types[lIdx] || 'key';
-        }
-        piece_lock_maps[p] = p_lock_map;
-        var kept_set = new Set(p_locks);
-        for (var kti = 0; kti < target_details_map[p].length; kti++) {
-          var tdItem = target_details_map[p][kti];
-          var is_kept = (tdItem.is_secondary || tdItem.attr === 'secondary_pool')
-            ? Array.from(kept_set).some(function (idx) {
-                return gear.lines[idx] &&
-                  gear.lines[idx].attribute &&
-                  self.secondary_attrs.includes(gear.lines[idx].attribute) &&
-                  !(gear.lines[idx].attribute in self.target_counts);
-              })
-            : Array.from(kept_set).some(function (idx) {
-                return gear.lines[idx] && gear.lines[idx].attribute === tdItem.attr;
+        if (best_cand) {
+          chosen_eval = best_cand.eval;
+          chosen_ev = best_cand.ev;
+          chosen_p50 = best_cand.p50;
+          chosen_p90 = best_cand.p90;
+          var chosen_targets = chosen_eval.piece_targets;
+          var moves = [];
+          var tKeysList = Object.keys(this.target_counts);
+          for (var tki = 0; tki < tKeysList.length; tki++) {
+            var attrM = tKeysList[tki];
+            var from_ps = PIECES.filter(function (p) { return (attrM in (baseline_targets[p] || {})) && !(attrM in (chosen_targets[p] || {})); });
+            var to_ps = PIECES.filter(function (p) { return !(attrM in (baseline_targets[p] || {})) && (attrM in (chosen_targets[p] || {})); });
+            var pairLen = Math.min(from_ps.length, to_ps.length);
+            for (var pmi = 0; pmi < pairLen; pmi++) {
+              moves.push({
+                attr: attrM,
+                attr_short: ATTRIBUTE_SHORT_CN[attrM] || attrM,
+                from_piece: from_ps[pmi],
+                from_piece_name: PIECE_NAMES_CN[from_ps[pmi]],
+                to_piece: to_ps[pmi],
+                to_piece_name: PIECE_NAMES_CN[to_ps[pmi]]
               });
-          tdItem.is_unkept = Boolean(
-            p_action === 'change_effects' &&
-            (tdItem.status === 'upgrade' || tdItem.status === 'satisfied') &&
-            !is_kept
-          );
+            }
+          }
+          var moveStr = moves.map(function (m) {
+            return '将【' + m.attr_short + '】从' + m.from_piece_name + '挪至' + m.to_piece_name;
+          }).join('、');
+          var summaryStr = moveStr
+            ? (moveStr + '，全套总期望省 ~' + best_cand.ev_saving + ' 石' + (best_cand.p90_saving > 0 ? ('（P90 降 ' + best_cand.p90_saving + ' 石：' + baseline_p90 + '→' + chosen_p90 + ' 石）') : ''))
+            : ('全套重分配总期望省 ~' + best_cand.ev_saving + ' 石');
+          global_reallocation = {
+            active: true,
+            ev_saving: best_cand.ev_saving,
+            p90_saving: best_cand.p90_saving,
+            baseline_ev: baseline_ev,
+            optimized_ev: chosen_ev,
+            baseline_p90: baseline_p90,
+            optimized_p90: chosen_p90,
+            moves: moves,
+            summary: summaryStr
+          };
         }
-
-        pieces_analysis[p] = {
-          piece: p,
-          piece_name: PIECE_NAMES_CN[p],
-          assigned_targets: targets_for_p,
-          target_details: target_details_map[p],
-          potential: piece_potentials[p],
-          currently_satisfied: curr_sat,
-          needed_gain: needed_gain,
-          piece_val_gain: Number(piece_val_gain.toFixed(2)),
-          piece_weighted_val_gain: Number(piece_weighted_val_gain.toFixed(2)),
-          plan: plan,
-          roi: roi
-        };
       }
+
+      var pieces_analysis = chosen_eval.pieces_analysis;
+      var piece_cost_budgets = chosen_eval.piece_cost_budgets;
+      var piece_lock_maps = chosen_eval.piece_lock_maps;
+      var piece_actions = chosen_eval.piece_actions;
+      var target_details_map = chosen_eval.target_details_map;
+      var total_rem_mods = chosen_eval.total_rem_mods;
+      var total_rem_keys = chosen_eval.total_rem_keys;
+      var global_pmf_pairs = chosen_eval.global_pmf_pairs;
 
       var pieces_with_sub2_satisfied = PIECES.filter(function (p) {
         return pieces_analysis[p].currently_satisfied < Math.min(2, Object.keys(pieces_analysis[p].assigned_targets).length);
@@ -4788,9 +5456,10 @@
       var lock_types_raw = Object.assign({}, best_plan.lock_types || {});
       var lock_details_raw = Object.assign({}, best_plan.lock_details || {});
 
+      var best_allow_unlock = new Set(best_plan.allow_unlock_perm || []);
       if (best_plan.recommended_action === 'change_effects') {
         chosen_gear.lines.forEach(function (line, idx) {
-          if (line.lock_type === 'module') {
+          if (line.lock_type === 'module' && !best_allow_unlock.has(idx)) {
             if (!recommended_locks.includes(idx)) recommended_locks.push(idx);
             lock_types_raw[idx] = 'module';
             if (!(idx in lock_details_raw)) {
@@ -4815,7 +5484,7 @@
         if (
           !recommended_locks.includes(idx) &&
           isLocked &&
-          (line.lock_type !== 'module' || best_plan.recommended_action === 'reset_attributes')
+          (line.lock_type !== 'module' || best_plan.recommended_action === 'reset_attributes' || best_allow_unlock.has(idx))
         ) {
           recommended_unlocks.push(idx);
         }
@@ -4856,6 +5525,10 @@
         mode_title + '：当前最推荐洗练【' + PIECE_NAMES_CN[best_p] + '】执行 **' + action_short + '**。'
       ];
 
+      if (global_reallocation && global_reallocation.active && global_reallocation.summary) {
+        rationale_lines.push('**全局跨件改派**：' + global_reallocation.summary + '。');
+      }
+
       if (global_stats.is_primary_satisfied && !global_stats.is_all_satisfied) {
         rationale_lines.push('**副词条补充阶段**：主词条总和已全部达成！正在为【' + PIECE_NAMES_CN[best_p] + '】补充副词条冲刺 12 词条。');
       }
@@ -4876,13 +5549,44 @@
           });
           rationale_lines.push('**EV 混锁建议**：' + descsR.join('；') + '。');
         }
+        var recLockSetR = new Set(recommended_lock_details.map(function (ld) { return ld.slot; }));
+        var lowMetUnlocked = [];
+        chosen_gear.lines.forEach(function (line, idx) {
+          if (
+            !recLockSetR.has(idx) &&
+            line.lock_type !== 'module' &&
+            (line.attribute in best_analysis.assigned_targets) &&
+            line.tier >= best_analysis.assigned_targets[line.attribute] &&
+            line.tier < 11
+          ) {
+            lowMetUnlocked.push((idx + 1) + '槽 ' + (ATTRIBUTE_SHORT_CN[line.attribute] || line.attribute || '') + 'T' + line.tier);
+          }
+        });
+        if (lowMetUnlocked.length > 0) {
+          rationale_lines.push('**低阶已达标槽不锁**：' + lowMetUnlocked.join('、') + ' 虽已满足当前总和/门槛，但锁住会拉高每抽耗石；不锁顺带重随可显著省石并顺手拉高阶数。');
+        }
       } else {
+        var modUnlocksCe = recommended_unlocks.filter(function (u) { return chosen_gear.lines[u] && chosen_gear.lines[u].lock_type === 'module'; });
         if (recommended_lock_details.length > 0) {
           var descsC = recommended_lock_details.map(function (ld) {
             return (ld.slot + 1) + '槽 ' + ld.attr_short + 'T' + ld.tier + ' ➔ ' + (ld.lock_type === 'module' ? '模块锁' : '钥匙锁') + ' (' + ld.reason + ')';
           });
           rationale_lines.push('**智能锁位分配**：' + descsC.join('；') + '。');
+          if (modUnlocksCe.length > 0) {
+            var uDescsCe2 = modUnlocksCe.map(function (u) {
+              var l = chosen_gear.lines[u];
+              return (u + 1) + '槽 ' + (ATTRIBUTE_SHORT_CN[l.attribute] || l.attribute || '') + 'T' + l.tier;
+            });
+            rationale_lines.push('**建议先解除多余前/中槽模块锁**：' + uDescsCe2.join('、') + '，仅保留高价值锁定槽以降低 3 槽(30%)卡槽成本与长尾风险。');
+          }
         } else {
+          if (modUnlocksCe.length > 0) {
+            var uDescsCe = modUnlocksCe.map(function (u) {
+              var l = chosen_gear.lines[u];
+              return (u + 1) + '槽 ' + (ATTRIBUTE_SHORT_CN[l.attribute] || l.attribute || '') + 'T' + l.tier;
+            });
+            rationale_lines.push('**建议解锁前/中槽模块锁改0锁重洗**：' + uDescsCe.join('、') + ' 在 3 词条目标下锁住会严重压低 3 槽(30%)出货率并抬高总耗石，建议先解除模块锁，以 0 锁(1石/抽)优先赌 3 槽出货后再锁。');
+          }
           rationale_lines.push('**0 锁直接洗**：仅 1 石/抽，利用 2/3 槽稀缺位置出高价值词条再锁。');
           if ((chosen_gear.lines[0].attribute in best_analysis.assigned_targets) && chosen_gear.lines[0].tier < 12) {
             var s1_attr = ATTRIBUTE_SHORT_CN[chosen_gear.lines[0].attribute] || '';
@@ -4963,6 +5667,9 @@
         global_exact_cdf_prob: global_exact_cdf_prob,
         total_remaining_modules: Number(total_rem_mods.toFixed(1)),
         total_remaining_keys: Math.round(total_rem_keys),
+        total_remaining_p50_modules: chosen_p50,
+        total_remaining_p90_modules: chosen_p90,
+        global_reallocation: global_reallocation,
         formula_modules: best_plan.formula_modules,
         formula_keys: best_plan.formula_keys,
         lock_mode: this.lock_mode,
