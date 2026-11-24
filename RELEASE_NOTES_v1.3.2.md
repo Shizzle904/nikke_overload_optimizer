@@ -1,6 +1,6 @@
 # NIKKE 超载词条优化助手 v1.3.2 修复与跨件推演更新说明
 
-> **版本定位**：`v1.3.2` 聚焦于真实玩家实战反馈中暴露的四类核心决策盲区与网页读取痛点，在延续 `v1.3.0` 模块化架构与毫秒级算力的基础上，完成**两阶段智能降锁、滞回门控全局跨件改派、BlablaLink 加载延时防护**以及 **24 组双端一致回归矩阵**。
+> **版本定位**：`v1.3.2` 聚焦于真实玩家实战反馈中暴露的核心决策盲区与网页读取痛点，在延续 `v1.3.0` 模块化架构与毫秒级算力的基础上，完成**两阶段智能降锁、去幽灵总和的滞回门控全局跨件改派、BlablaLink 加载延时防护**以及 **46 组全生命周期双端一致回归矩阵**。
 
 ---
 
@@ -27,16 +27,16 @@
 ### 4. 滞回门控的全局跨件重新分配（Global Cross-Piece Reallocation）
 - **问题现象**：单件视角下某部位可能苦等 3 词条，但另一件空白件或双目标件接手该属性反而能省下大量石头；同时若无门槛限制，微弱波动会导致推荐部件在多件之间来回横跳。
 - **修复方案**：
-  - 在 `allocator` 中新增 `_project_global_stats_for_allocation`（仅对被迁移属性做增量差值投影，避免幽灵总和污染）与 `_generate_global_allocation_candidates`（上限 `48` 组候选，固定已毕业件与仅需 `reset_attributes` 的部件，并使用统一 ASCII 签名 `_allocation_primary_sig` 保证 Py/JS 决胜序一致）。
-  - 在 `optimizer` 中结合全局 `P50 / P90` 分布卷积与**滞回防抖门控**（仅当 `省石 ≥ max(5.0, baseline_ev * 8%)`，或 `省石 ≥ 3.0 且 P90 降低 ≥ 20`，同时全局 `cand_p90 <= baseline_p90` 且纯钥匙模式下不违规增钥时才触发改派）。
+  - 在 `allocator` 中更新 `_project_global_stats_for_allocation`（对 Baseline 与候选对称投影：除相对基线挪走的属性外，依据 3 槽鸽巢原理扣除满 3 词条分配件上物理不可能共存的未分配旧词条，并在 `compute_effective_piece_targets` 对总和已满的持有件保留精确最低维持阶以消除假 `T1+`）与 `_generate_global_allocation_candidates`（上限 `48` 组候选，固定已毕业件与仅需 `reset_attributes` 的部件，并使用统一 ASCII 签名 `_allocation_primary_sig` 保证 Py/JS 决胜序一致）。
+  - 在 `optimizer` 中结合全局 `P50 / P90` 分布卷积与**滞回防抖门控**（当 `省石 ≥ min(10.0, max(5.0, baseline_ev * 6%))`，或 `省石 ≥ 3.0 且 P90 降低 ≥ 20`，同时全局 `cand_p90 <= baseline_p90` 且纯钥匙模式下不违规增钥时才触发改派）。
   - 在 `extension/ui/gear_cards.js` 与 `extension/styles/gear_cards.css` 新增跨件改派横幅提示（`.gear-realloc-note`）及精细化解锁提示。
 
-### 5. 超额 3 词条配额裁剪 & 24 组 Py↔JS 一致性矩阵
+### 5. 超额 3 词条配额裁剪 & 46 组全阶段 Py↔JS 一致性矩阵
 - 修复全局配额分配中超额 3 词条的冗余裁剪逻辑，杜绝不必要的锁槽推荐。
-- 新增 `tests/test_24_config_matrix.py`（共 24 组配置矩阵，涵盖全部真实玩家截图反馈、跨模式降锁边界、全局跨件改派、副词条冲刺与全毕业终局），在无头 Chrome 中逐项校验 Python 与 JS 扩展的完全一致性。
+- 在 `tests/test_24_config_matrix.py` 构建共 **46 组**全生命周期配置矩阵（涵盖全部真实玩家反馈、开荒期极端空/超限输入、阶段一锁位阈值、阶段二混锁盈亏线与双低阶放开、全局总和折算与跨件改派、副词条保护与背包 CDF 单调性），在无头 Chrome 中逐项校验 Python 与 JS 扩展的完全一致性。
 
 ---
 
 ## 二、全量验证基线（v1.3.2）
 - **单一数据源与构建检查**：`python scripts/build_extension.py` & `python scripts/build_extension.py --check` 零漂移通过。
-- **单元测试与端到端回归**：`python -m unittest discover -s tests -v` 全量 **61 项**用例（含 24 组无头 Chrome Py↔JS 一致性矩阵）全部通过。
+- **单元测试与端到端回归**：`python -m unittest discover -s tests -v` 全量 **61 项**用例（含 46 组无头 Chrome Py↔JS 一致性矩阵）全部通过。

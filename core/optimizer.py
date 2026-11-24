@@ -263,11 +263,7 @@ class OverloadOptimizer(PotentialAnalysisMixin, TargetAllocatorMixin):
         sec_pool: List[str],
         baseline_targets: Optional[Dict[str, Dict[str, int]]] = None,
     ) -> Dict[str, Any]:
-        proj_stats = (
-            self._project_global_stats_for_allocation(piece_targets, global_stats, baseline_targets)
-            if baseline_targets is not None
-            else global_stats
-        )
+        proj_stats = self._project_global_stats_for_allocation(piece_targets, global_stats, baseline_targets)
         eff_targets_map, target_details_map, sec_needed_map = self.compute_effective_piece_targets(piece_targets, proj_stats)
         floor_safe_map = self.compute_floor_safe_attrs(piece_targets, proj_stats)
         floor_req_map = self.compute_floor_required_tiers(piece_targets, proj_stats)
@@ -425,7 +421,7 @@ class OverloadOptimizer(PotentialAnalysisMixin, TargetAllocatorMixin):
                 if cand_p90 > baseline_p90:
                     continue
                 p90_saving = baseline_p90 - cand_p90
-                if not (ev_saving >= max(5.0, baseline_ev * 0.08) or (ev_saving >= 3.0 and p90_saving >= 20)):
+                if not (ev_saving >= min(10.0, max(5.0, baseline_ev * 0.06)) or (ev_saving >= 3.0 and p90_saving >= 20)):
                     continue
                 rank_key = (cand_ev, cand_p90, cand_keys, cand_sig)
                 if best_cand is None or rank_key < best_cand[0]:

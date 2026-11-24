@@ -2,13 +2,13 @@
 
 针对《胜利女神：妮姬》（GODDESS OF VICTORY: NIKKE）打造的**超载装备（T10 / T11+）洗词条最优决策助手**。打开游戏官方工具 BlablaLink 角色页就能直接读取 4 件装备，用离散马尔可夫概率模型和动态规划帮你算清楚：**下一步先洗哪件装备、洗词条还是洗数值、该用钥匙锁还是石头永锁最划算、以及需要囤多少石头能稳妥毕业**。
 
-> **一句话总结 v1.3.2**：在 `v1.3.0` 模块化架构与亚毫秒级算力基础上，全面升级**两阶段智能降锁、滞回门控全局跨件改派、BlablaLink 加载延时防漏读**，并通过 **24 组双端一致回归矩阵（全量 61 项测试）** 严控决策精度。完整变更与版本导航见 [CHANGELOG.md](CHANGELOG.md)，最新更新详情见 [RELEASE_NOTES_v1.3.2.md](RELEASE_NOTES_v1.3.2.md)。
+> **一句话总结 v1.3.2**：在 `v1.3.0` 模块化架构与亚毫秒级算力基础上，全面升级**两阶段智能降锁、滞回门控全局跨件改派（含 3 词条满槽去幽灵总和修复）、BlablaLink 加载延时防漏读**，并通过 **46 组全生命周期双端一致回归矩阵（全量 61 项测试）** 严控决策精度。完整变更与版本导航见 [CHANGELOG.md](CHANGELOG.md)，最新更新详情见 [RELEASE_NOTES_v1.3.2.md](RELEASE_NOTES_v1.3.2.md)。
 
 ---
 
 ## v1.3.2 核心升级与历史特性
 
-1. **两阶段智能降锁与滞回全局跨件改派（v1.3.2 新增）**：阶段一（变更效果）在 3 词条 3 槽瓶颈下自动评估 `2→1 / 2→0 / 1→0` 降锁并保护 `T12+` 蓝/黑字；阶段二（重设数值）利用 `floor_required_tiers` 与 PMF 卷积识别 `<T11` 低阶已达标槽，放开重随省石提阶；全局层引入防抖门槛（`省石 ≥ max(5.0, 8%)` 或 `≥ 3.0 石且 P90 降 ≥ 20`）安全执行跨件改派并展示卡片提示。
+1. **两阶段智能降锁与滞回全局跨件改派（v1.3.2 新增）**：阶段一（变更效果）在 3 词条 3 槽瓶颈下自动评估 `2→1 / 2→0 / 1→0` 降锁并保护 `T12+` 蓝/黑字；阶段二（重设数值）利用 `floor_required_tiers` 与 PMF 卷积识别 `<T11` 低阶已达标槽，放开重随省石提阶；全局层消除 3 词条满槽部位的“幽灵总和”虚假折扣，配合封顶防抖门槛（`省石 ≥ min(10.0, max(5.0, 6%))` 或 `≥ 3.0 石且 P90 降 ≥ 20`）安全执行跨件改派并展示卡片提示。
 2. **BlablaLink 延时防漏读与超额配额修复（v1.3.2 新增）**：新增可配置加载延时、异步 DOM 轮询等待与空装备重试护栏，避免网络未加载完误覆写；同步修复超额 3 词条配额裁剪异常。
 3. **单一数据源 (SSoT) 与双端模块化架构（v1.3.0）**：所有游戏机制权重、15 阶数值表、策略阈值及 BlablaLink 抓取规则统一收拢至 `config/game_rules.json`，经 `scripts/build_extension.py` 自动校验同步至 Python 后端与扩展前端；代码按职责拆分为高内聚子模块。
 4. **极速算力与流畅交互（v1.3.0）**：Stage-1 DAG 位压缩、双 PMF 单遍融合求解、Stage-2 状态去重、单件 LRU 缓存搭配侧边栏原地 DOM 增量修补，V8 单件连抽计算低至 **0.25 ms**；补全「全身 4 件」背包精确卷积达成率、完成态撤回按钮保留与库存输入框焦点保持。
@@ -55,7 +55,7 @@ python scripts/build_extension.py
 # 校验单一数据源配置与前端生成文件是否存在漂移
 python scripts/build_extension.py --check
 
-# 单独运行 24 组配置矩阵与无头 Chrome Py↔JS 一致性测试
+# 单独运行 46 组全阶段配置矩阵与无头 Chrome Py↔JS 一致性测试
 python -m unittest tests.test_24_config_matrix -v
 
 # 运行全量 Python 算法 + 无头 Chrome 扩展端到端测试（共 61 项用例）
@@ -68,7 +68,7 @@ python -m unittest discover -s tests -v
 
 1. **双端同步与漂移零容忍**：凡涉及核心算法或配置规则（`config/game_rules.json`）的改动，必须同步更新 Python `core/` 与扩展前端 `extension/shared/core/`，并运行 `python scripts/build_extension.py` 及 `python scripts/build_extension.py --check` 确保零漂移通过。
 2. **静态语法与全量单测全绿**：提交前必须执行 `python -m py_compile` 及全量 `python -m unittest discover -s tests -v`（全部 61 项用例零跳过全通过）。
-3. **24 组配置矩阵 Py↔JS 强一致回归**：任何调度、锁位、跨件改派或概率模型调整后，必须运行 `python -m unittest tests.test_24_config_matrix -v`，验证推荐件、动作、推荐锁位、期望消耗与分位数在 Python 与无头 Chrome JS 扩展端严格一致；每修复一类真实场景 Bug 须同步沉淀对应矩阵用例。
+3. **46 组全阶段配置矩阵 Py↔JS 强一致回归**：任何调度、锁位、跨件改派或概率模型调整后，必须运行 `python -m unittest tests.test_24_config_matrix -v`，覆盖开荒期、阶段一锁位边界、阶段二混锁/低阶不锁、全局总和折算与跨件改派、副词条保护与背包 CDF 单调性等 46 组场景，验证推荐件、动作、推荐锁位、预警状态、期望消耗与分位数在 Python 与无头 Chrome JS 扩展端严格一致；每修复一类真实场景 Bug 须同步沉淀对应矩阵用例。
 4. **构建产物与敏感/压缩包隔离**：本地根目录下打包测试用的 `extension.zip`、`*.crx`、`*.pem` 与 `dist/` 构建产物仅限本地保留与测试，已写入 `.gitignore`，严禁纳入 Git 历史或推送到远端仓库。
 
 ---

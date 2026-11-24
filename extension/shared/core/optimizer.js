@@ -151,9 +151,7 @@
 
     _evaluate_allocation(piece_targets, global_stats, piece_potentials, sec_pool, baseline_targets) {
       var self = this;
-      var proj_stats = baseline_targets
-        ? this._project_global_stats_for_allocation(piece_targets, global_stats, baseline_targets)
-        : global_stats;
+      var proj_stats = this._project_global_stats_for_allocation(piece_targets, global_stats, baseline_targets);
       var effRes = this.compute_effective_piece_targets(piece_targets, proj_stats);
       var eff_targets_map = effRes[0];
       var target_details_map = effRes[1];
@@ -478,7 +476,7 @@
           var cand_p90 = candQ[1];
           if (cand_p90 > baseline_p90) continue;
           var p90_saving = baseline_p90 - cand_p90;
-          if (!(ev_saving >= Math.max(5.0, baseline_ev * 0.08) || (ev_saving >= 3.0 && p90_saving >= 20))) continue;
+          if (!(ev_saving >= Math.min(10.0, Math.max(5.0, baseline_ev * 0.06)) || (ev_saving >= 3.0 && p90_saving >= 20))) continue;
 
           var isBetter = false;
           if (!best_cand) {

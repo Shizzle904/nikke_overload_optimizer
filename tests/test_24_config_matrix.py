@@ -1,8 +1,9 @@
 """
-24-Configuration End-to-End Behavioral Matrix & Python<->JS Parity Suite.
+46-Configuration End-to-End Behavioral Matrix & Python<->JS Parity Suite.
 Covers all user-reported screenshots, Stage-2 low-tier unlock & protection,
 Stage-1 2->1 / 2->0 lock downgrade & Blue/Black protection, hysteresis-gated
-global cross-piece reallocation, complex endgame combos, secondary polish, and completion.
+global cross-piece reallocation, complex endgame combos, secondary polish,
+inventory CDF monotonicity, and edge input boundaries.
 """
 
 import http.server
@@ -540,6 +541,418 @@ def _build_24_configs():
                 tc.assertFalse(r["global_reallocation"]["active"]),
             ),
         },
+        # 25-26: Screenshot 5 (phantom-sum elimination + 6% capped hysteresis reallocation)
+        {
+            "id": "25_ss5_phantom_sum_realloc_smart_speed",
+            "gear": _gear_dict(
+                head=[_line("elemental_damage", 9), _line("charge_speed", 8), _line("atk", 5)],
+                torso=[_line("def", 11), _line(None), _line("charge_speed", 4)],
+                arms=[_line("atk", 15, "module"), _line("max_ammo", 4), _line("charge_speed", 2)],
+                legs=[_line("max_ammo", 10), _line("elemental_damage", 2), _line("charge_speed", 6)],
+            ),
+            "targets": {"elemental_damage": 4, "atk": 4, "charge_speed": 3, "max_ammo": 1},
+            "min_tiers": {"elemental_damage": 12, "atk": 10, "charge_speed": 10, "max_ammo": 10},
+            "lock_mode": "smart",
+            "strategy_mode": "speed",
+            "check": lambda r, tc: (
+                tc.assertTrue(r["global_reallocation"]["active"]),
+                tc.assertGreaterEqual(r["global_reallocation"]["ev_saving"], 10.0),
+                tc.assertGreaterEqual(r["global_reallocation"]["p90_saving"], 10),
+                tc.assertEqual(sorted(r["piece_lock_maps"]["legs"].keys()), ["1", "2"]),
+                tc.assertEqual(r["piece_lock_maps"]["torso"], {}),
+            ),
+        },
+        {
+            "id": "26_ss5_phantom_sum_realloc_key_ceiling",
+            "gear": _gear_dict(
+                head=[_line("elemental_damage", 9), _line("charge_speed", 8), _line("atk", 5)],
+                torso=[_line("def", 11), _line(None), _line("charge_speed", 4)],
+                arms=[_line("atk", 15, "module"), _line("max_ammo", 4), _line("charge_speed", 2)],
+                legs=[_line("max_ammo", 10), _line("elemental_damage", 2), _line("charge_speed", 6)],
+            ),
+            "targets": {"elemental_damage": 4, "atk": 4, "charge_speed": 3, "max_ammo": 1},
+            "min_tiers": {"elemental_damage": 12, "atk": 10, "charge_speed": 10, "max_ammo": 10},
+            "lock_mode": "key",
+            "strategy_mode": "ceiling",
+            "check": lambda r, tc: (
+                tc.assertTrue(r["global_reallocation"]["active"]),
+                tc.assertGreaterEqual(r["global_reallocation"]["ev_saving"], 10.0),
+                tc.assertGreaterEqual(r["global_reallocation"]["p90_saving"], 10),
+                tc.assertEqual(sorted(r["piece_lock_maps"]["legs"].keys()), ["1", "2"]),
+                tc.assertEqual(r["piece_lock_maps"]["torso"], {}),
+            ),
+        },
+        # 27-30: Edge A — Onboarding & extreme empty / over-12 inputs
+        {
+            "id": "27_edge_empty_targets_no_targets",
+            "gear": _gear_dict(head=[_line("atk", 11)]),
+            "targets": {},
+            "min_tiers": {},
+            "lock_mode": "smart",
+            "strategy_mode": "speed",
+            "check": lambda r, tc: (
+                tc.assertEqual(r["status"], "no_targets"),
+                tc.assertIsNone(r["recommended_piece"]),
+                tc.assertEqual(r["total_remaining_modules"], 0.0),
+                tc.assertEqual(r["locks"], []),
+            ),
+        },
+        {
+            "id": "28_edge_all_blank_4pieces_start",
+            "gear": _gear_dict(),
+            "targets": {"elemental_damage": 4, "atk": 4, "max_ammo": 2},
+            "min_tiers": {"elemental_damage": 11, "atk": 11, "max_ammo": 11},
+            "lock_mode": "smart",
+            "strategy_mode": "speed",
+            "check": lambda r, tc: (
+                tc.assertEqual(r["status"], "ready"),
+                tc.assertEqual(r["action_type"], "change_effects"),
+                tc.assertEqual(r["locks"], []),
+                tc.assertEqual(r["cost_per_roll"], 1),
+                tc.assertFalse(r["global_reallocation"]["active"]),
+                tc.assertTrue(r["speed_endgame_warning"]["active"]),
+            ),
+        },
+        {
+            "id": "29_edge_single_attr_4ele_only",
+            "gear": _gear_dict(
+                head=[_line("elemental_damage", 12, "module")],
+                torso=[_line("def", 5), _line("elemental_damage", 6)],
+                arms=[_line("def", 11), _line("hit_rate", 11), _line("charge_damage", 11)],
+                legs=[],
+            ),
+            "targets": {"elemental_damage": 4},
+            "min_tiers": {"elemental_damage": 11},
+            "lock_mode": "smart",
+            "strategy_mode": "speed",
+            "check": lambda r, tc: (
+                tc.assertEqual(r["status"], "ready"),
+                tc.assertEqual(r["locks"], []),
+                tc.assertFalse(r["global_reallocation"]["active"]),
+                tc.assertLess(r["total_remaining_modules"], 70.0),
+            ),
+        },
+        {
+            "id": "30_edge_over_12_targets_clamped",
+            "gear": _gear_dict(
+                head=[_line("elemental_damage", 8)],
+                torso=[_line("atk", 8)],
+                arms=[_line("max_ammo", 8)],
+                legs=[_line("charge_speed", 8)],
+            ),
+            "targets": {"elemental_damage": 4, "atk": 4, "max_ammo": 4, "charge_speed": 3},
+            "min_tiers": {"elemental_damage": 11, "atk": 11, "max_ammo": 11, "charge_speed": 11},
+            "lock_mode": "smart",
+            "strategy_mode": "speed",
+            "check": lambda r, tc: (
+                tc.assertEqual(r["status"], "ready"),
+                tc.assertEqual(r["locks"], []),
+            ),
+        },
+        # 31-35: Edge B — Stage 1 change_effects exact lock thresholds
+        {
+            "id": "31_s1_slot1_t11_white_0lock_3target",
+            "gear": _gear_dict(
+                head=[_line("elemental_damage", 11, "module"), _line("atk", 11, "module"), _line("max_ammo", 11, "module")],
+                torso=[_line("elemental_damage", 11, "module"), _line("atk", 11, "module"), _line("max_ammo", 11, "module")],
+                arms=[_line("atk", 11), _line("def", 5), _line("hit_rate", 5)],
+                legs=[_line("elemental_damage", 11, "module"), _line("atk", 11, "module"), _line("max_ammo", 11, "module")],
+            ),
+            "targets": {"elemental_damage": 4, "atk": 4, "max_ammo": 4},
+            "min_tiers": {"elemental_damage": 11, "atk": 11, "max_ammo": 11},
+            "lock_mode": "smart",
+            "strategy_mode": "speed",
+            "check": lambda r, tc: (
+                tc.assertEqual(r["recommended_piece"], "arms"),
+                tc.assertEqual(r["action_type"], "change_effects"),
+                tc.assertEqual(r["locks"], []),
+                tc.assertAlmostEqual(r["expected_modules"], 124.8, delta=0.5),
+            ),
+        },
+        {
+            "id": "32_s1_slot1_t15_black_preserved_3target",
+            "gear": _gear_dict(
+                head=[_line("elemental_damage", 11, "module"), _line("atk", 11, "module"), _line("max_ammo", 11, "module")],
+                torso=[_line("elemental_damage", 11, "module"), _line("atk", 11, "module"), _line("max_ammo", 11, "module")],
+                arms=[_line("atk", 15), _line("def", 5), _line("hit_rate", 5)],
+                legs=[_line("elemental_damage", 11, "module"), _line("atk", 11, "module"), _line("max_ammo", 11, "module")],
+            ),
+            "targets": {"elemental_damage": 4, "atk": 4, "max_ammo": 4},
+            "min_tiers": {"elemental_damage": 11, "atk": 11, "max_ammo": 11},
+            "lock_mode": "smart",
+            "strategy_mode": "speed",
+            "check": lambda r, tc: (
+                tc.assertEqual(r["recommended_piece"], "arms"),
+                tc.assertEqual(r["action_type"], "change_effects"),
+                tc.assertEqual(r["locks"], [0]),
+                tc.assertEqual(r["recommended_lock_map"], {"0": "module"}),
+            ),
+        },
+        {
+            "id": "33_s1_ss4_slot2_t11_keep_lock",
+            "gear": _gear_dict(
+                head=[_line("charge_speed", 3), _line("elemental_damage", 8), _line("max_ammo", 10, "module")],
+                torso=[_line("atk", 11), _line("charge_speed", 11), _line("charge_damage", 11)],
+                arms=[_line("crit_rate", 3), _line("elemental_damage", 7)],
+                legs=[_line("hit_rate", 11), _line("max_ammo", 11, "module"), _line("charge_damage", 11)],
+            ),
+            "targets": {"elemental_damage": 4, "atk": 4, "max_ammo": 2},
+            "min_tiers": {"elemental_damage": 11, "atk": 11, "max_ammo": 11},
+            "lock_mode": "smart",
+            "strategy_mode": "speed",
+            "sec_attrs": ["crit_damage", "crit_rate"],
+            "sec_tier": 11,
+            "check": lambda r, tc: (
+                tc.assertEqual(r["recommended_piece"], "legs"),
+                tc.assertEqual(r["locks"], [1]),
+                tc.assertEqual(r["unlocks"], []),
+                tc.assertLess(r["expected_modules"], 124.0),
+            ),
+        },
+        {
+            "id": "34_s1_ss4_slot2_t10_unlock_to_0lock",
+            "gear": _gear_dict(
+                head=[_line("charge_speed", 3), _line("elemental_damage", 8), _line("max_ammo", 10, "module")],
+                torso=[_line("atk", 11), _line("charge_speed", 11), _line("charge_damage", 11)],
+                arms=[_line("crit_rate", 3), _line("elemental_damage", 7)],
+                legs=[_line("hit_rate", 11), _line("max_ammo", 10, "module"), _line("charge_damage", 11)],
+            ),
+            "targets": {"elemental_damage": 4, "atk": 4, "max_ammo": 2},
+            "min_tiers": {"elemental_damage": 11, "atk": 11, "max_ammo": 11},
+            "lock_mode": "smart",
+            "strategy_mode": "speed",
+            "sec_attrs": ["crit_damage", "crit_rate"],
+            "sec_tier": 11,
+            "check": lambda r, tc: (
+                tc.assertEqual(r["recommended_piece"], "legs"),
+                tc.assertEqual(r["locks"], []),
+                tc.assertEqual(r["unlocks"], [1]),
+            ),
+        },
+        {
+            "id": "35_s1_nontarget_perm_t8_unlocked",
+            "gear": _gear_dict(
+                head=[_line("elemental_damage", 11, "module"), _line("atk", 11, "module")],
+                torso=[_line("elemental_damage", 11, "module"), _line("atk", 11, "module")],
+                arms=[_line("elemental_damage", 11, "module"), _line("atk", 11, "module")],
+                legs=[_line("hit_rate", 5), _line("def", 8, "module"), _line("charge_damage", 5)],
+            ),
+            "targets": {"elemental_damage": 4, "atk": 4},
+            "min_tiers": {"elemental_damage": 11, "atk": 11},
+            "lock_mode": "smart",
+            "strategy_mode": "speed",
+            "check": lambda r, tc: (
+                tc.assertEqual(r["recommended_piece"], "legs"),
+                tc.assertEqual(r["action_type"], "change_effects"),
+                tc.assertEqual(r["locks"], []),
+                tc.assertEqual(r["unlocks"], [1]),
+            ),
+        },
+        # 36-39: Edge C — Stage 2 hybrid breakeven, double low-tier unlock, Black preservation
+        {
+            "id": "36_s2_hard_t13_uses_module_locks",
+            "gear": _gear_dict(
+                head=[_line("elemental_damage", 13), _line("atk", 12), _line("max_ammo", 4)],
+                torso=[_line("elemental_damage", 13, "module"), _line("atk", 12, "module"), _line("max_ammo", 13, "module")],
+                arms=[_line("elemental_damage", 13, "module"), _line("atk", 12, "module")],
+                legs=[_line("elemental_damage", 13, "module"), _line("atk", 12, "module")],
+            ),
+            "targets": {"elemental_damage": 4, "atk": 4, "max_ammo": 2},
+            "min_tiers": {"elemental_damage": 12, "atk": 12, "max_ammo": 13},
+            "lock_mode": "smart",
+            "strategy_mode": "speed",
+            "check": lambda r, tc: (
+                tc.assertEqual(r["recommended_piece"], "head"),
+                tc.assertEqual(r["action_type"], "reset_attributes"),
+                tc.assertEqual(r["recommended_lock_map"], {"0": "module", "1": "module"}),
+            ),
+        },
+        {
+            "id": "37_s2_easy_t4_uses_key_locks",
+            "gear": _gear_dict(
+                head=[_line("elemental_damage", 12), _line("atk", 11), _line("max_ammo", 1)],
+                torso=[_line("elemental_damage", 12, "module"), _line("atk", 11, "module"), _line("max_ammo", 4, "module")],
+                arms=[_line("elemental_damage", 12, "module"), _line("atk", 11, "module")],
+                legs=[_line("elemental_damage", 12, "module"), _line("atk", 11, "module")],
+            ),
+            "targets": {"elemental_damage": 4, "atk": 4, "max_ammo": 2},
+            "min_tiers": {"elemental_damage": 11, "atk": 11, "max_ammo": 4},
+            "lock_mode": "smart",
+            "strategy_mode": "speed",
+            "check": lambda r, tc: (
+                tc.assertEqual(r["recommended_piece"], "head"),
+                tc.assertEqual(r["action_type"], "reset_attributes"),
+                tc.assertEqual(r["recommended_lock_map"], {"0": "key", "1": "key"}),
+                tc.assertLess(r["expected_modules"], 6.0),
+            ),
+        },
+        {
+            "id": "38_s2_double_low_met_both_unlocked",
+            "gear": _gear_dict(
+                head=[_line("max_ammo", 3), _line("charge_speed", 3), _line("elemental_damage", 2)],
+                torso=[_line("max_ammo", 12, "module"), _line("charge_speed", 12, "module"), _line("elemental_damage", 12, "module")],
+                arms=[_line("max_ammo", 12, "module"), _line("charge_speed", 12, "module"), _line("elemental_damage", 12, "module")],
+                legs=[_line("elemental_damage", 12, "module")],
+            ),
+            "targets": {"elemental_damage": 4, "max_ammo": 2, "charge_speed": 2},
+            "min_tiers": {"elemental_damage": 12, "max_ammo": 11, "charge_speed": 11},
+            "lock_mode": "smart",
+            "strategy_mode": "speed",
+            "check": lambda r, tc: (
+                tc.assertEqual(r["recommended_piece"], "head"),
+                tc.assertEqual(r["action_type"], "reset_attributes"),
+                tc.assertEqual(r["locks"], []),
+                tc.assertLess(r["expected_modules"], 28.0),
+            ),
+        },
+        {
+            "id": "39_s2_black_t15_slot3_protected",
+            "gear": _gear_dict(
+                head=[_line("atk", 5), _line(None), _line("elemental_damage", 15)],
+                torso=[_line("elemental_damage", 11, "module"), _line("atk", 11, "module")],
+                arms=[_line("elemental_damage", 11, "module"), _line("atk", 11, "module")],
+                legs=[_line("elemental_damage", 11, "module"), _line("atk", 11, "module")],
+            ),
+            "targets": {"elemental_damage": 4, "atk": 4},
+            "min_tiers": {"elemental_damage": 11, "atk": 11},
+            "lock_mode": "smart",
+            "strategy_mode": "speed",
+            "check": lambda r, tc: (
+                tc.assertEqual(r["recommended_piece"], "head"),
+                tc.assertEqual(r["action_type"], "reset_attributes"),
+                tc.assertEqual(r["locks"], [2]),
+                tc.assertEqual(r["recommended_lock_map"], {"2": "module"}),
+            ),
+        },
+        # 40-43: Edge D — Dynamic global sum carry, met-sum suppression, multi-movable & key-mode
+        {
+            "id": "40_global_sum_carry_t15_lowers_partner",
+            "gear": _gear_dict(
+                head=[_line("elemental_damage", 15, "module")],
+                torso=[_line("elemental_damage", 4)],
+            ),
+            "targets": {"elemental_damage": 2},
+            "min_tiers": {"elemental_damage": 11},
+            "lock_mode": "smart",
+            "strategy_mode": "speed",
+            "check": lambda r, tc: (
+                tc.assertEqual(r["recommended_piece"], "torso"),
+                tc.assertEqual(r["pieces_analysis"]["torso"]["assigned_targets"]["elemental_damage"], 8),
+            ),
+        },
+        {
+            "id": "41_global_sum_met_ele_focus_atk_only",
+            "gear": _gear_dict(
+                head=[_line("elemental_damage", 15, "module"), _line("atk", 11, "module")],
+                torso=[_line("elemental_damage", 15, "module"), _line("atk", 11, "module")],
+                arms=[_line("elemental_damage", 15, "module"), _line("atk", 11, "module")],
+                legs=[_line("def", 5), _line("hit_rate", 5)],
+            ),
+            "targets": {"elemental_damage": 4, "atk": 4},
+            "min_tiers": {"elemental_damage": 9, "atk": 11},
+            "lock_mode": "smart",
+            "strategy_mode": "speed",
+            "check": lambda r, tc: (
+                tc.assertEqual(r["recommended_piece"], "legs"),
+                tc.assertEqual(r["action_type"], "change_effects"),
+                tc.assertEqual(r["pieces_analysis"]["legs"]["assigned_targets"], {"atk": 11}),
+                tc.assertLess(r["expected_modules"], 30.0),
+            ),
+        },
+        {
+            "id": "42_global_realloc_multi_movable_ceiling",
+            "gear": _gear_dict(
+                head=[_line("elemental_damage", 11, "module"), _line("atk", 11, "module"), _line("charge_speed", 11, "module")],
+                torso=[_line("def", 11), _line(None), _line("charge_speed", 3)],
+                arms=[_line("atk", 14, "module"), _line("max_ammo", 5), _line("charge_speed", 2)],
+                legs=[_line("max_ammo", 10), _line("elemental_damage", 2), _line("charge_speed", 5)],
+            ),
+            "targets": {"elemental_damage": 4, "atk": 4, "charge_speed": 3, "max_ammo": 1},
+            "min_tiers": {"elemental_damage": 11, "atk": 11, "charge_speed": 11, "max_ammo": 10},
+            "lock_mode": "smart",
+            "strategy_mode": "ceiling",
+            "check": lambda r, tc: (
+                tc.assertTrue(r["global_reallocation"]["active"]),
+                tc.assertEqual(sorted(r["piece_lock_maps"]["legs"].keys()), ["1", "2"]),
+                tc.assertEqual(r["piece_lock_maps"]["torso"], {}),
+            ),
+        },
+        {
+            "id": "43_key_mode_existing_perm_lock_and_no_jitter",
+            "gear": _gear_dict(
+                head=[_line("elemental_damage", 11, "module"), _line("atk", 11, "module"), _line("max_ammo", 11, "module")],
+                torso=[_line("elemental_damage", 11, "module"), _line("atk", 6)],
+                arms=[_line("max_ammo", 1), _line("elemental_damage", 11, "module"), _line("def", 5)],
+                legs=[_line("atk", 10), _line("hit_rate", 4), _line("elemental_damage", 11, "module")],
+            ),
+            "targets": {"elemental_damage": 4, "atk": 4, "max_ammo": 2},
+            "min_tiers": {"elemental_damage": 11, "atk": 11, "max_ammo": 11},
+            "lock_mode": "key",
+            "strategy_mode": "speed",
+            "check": lambda r, tc: (
+                tc.assertFalse(r["global_reallocation"]["active"]),
+                tc.assertEqual(r["piece_lock_maps"]["arms"], {"1": "module"}),
+            ),
+        },
+        # 44-46: Edge E — Secondary Slot-3 protection, inventory CDF monotonicity, ceiling clears speed warning
+        {
+            "id": "44_secondary_slot3_t12_protected_during_primary",
+            "gear": _gear_dict(
+                head=[_line("elemental_damage", 11, "module"), _line("atk", 11, "module")],
+                torso=[_line("elemental_damage", 11, "module"), _line("atk", 11, "module")],
+                arms=[_line("def", 5), _line("hit_rate", 5), _line("crit_damage", 12)],
+                legs=[_line("elemental_damage", 11, "module"), _line("atk", 11, "module")],
+            ),
+            "targets": {"elemental_damage": 4, "atk": 4},
+            "min_tiers": {"elemental_damage": 11, "atk": 11},
+            "lock_mode": "smart",
+            "strategy_mode": "ceiling",
+            "sec_attrs": ["crit_damage"],
+            "sec_tier": 11,
+            "check": lambda r, tc: (
+                tc.assertEqual(r["recommended_piece"], "arms"),
+                tc.assertEqual(r["action_type"], "change_effects"),
+                tc.assertEqual(r["locks"], [2]),
+                tc.assertEqual(r["recommended_lock_map"], {"2": "module"}),
+            ),
+        },
+        {
+            "id": "45_inventory_cdf_tight_budget_parity",
+            "gear": _gear_dict(
+                head=[_line("elemental_damage", 8), _line("atk", 8)],
+                torso=[_line("elemental_damage", 11, "module"), _line("atk", 11, "module")],
+                arms=[_line("elemental_damage", 11, "module"), _line("atk", 11, "module")],
+                legs=[_line("elemental_damage", 11, "module"), _line("atk", 11, "module")],
+            ),
+            "targets": {"elemental_damage": 4, "atk": 4},
+            "min_tiers": {"elemental_damage": 11, "atk": 11},
+            "lock_mode": "smart",
+            "strategy_mode": "speed",
+            "inv_modules": 5,
+            "inv_keys": 100,
+            "check": lambda r, tc: (
+                tc.assertEqual(r["recommended_piece"], "head"),
+                tc.assertGreater(r["piece_exact_cdf_prob"], 0.0),
+                tc.assertLess(r["piece_exact_cdf_prob"], 0.2),
+            ),
+        },
+        {
+            "id": "46_strategy_ceiling_clears_speed_warning",
+            "gear": _gear_dict(
+                head=[_line("elemental_damage", 9), _line("atk", 5)],
+                torso=[_line("elemental_damage", 6)],
+                arms=[_line("atk", 12)],
+                legs=[_line("max_ammo", 8)],
+            ),
+            "targets": {"elemental_damage": 4, "atk": 4, "max_ammo": 2},
+            "min_tiers": {"elemental_damage": 11, "atk": 11, "max_ammo": 11},
+            "lock_mode": "smart",
+            "strategy_mode": "ceiling",
+            "check": lambda r, tc: (
+                tc.assertEqual(r["status"], "ready"),
+                tc.assertFalse(r["speed_endgame_warning"]["active"]),
+            ),
+        },
     ]
     return configs
 
@@ -565,9 +978,9 @@ class Test24ConfigMatrixAndStage2Parity(unittest.TestCase):
             cls.httpd.server_close()
 
     def test_24_config_matrix_and_stage2_low_tier_unlock_parity(self):
-        """Verify all 24 diverse overload configurations pass behavioral assertions, <200ms latency, and exact Py<->JS parity."""
+        """Verify all 46 diverse overload configurations pass behavioral assertions, <200ms latency, and exact Py<->JS parity."""
         configs = _build_24_configs()
-        self.assertGreaterEqual(len(configs), 24)
+        self.assertGreaterEqual(len(configs), 46)
 
         page = self.browser.new_page()
         try:
@@ -584,6 +997,8 @@ class Test24ConfigMatrixAndStage2Parity(unittest.TestCase):
                     strategy_mode=cfg.get("strategy_mode", "speed"),
                     secondary_attrs=cfg.get("sec_attrs", []),
                     secondary_min_tier=cfg.get("sec_tier", 11),
+                    inventory_modules=cfg.get("inv_modules"),
+                    inventory_keys=cfg.get("inv_keys"),
                 ).compute_next_best_action()
                 py_ms = (time.perf_counter() - t0) * 1000.0
                 self.assertLess(py_ms, 200.0, msg=f"[{cid}] Python latency {py_ms:.1f}ms >= 200ms")
@@ -591,7 +1006,7 @@ class Test24ConfigMatrixAndStage2Parity(unittest.TestCase):
                 cfg["check"](py_res, self)
 
                 js_res = page.evaluate(
-                    """([gDict, tCounts, mTiers, lMode, sMode, sAttrs, sTier]) => {
+                    """([gDict, tCounts, mTiers, lMode, sMode, sAttrs, sTier, invMods, invKeys]) => {
                         const wrapped = {};
                         for (const p of Object.keys(gDict)) wrapped[p] = { lines: gDict[p] };
                         const o = new window.NIKKE_CORE.OverloadOptimizer(wrapped, {
@@ -600,7 +1015,9 @@ class Test24ConfigMatrixAndStage2Parity(unittest.TestCase):
                             lock_mode: lMode,
                             strategy_mode: sMode,
                             secondary_attrs: sAttrs,
-                            secondary_min_tier: sTier
+                            secondary_min_tier: sTier,
+                            inventory_modules: invMods,
+                            inventory_keys: invKeys
                         });
                         return o.compute_next_best_action();
                     }""",
@@ -612,6 +1029,8 @@ class Test24ConfigMatrixAndStage2Parity(unittest.TestCase):
                         cfg.get("strategy_mode", "speed"),
                         cfg.get("sec_attrs", []),
                         cfg.get("sec_tier", 11),
+                        cfg.get("inv_modules"),
+                        cfg.get("inv_keys"),
                     ],
                 )
 
@@ -620,7 +1039,13 @@ class Test24ConfigMatrixAndStage2Parity(unittest.TestCase):
                 self.assertEqual(js_res["action_type"], py_res["action_type"], cid)
                 self.assertEqual(js_res["locks"], py_res["locks"], cid)
                 self.assertEqual(js_res["unlocks"], py_res["unlocks"], cid)
+                self.assertEqual(js_res["recommended_lock_map"], py_res["recommended_lock_map"], cid)
                 self.assertEqual(js_res["piece_lock_maps"], py_res["piece_lock_maps"], cid)
+                self.assertEqual(
+                    js_res["speed_endgame_warning"]["active"],
+                    py_res["speed_endgame_warning"]["active"],
+                    cid,
+                )
                 self.assertAlmostEqual(
                     js_res["total_remaining_modules"], py_res["total_remaining_modules"], places=1, msg=cid
                 )
@@ -630,6 +1055,22 @@ class Test24ConfigMatrixAndStage2Parity(unittest.TestCase):
                 self.assertEqual(
                     js_res["global_reallocation"]["active"], py_res["global_reallocation"]["active"], cid
                 )
+                if cfg.get("inv_modules") is not None:
+                    self.assertAlmostEqual(
+                        js_res["piece_exact_cdf_prob"], py_res["piece_exact_cdf_prob"], places=4, msg=cid
+                    )
+                    if cid == "45_inventory_cdf_tight_budget_parity":
+                        py_high = optimizer.OverloadOptimizer(
+                            gear_set=py_gs,
+                            target_counts=cfg["targets"],
+                            min_tiers=cfg["min_tiers"],
+                            lock_mode=cfg.get("lock_mode", "smart"),
+                            strategy_mode=cfg.get("strategy_mode", "speed"),
+                            inventory_modules=500,
+                            inventory_keys=10000,
+                        ).compute_next_best_action()
+                        self.assertGreater(py_high["piece_exact_cdf_prob"], 0.95)
+                        self.assertGreater(py_high["piece_exact_cdf_prob"], py_res["piece_exact_cdf_prob"])
         finally:
             page.close()
 

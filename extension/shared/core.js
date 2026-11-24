@@ -4336,7 +4336,14 @@
 
           var eff_t, eff_val, status;
           if (satisfied_by_sum[attr]) {
-            eff_t = matching_lines.length > 0 ? 1 : base_t;
+            if (matching_lines.length > 0) {
+              var other_sum_sat = Number((glob_sum - curr_val).toFixed(2));
+              var exact_rem_sat = Math.max(0.0, Number((t_sum - other_sum_sat).toFixed(2)));
+              var eff_val_sat = Number(Math.min(base_val, exact_rem_sat).toFixed(2));
+              eff_t = eff_val_sat > 1e-4 ? min_tier_for_value(attr, eff_val_sat) : 1;
+            } else {
+              eff_t = base_t;
+            }
             eff_val = 0.0;
             status = 'satisfied';
           } else {
@@ -4546,30 +4553,34 @@
     },
 
     _project_global_stats_for_allocation: function (piece_targets, global_stats, baseline_targets) {
-      if (!baseline_targets) return global_stats;
       var proj_total_sums = Object.assign({}, global_stats.total_sums || {});
       var target_sums = Object.assign({}, global_stats.target_sums || {});
       var self = this;
+      var changed = false;
 
       for (var pi = 0; pi < PIECES.length; pi++) {
         var p = PIECES[pi];
         var gear = this.gear_set[p];
-        var baseP = baseline_targets[p] || {};
+        var baseP = (baseline_targets && baseline_targets[p]) ? baseline_targets[p] : {};
         var candP = piece_targets[p] || {};
-        var relocated_off = new Set(
-          Object.keys(baseP).filter(function (a) { return (a in self.target_counts) && !(a in candP); })
-        );
-        if (relocated_off.size === 0) continue;
+        var candPriSet = new Set(Object.keys(candP).filter(function (a) { return a in self.target_counts; }));
+        var basePriSet = new Set(Object.keys(baseP).filter(function (a) { return a in self.target_counts; }));
+        var is_three_pri = candPriSet.size >= 3;
 
         for (var li = 0; li < gear.lines.length; li++) {
           var line = gear.lines[li];
           var attr = line && line.attribute;
-          if (attr && relocated_off.has(attr)) {
+          if (!attr || !(attr in this.target_counts) || candPriSet.has(attr)) continue;
+          var is_relocated = Boolean(baseline_targets) && basePriSet.has(attr);
+          if (is_relocated || is_three_pri) {
             var nextVal = Math.max(0.0, (proj_total_sums[attr] || 0.0) - (line.value || 0.0));
             proj_total_sums[attr] = Number(nextVal.toFixed(2));
+            changed = true;
           }
         }
       }
+
+      if (!changed) return global_stats;
 
       var proj_satisfied_by_sum = {};
       var proj_sum_deficits = {};
@@ -4924,9 +4935,7 @@
 
     _evaluate_allocation(piece_targets, global_stats, piece_potentials, sec_pool, baseline_targets) {
       var self = this;
-      var proj_stats = baseline_targets
-        ? this._project_global_stats_for_allocation(piece_targets, global_stats, baseline_targets)
-        : global_stats;
+      var proj_stats = this._project_global_stats_for_allocation(piece_targets, global_stats, baseline_targets);
       var effRes = this.compute_effective_piece_targets(piece_targets, proj_stats);
       var eff_targets_map = effRes[0];
       var target_details_map = effRes[1];
@@ -5251,7 +5260,7 @@
           var cand_p90 = candQ[1];
           if (cand_p90 > baseline_p90) continue;
           var p90_saving = baseline_p90 - cand_p90;
-          if (!(ev_saving >= Math.max(5.0, baseline_ev * 0.08) || (ev_saving >= 3.0 && p90_saving >= 20))) continue;
+          if (!(ev_saving >= Math.min(10.0, Math.max(5.0, baseline_ev * 0.06)) || (ev_saving >= 3.0 && p90_saving >= 20))) continue;
 
           var isBetter = false;
           if (!best_cand) {

@@ -298,7 +298,13 @@ class TargetAllocatorMixin:
                 curr_tier = max((l.tier for l in matching), default=0)
 
                 if satisfied_by_sum.get(attr, False):
-                    eff_t, eff_val, status = (1 if matching else base_t), 0.0, "satisfied"
+                    if matching:
+                        exact_rem_needed = max(0.0, round(t_sum - round(glob_sum - curr_val, 2), 2))
+                        eff_val_needed = round(min(base_val, exact_rem_needed), 2)
+                        eff_t = min_tier_for_value(attr, eff_val_needed) if eff_val_needed > 1e-4 else 1
+                    else:
+                        eff_t = base_t
+                    eff_val, status = 0.0, "satisfied"
                 else:
                     exact_rem = max(0.0, round(t_sum - round(glob_sum - curr_val, 2), 2))
                     eff_val = round(min(base_val, exact_rem), 2)
@@ -427,29 +433,31 @@ class TargetAllocatorMixin:
         baseline_targets: Optional[Dict[str, Dict[str, int]]] = None,
     ) -> Dict[str, Any]:
         """
-        Project global attribute sums & deficits under a candidate allocation relative to baseline.
-        Subtracts line.value ONLY for primary attributes relocated off a donor piece
-        (in baseline_targets[p] and not in piece_targets[p]), preventing phantom-sum leaching
-        without disturbing unrelated baseline attributes.
-        Returns global_stats unchanged when baseline_targets is None.
+        Project global attribute sums & deficits symmetrically for baseline and candidate allocations.
+        Subtracts line.value for primary attributes on a piece when unassigned AND either:
+        - relocated off a donor piece relative to baseline_targets, or
+        - the piece is assigned 3 primary targets (pigeonhole impossibility on 3-slot gear).
         """
-        if baseline_targets is None:
-            return global_stats
-
         proj_total_sums = dict(global_stats.get("total_sums", {}))
         target_sums = dict(global_stats.get("target_sums", {}))
+        changed = False
 
         for p in PIECES:
             gear = self.gear_set[p]
-            base_pri = {a for a in baseline_targets.get(p, {}) if a in self.target_counts}
             cand_pri = {a for a in piece_targets.get(p, {}) if a in self.target_counts}
-            relocated_off = base_pri - cand_pri
-            if not relocated_off:
-                continue
+            base_pri = {a for a in (baseline_targets.get(p, {}) if baseline_targets is not None else {}) if a in self.target_counts}
+            is_three_pri = len(cand_pri) >= 3
             for line in gear.lines:
                 attr = line.attribute
-                if attr and attr in relocated_off:
+                if not attr or attr not in self.target_counts or attr in cand_pri:
+                    continue
+                is_relocated = baseline_targets is not None and attr in base_pri
+                if is_relocated or is_three_pri:
                     proj_total_sums[attr] = round(max(0.0, proj_total_sums.get(attr, 0.0) - line.value), 2)
+                    changed = True
+
+        if not changed:
+            return global_stats
 
         proj_satisfied_by_sum: Dict[str, bool] = {}
         proj_sum_deficits: Dict[str, float] = {}
