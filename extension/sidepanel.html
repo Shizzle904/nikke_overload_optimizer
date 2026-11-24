@@ -5,7 +5,6 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, viewport-fit=cover">
   <title>NIKKE 洗练优化助手 - 侧边栏</title>
   <link rel="stylesheet" href="sidepanel.css">
-  <script src="shared/chroma.min.js"></script>
   <script src="shared/core.js"></script>
 </head>
 <body>
@@ -39,7 +38,7 @@
             <span class="collapse-icon"><svg viewBox="0 0 16 16" fill="none" class="ui-svg ui-svg-sm" aria-hidden="true"><path d="M4 10l4-4 4 4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
           </button>
         </div>
-        <div class="header-card-body" id="profile-card-body">
+        <div class="header-card-body">
           <!-- Live Sync Status Banner -->
           <div id="live-sync-banner" class="live-sync-banner unlinked">
             <div class="sync-status-info">
@@ -88,7 +87,7 @@
             <span class="collapse-icon"><svg viewBox="0 0 16 16" fill="none" class="ui-svg ui-svg-sm" aria-hidden="true"><path d="M4 10l4-4 4 4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
           </button>
         </div>
-        <div class="header-card-body" id="route-card-body">
+        <div class="header-card-body">
           <div class="mode-toggles-row">
             <div class="toggle-group" title="切换洗练策略路线">
               <button type="button" id="btn-strat-speed" class="mode-pill active">
@@ -292,7 +291,6 @@
             </button>
           </div>
           <textarea id="modal-json-input" class="modal-textarea" rows="4" placeholder="在此粘贴 JSON 内容..."></textarea>
-          <div id="import-status-msg" class="modal-msg" style="display: none;"></div>
         </div>
         <div class="modal-card-footer">
           <button type="button" id="btn-close-import" class="btn-secondary">取消</button>
@@ -331,6 +329,7 @@
 
   </div>
 
+  <script src="ui/bundle.js"></script>
   <script src="sidepanel.js"></script>
 </body>
 </html>

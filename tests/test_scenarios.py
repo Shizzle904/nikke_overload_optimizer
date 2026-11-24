@@ -557,63 +557,72 @@ class TestRealisticScenarios(unittest.TestCase):
         Verify Account storage management, JSON import conflict handling,
         and strict permanent module lock preservation under key lock mode.
         """
+        import os
         import tempfile
-        import shutil
         import json
         from server.storage import StorageManager, create_default_account
 
-        # Test Account creation & storage
-        test_acc = create_default_account("acc_unit_test", "测试指挥官", "test_uid_123")
-        saved_id = StorageManager.save_account(test_acc)
-        self.assertEqual(saved_id, "acc_unit_test")
+        with tempfile.TemporaryDirectory() as tmp_userdata:
+            prev_env = os.environ.get("NIKKE_USERDATA_DIR")
+            os.environ["NIKKE_USERDATA_DIR"] = tmp_userdata
+            try:
+                # Test Account creation & storage
+                test_acc = create_default_account("acc_unit_test", "测试指挥官", "test_uid_123")
+                saved_id = StorageManager.save_account(test_acc)
+                self.assertEqual(saved_id, "acc_unit_test")
 
-        loaded = StorageManager.load_account("acc_unit_test")
-        self.assertIsNotNone(loaded)
-        self.assertEqual(loaded["commander_name"], "测试指挥官")
+                loaded = StorageManager.load_account("acc_unit_test")
+                self.assertIsNotNone(loaded)
+                self.assertEqual(loaded["commander_name"], "测试指挥官")
 
-        # Test Import Conflict Detection:
-        # Re-importing same account with overwrite=False must report conflict!
-        import_res = StorageManager.import_account_json(json.dumps(test_acc), overwrite=False)
-        self.assertFalse(import_res["success"])
-        self.assertTrue(import_res.get("conflict"))
-        self.assertIn("覆盖现有数据", import_res["message"])
+                # Test Import Conflict Detection:
+                # Re-importing same account with overwrite=False must report conflict!
+                import_res = StorageManager.import_account_json(json.dumps(test_acc), overwrite=False)
+                self.assertFalse(import_res["success"])
+                self.assertTrue(import_res.get("conflict"))
+                self.assertIn("覆盖现有数据", import_res["message"])
 
-        # With overwrite=True, must succeed
-        import_res_ow = StorageManager.import_account_json(json.dumps(test_acc), overwrite=True)
-        self.assertTrue(import_res_ow["success"])
+                # With overwrite=True, must succeed
+                import_res_ow = StorageManager.import_account_json(json.dumps(test_acc), overwrite=True)
+                self.assertTrue(import_res_ow["success"])
 
-        # Test Module Lock Permanence:
-        # In key mode, line with lock_type="module" must stay locked and never be unlocked
-        gear_with_mod = {
-            "head": GearState([
-                LineState("atk", 11, lock_type="module"),
-                LineState("elemental_damage", 11, lock_type="none"),
-                LineState(None, 11, lock_type="none")
-            ]),
-            "torso": GearState([LineState("def", 11), LineState(None, 11), LineState(None, 11)]),
-            "arms": GearState([LineState(None, 11), LineState(None, 11), LineState(None, 11)]),
-            "legs": GearState([LineState(None, 11), LineState(None, 11), LineState(None, 11)])
-        }
-        opt = OverloadOptimizer(
-            gear_set=gear_with_mod,
-            target_counts={"atk": 4, "elemental_damage": 4},
-            min_tiers={"atk": 11, "elemental_damage": 11},
-            lock_mode="key",  # Key mode active!
-            strategy_mode="speed"
-        )
-        plan = opt.compute_next_best_action()
-        from core.mdp_solver import SingleGearDPSolver
-        solver = SingleGearDPSolver({"atk": 11, "elemental_damage": 11, "max_ammo": 11}, lock_mode="key", strategy_mode="speed")
-        head_action = solver.get_best_action_for_gear(gear_with_mod["head"])
-        self.assertIn(0, head_action["lock_indices"])
+                # Test Module Lock Permanence:
+                # In key mode, line with lock_type="module" must stay locked and never be unlocked
+                gear_with_mod = {
+                    "head": GearState([
+                        LineState("atk", 11, lock_type="module"),
+                        LineState("elemental_damage", 11, lock_type="none"),
+                        LineState(None, 11, lock_type="none")
+                    ]),
+                    "torso": GearState([LineState("def", 11), LineState(None, 11), LineState(None, 11)]),
+                    "arms": GearState([LineState(None, 11), LineState(None, 11), LineState(None, 11)]),
+                    "legs": GearState([LineState(None, 11), LineState(None, 11), LineState(None, 11)])
+                }
+                opt = OverloadOptimizer(
+                    gear_set=gear_with_mod,
+                    target_counts={"atk": 4, "elemental_damage": 4},
+                    min_tiers={"atk": 11, "elemental_damage": 11},
+                    lock_mode="key",  # Key mode active!
+                    strategy_mode="speed"
+                )
+                opt.compute_next_best_action()
+                from core.mdp_solver import SingleGearDPSolver
+                solver = SingleGearDPSolver({"atk": 11, "elemental_damage": 11, "max_ammo": 11}, lock_mode="key", strategy_mode="speed")
+                head_action = solver.get_best_action_for_gear(gear_with_mod["head"])
+                self.assertIn(0, head_action["lock_indices"])
 
-        # Also check OverloadOptimizer recommendations
-        opt_plan = opt.compute_next_best_action()
-        # Even if opt_plan recommends washing another piece, any recommendation for head must preserve module lock
-        self.assertNotIn(0, opt_plan.get("recommended_unlocks", []))
+                # Also check OverloadOptimizer recommendations
+                opt_plan = opt.compute_next_best_action()
+                # Even if opt_plan recommends washing another piece, any recommendation for head must preserve module lock
+                self.assertNotIn(0, opt_plan.get("recommended_unlocks", []))
 
-        # Clean up test account
-        StorageManager.delete_account("acc_unit_test")
+                # Clean up test account
+                StorageManager.delete_account("acc_unit_test")
+            finally:
+                if prev_env is None:
+                    os.environ.pop("NIKKE_USERDATA_DIR", None)
+                else:
+                    os.environ["NIKKE_USERDATA_DIR"] = prev_env
 
 
 class TestSecondaryAttributesAndTolerance(unittest.TestCase):

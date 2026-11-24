@@ -2,8 +2,13 @@
 *.py[cod]
 build/
 dist/
+archives/
 backup_*/
 _backup_*/
 userdata/
+*.pem
+*.crx
+*.exe
 *.log
 *.tmp
+

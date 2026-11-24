@@ -16,67 +16,6 @@ import unittest
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EXTENSION_DIR = os.path.join(PROJECT_ROOT, "extension")
 
-USER_RAW_SNIPPET = {
-    "source": "blablalink_extractor_v4",
-    "url": "https://www.blablalink.com/shiftyspad/nikke?nikke=94&skin_index=1&openid=MjkwODAtMTUwOTIxMjUxMjgxODY3NDM0NzQ=",
-    "nikke_id": 94,
-    "character_name": "CV：釘宮理惠",
-    "character_details": {
-        "arena_combat": 223382,
-        "name_code": 5148,
-        "head_equip_option1_id": 7000513,
-        "head_equip_option2_id": 7000807,
-        "head_equip_option3_id": 7000715,
-        "torso_equip_option1_id": 7000507,
-        "torso_equip_option2_id": 7000814,
-        "torso_equip_option3_id": 0,
-        "arm_equip_option1_id": 7001012,
-        "arm_equip_option2_id": 7000810,
-        "arm_equip_option3_id": 7000506,
-        "leg_equip_option1_id": 7001014,
-        "leg_equip_option2_id": 7000808,
-        "leg_equip_option3_id": 7000713,
-        "equips": [
-            {
-                "id": 3111001,
-                "name_localkey": "ν金屬面罩",
-                "buffs": [
-                    {"functions": [700051301], "function_details": [{"function_type": "IncElementDmg", "function_value": 2636, "level": 13, "name_localvalues": "【優越代碼傷害增加】"}]},
-                    {"functions": [700080701], "function_details": [{"function_type": "StatAtk", "function_value": 900, "level": 7, "name_localvalues": "【攻擊力增加】"}]},
-                    {"functions": [700071501], "function_details": [{"function_type": "StatAmmoLoad", "function_value": 8537, "level": 15, "name_localvalues": "【最大裝彈數增加】"}]}
-                ]
-            },
-            {
-                "id": 3211001,
-                "name_localkey": "ν金屬背心",
-                "buffs": [
-                    {"functions": [700050701], "function_details": [{"function_type": "IncElementDmg", "function_value": 1795, "level": 7, "name_localvalues": "【優越代碼傷害增加】"}]},
-                    {"functions": [700081401], "function_details": [{"function_type": "StatAtk", "function_value": 1393, "level": 14, "name_localvalues": "【攻擊力增加】"}]},
-                    None
-                ]
-            },
-            {
-                "id": 3311001,
-                "name_localkey": "ν金屬護臂",
-                "buffs": [
-                    {"functions": [700101201], "function_details": [{"function_type": "StatChargeTime", "function_value": -521, "level": 12, "name_localvalues": "【蓄力速度增加】"}]},
-                    {"functions": [700081001], "function_details": [{"function_type": "StatAtk", "function_value": 1111, "level": 10, "name_localvalues": "【攻擊力增加】"}]},
-                    {"functions": [700050601], "function_details": [{"function_type": "IncElementDmg", "function_value": 1655, "level": 6, "name_localvalues": "【優越代碼傷害增加】"}]}
-                ]
-            },
-            {
-                "id": 3411001,
-                "name_localkey": "ν金屬靴子",
-                "buffs": [
-                    {"functions": [700101401], "function_details": [{"function_type": "StatChargeTime", "function_value": -625, "level": 14, "name_localvalues": "【蓄力速度增加】"}]},
-                    {"functions": [700080801], "function_details": [{"function_type": "StatAtk", "function_value": 980, "level": 8, "name_localvalues": "【攻擊力增加】"}]},
-                    {"functions": [700071301], "function_details": [{"function_type": "StatAmmoLoad", "function_value": 7715, "level": 13, "name_localvalues": "【最大裝彈數增加】"}]}
-                ]
-            }
-        ]
-    }
-}
-
 class TestExtensionIntegration(unittest.TestCase):
 
     def test_01_manifest_and_files_exist(self):
@@ -139,8 +78,6 @@ class TestExtensionIntegration(unittest.TestCase):
         from core.optimizer import OverloadOptimizer
         from core.templates import TARGET_TEMPLATES
 
-        details = USER_RAW_SNIPPET["character_details"]
-        
         # Test mapping option IDs:
         # Head: 7000513 (ele T13), 7000807 (atk T7), 7000715 (ammo T15)
         # Torso: 7000507 (ele T7), 7000814 (atk T14), 0 (none)
@@ -229,6 +166,47 @@ class TestExtensionIntegration(unittest.TestCase):
         self.assertEqual(TIER_VALUES["max_ammo"][3], 40.17)
         # Charge damage 6.18% must be exact T3 (index 2)
         self.assertEqual(TIER_VALUES["charge_damage"][2], 6.18)
+
+    def test_07_ssot_sync_and_regression_guards(self):
+        """Verify SSoT build sync (--check) has zero drift and Batch-1/Step-5 regressions stay fixed."""
+        import subprocess
+        import sys
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        proc = subprocess.run(
+            [sys.executable, os.path.join(root, "scripts", "build_extension.py"), "--check"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 0, f"SSoT drift detected:\n{proc.stdout}\n{proc.stderr}")
+
+        from core.mechanics import GearState, LineState
+        from core.optimizer import OverloadOptimizer
+        from adapters.blablalink_api import _STARTER_GEAR_PRESETS
+
+        self.assertEqual(LineState("atk", 0, "none").value, 0.0)
+        self.assertEqual(LineState("atk", -1, "none").value, 0.0)
+        self.assertEqual(LineState("atk", 99, "none").value, 0.0)
+
+        self.assertEqual(_STARTER_GEAR_PRESETS["sniper"]["head"][0], ("charge_speed", 4.92))
+
+        gs = {
+            "head": GearState([LineState("elemental_damage", 11, "none"), LineState(None, 11, "none"), LineState(None, 11, "none")]),
+            "torso": GearState([LineState("atk", 11, "none"), LineState(None, 11, "none"), LineState(None, 11, "none")]),
+            "arms": GearState([LineState(None, 11, "none"), LineState(None, 11, "none"), LineState(None, 11, "none")]),
+            "legs": GearState([LineState(None, 11, "none"), LineState(None, 11, "none"), LineState(None, 11, "none")]),
+        }
+        opt = OverloadOptimizer(
+            gs,
+            {"elemental_damage": 4, "atk": 4},
+            min_tiers={"elemental_damage": 11, "atk": 11},
+            inventory_modules=80,
+            inventory_keys=200,
+        )
+        res = opt.compute_next_best_action()
+        self.assertIn("global_exact_cdf_prob", res)
+        self.assertGreater(res["global_exact_cdf_prob"], 0.0)
+        self.assertLessEqual(res["global_exact_cdf_prob"], 1.0)
 
 if __name__ == "__main__":
     unittest.main()

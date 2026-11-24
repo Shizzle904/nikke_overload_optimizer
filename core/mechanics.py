@@ -9,7 +9,7 @@ Includes exact implementation of the two 2026.09 update rules:
 """
 
 import random
-from typing import List, Optional, Tuple, Dict, Any
+from typing import List, Optional, Dict, Any, Tuple
 from .constants import (
     SLOT_CHANCES,
     ATTRIBUTE_WEIGHTS,
@@ -37,9 +37,11 @@ class LineState:
 
     @property
     def value(self) -> float:
-        if not self.attribute:
+        if not self.attribute or self.attribute not in TIER_VALUES:
             return 0.0
-        return TIER_VALUES[self.attribute][self.tier - 1]
+        if not (1 <= int(self.tier) <= 15):
+            return 0.0
+        return TIER_VALUES[self.attribute][int(self.tier) - 1]
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -78,14 +80,6 @@ class GearState:
     @property
     def locked_count(self) -> int:
         return sum(1 for line in self.lines if line.is_locked)
-
-    @property
-    def key_locked_count(self) -> int:
-        return sum(1 for line in self.lines if line.lock_type == "key")
-
-    @property
-    def module_locked_count(self) -> int:
-        return sum(1 for line in self.lines if line.lock_type == "module")
 
     def get_roll_module_cost(self) -> int:
         """Module cost to perform one reroll given current locks (1, 2, or 3)."""
@@ -267,16 +261,23 @@ def roll_reset_attributes(gear: GearState) -> GearState:
 # Analytical Probability Computations
 # =========================================================================
 
+def _build_conditional_tier_table() -> Tuple[Tuple[float, ...], ...]:
+    table: List[Tuple[float, ...]] = [tuple(float(w) for w in TIER_WEIGHTS)]
+    for ex_tier in range(1, 16):
+        ex_w = TIER_WEIGHTS[ex_tier - 1]
+        denom = 1.0 - ex_w
+        if denom <= 0.0:
+            table.append((0.0,) * 15)
+        else:
+            table.append(tuple(0.0 if (i + 1) == ex_tier else (w / denom) for i, w in enumerate(TIER_WEIGHTS)))
+    return tuple(table)
+
+
+_CONDITIONAL_TIER_PROBS: Tuple[Tuple[float, ...], ...] = _build_conditional_tier_table()
+
+
 def get_conditional_tier_probs(exclude_tier: Optional[int] = None) -> List[float]:
     """Return the 15-length probability vector for tiers 1..15."""
     if exclude_tier is None or exclude_tier < 1 or exclude_tier > 15:
-        return list(TIER_WEIGHTS)
-    
-    ex_w = TIER_WEIGHTS[exclude_tier - 1]
-    denom = 1.0 - ex_w
-    if denom <= 0:
-        return [0.0] * 15
-    return [
-        0.0 if (i + 1) == exclude_tier else (w / denom)
-        for i, w in enumerate(TIER_WEIGHTS)
-    ]
+        return list(_CONDITIONAL_TIER_PROBS[0])
+    return list(_CONDITIONAL_TIER_PROBS[int(exclude_tier)])
