@@ -1,15 +1,15 @@
 # 更新日志 (Changelog)
 
-本项目所有主要版本演进与核心变更均精简汇总于此；若需查阅某版本的详细机制拆解、UI 改动说明或工程重构实录，请直接点击下方文档导航。
+本项目所有主要版本演进与核心变更均精简汇总于此；若需查阅某版本的详细机制拆解、UI 改动说明或工程重构实录，请直接点击下方文档导航（完整归档索引见 [docs/releases/README.md](docs/releases/README.md)）。
 
 ## 📚 详细版本更新文档导航
 
 | 版本 | 发布日期 | 核心主题 | 详细更新文档 |
 | :--- | :--- | :--- | :--- |
-| **v1.3.2** | 2026-11-24 | 两阶段智能降锁、去幽灵总和滞回跨件改派、BlablaLink 延时防漏读与 46 组全阶段双端回归矩阵 | [RELEASE_NOTES_v1.3.2.md](RELEASE_NOTES_v1.3.2.md) |
-| **v1.3.0** | 2026-11-24 | 工程模块化拆分、单一数据源配置、`4.5x~4.9x` 算力与 DOM 性能优化及 8 项 Bug 修复 | [RELEASE_NOTES_v1.3.md](RELEASE_NOTES_v1.3.md) |
-| **v1.2.0** | 2026-11-24 | 离散 PMF 精确花费预测 (`P90`/`P95`)、单件分布曲线、高配速成预警与 Linear Obsidian UI | [RELEASE_NOTES_v1.2.md](RELEASE_NOTES_v1.2.md) |
-| **v1.1.0** | 2026-11-20 | EV 智能混锁、潜在分数评级、动态总和差额折算与 Chrome SidePanel 升级 | [RELEASE_NOTES_v1.1.md](RELEASE_NOTES_v1.1.md) |
+| **v1.3.2** | 2026-11-24 | 两阶段智能降锁、去幽灵总和滞回跨件改派、BlablaLink 延时防漏读与 46 组全阶段双端回归矩阵 | [RELEASE_NOTES_v1.3.2.md](docs/releases/RELEASE_NOTES_v1.3.2.md) |
+| **v1.3.0** | 2026-11-24 | 工程模块化拆分、单一数据源配置、`4.5x~4.9x` 算力与 DOM 性能优化及 8 项 Bug 修复 | [RELEASE_NOTES_v1.3.md](docs/releases/RELEASE_NOTES_v1.3.md) |
+| **v1.2.0** | 2026-11-24 | 离散 PMF 精确花费预测 (`P90`/`P95`)、单件分布曲线、高配速成预警与 Linear Obsidian UI | [RELEASE_NOTES_v1.2.md](docs/releases/RELEASE_NOTES_v1.2.md) |
+| **v1.1.0** | 2026-11-20 | EV 智能混锁、潜在分数评级、动态总和差额折算与 Chrome SidePanel 升级 | [RELEASE_NOTES_v1.1.md](docs/releases/RELEASE_NOTES_v1.1.md) |
 | **v1.0.0** | 2026-10-25 | 初版算法引擎（支持 2026.09 防重阶机制）、BlablaLink 插件读取与旧桌面端基线 | [README.md](README.md)（旧桌面版已归档，见提交 `741ecf1`） |
 
 ---

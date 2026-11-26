@@ -1,0 +1,22 @@
+# 发布文档与更新日志归档 (Release Notes)
+
+本目录统一归档 **NIKKE 超载词条优化助手** 各版本的详细更新说明与社区发布文案。全局变更总览与快速导航请参见 [CHANGELOG.md](../../CHANGELOG.md) 与 [README.md](../../README.md)。
+
+---
+
+## 📦 正式版本更新说明 (Official Release Notes)
+
+| 版本 | 发布日期 | 核心主题 | 详细文档 |
+| :--- | :--- | :--- | :--- |
+| **v1.3.2** | 2026-11-24 | 两阶段智能降锁、滞回全局跨件改派（去幽灵总和）、BlablaLink 延时防漏读与 46 组全阶段双端回归矩阵 | [RELEASE_NOTES_v1.3.2.md](RELEASE_NOTES_v1.3.2.md) |
+| **v1.3.0** | 2026-11-24 | 单一数据源 (SSoT) 配置、Python/扩展双端模块化架构、`4.5x~4.9x` 算力与 DOM 性能优化及 8 项 Bug 修复 | [RELEASE_NOTES_v1.3.md](RELEASE_NOTES_v1.3.md) |
+| **v1.2.0** | 2026-11-24 | 离散 PMF 精确花费预测 (`P90`/`P95`)、单件概率分布曲线、高配速成预警与 Linear Obsidian UI | [RELEASE_NOTES_v1.2.md](RELEASE_NOTES_v1.2.md) |
+| **v1.1.0** | 2026-11-20 | EV 智能混锁、潜在分数评级、动态总和差额折算与 Chrome SidePanel 升级 | [RELEASE_NOTES_v1.1.md](RELEASE_NOTES_v1.1.md) |
+
+---
+
+## 📢 社区发布文案 (Community Posts)
+
+| 文档 | 适用版本 | 说明 |
+| :--- | :--- | :--- |
+| [BILIBILI_RELEASE_v1.3.md](community/BILIBILI_RELEASE_v1.3.md) | v1.2.0 ~ v1.3.0 | Bilibili 专栏/动态通俗向功能介绍与安装指南 |

@@ -186,9 +186,9 @@ class TestRealisticScenarios(unittest.TestCase):
         """Test Blablalink URL parsing and character profile import."""
         from server.crawler import parse_blabla_url, import_blablalink_character
 
-        url_520 = "https://www.blablalink.com/shiftyspad/nikke?uid=MjkwODAtMTUwOTIxMjUxMjgxODY3NDM0NzQ%3D&nikke=520"
+        url_520 = "https://www.blablalink.com/shiftyspad/nikke?uid=MjkwODAtMTAwMDAwMDAwMDAwMDAwMDAwMDA%3D&nikke=520"
         decoded_uid, nikke_id, _ = parse_blabla_url(url_520)
-        self.assertEqual(decoded_uid, "29080-15092125128186743474")
+        self.assertEqual(decoded_uid, "29080-10000000000000000000")
         self.assertEqual(nikke_id, 520)
 
         # Import 520 (Bready)
@@ -199,19 +199,19 @@ class TestRealisticScenarios(unittest.TestCase):
         self.assertIn("torso", res_520["gear_set"])
 
         # Import 580 (Phantom)
-        url_580 = "https://www.blablalink.com/shiftyspad/nikke?uid=MjkwODAtMTUwOTIxMjUxMjgxODY3NDM0NzQ%3D&nikke=580"
+        url_580 = "https://www.blablalink.com/shiftyspad/nikke?uid=MjkwODAtMTAwMDAwMDAwMDAwMDAwMDAwMDA%3D&nikke=580"
         res_580 = import_blablalink_character(url_580)
         self.assertTrue(res_580["success"])
         self.assertTrue("潘托姆" in res_580["character_name"] or "Phantom" in res_580["character_name"] or "幻影" in res_580["character_name"])
 
         # Import 140 (Sugar)
-        url_140 = "https://www.blablalink.com/shiftyspad/nikke?uid=MjkwODAtMTUwOTIxMjUxMjgxODY3NDM0NzQ%3D&nikke=140"
+        url_140 = "https://www.blablalink.com/shiftyspad/nikke?uid=MjkwODAtMTAwMDAwMDAwMDAwMDAwMDAwMDA%3D&nikke=140"
         res_140 = import_blablalink_character(url_140)
         self.assertTrue(res_140["success"])
         self.assertIn("舒格", res_140["character_name"])
 
         # Import 100 (Laplace) - Test character name scraping and gear populating
-        url_100 = "https://www.blablalink.com/shiftyspad/nikke?uid=MjkwODAtMTUwOTIxMjUxMjgxODY3NDM0NzQ%3D&nikke=100"
+        url_100 = "https://www.blablalink.com/shiftyspad/nikke?uid=MjkwODAtMTAwMDAwMDAwMDAwMDAwMDAwMDA%3D&nikke=100"
         res_100 = import_blablalink_character(url_100)
         self.assertTrue(res_100["success"])
         self.assertIn("拉普拉斯", res_100["character_name"])
@@ -504,7 +504,7 @@ class TestRealisticScenarios(unittest.TestCase):
         self.assertEqual(code, 1010)
 
         # 4. Import Laplace URL without cookie returns valid baseline with Laplace name
-        url_laplace = "https://www.blablalink.com/shiftyspad/nikke?uid=MjkwODAtMTUwOTIxMjUxMjgxODY3NDM0NzQ%3D&nikke=100"
+        url_laplace = "https://www.blablalink.com/shiftyspad/nikke?uid=MjkwODAtMTAwMDAwMDAwMDAwMDAwMDAwMDA%3D&nikke=100"
         res_laplace = import_blablalink_character(url_laplace)
         self.assertTrue(res_laplace["success"])
         self.assertIn("拉普拉斯", res_laplace["character_name"])

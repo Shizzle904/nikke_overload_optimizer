@@ -37,7 +37,7 @@
 
 ## 升级与校验
 
-* **扩展无损升级**：在 Chrome / Edge 扩展管理页（`chrome://extensions/`）保留本地配置，替换文件后点击 **「刷新 ↻」** 即可升至 **`v1.2.0`**（打包产物：[dist/nikke_overload_optimizer_extension.zip](dist/nikke_overload_optimizer_extension.zip)）。
+* **扩展无损升级**：在 Chrome / Edge 扩展管理页（`chrome://extensions/`）保留本地配置，替换文件后点击 **「刷新 ↻」** 即可升至 **`v1.2.0`**（打包产物：`dist/nikke_overload_optimizer_extension.zip`）。
 * **仓库构建与测试**：
   ```bash
   python scripts/build_extension.py

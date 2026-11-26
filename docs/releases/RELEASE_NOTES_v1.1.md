@@ -62,7 +62,7 @@
 5. **老用户无损升级**：如果此前已加载过老版本，覆盖文件后只需在扩展管理页点击插件卡片右下角的 **「刷新 ↻」** 按钮，版本即更新至 `v1.1.0`，原有角色数据与收藏配置不会丢失。
 
 ### 和 EXE 桌面版的区别
-* **EXE 桌面版说明**：[NIKKE 词条优化辅助小工具 (EXE 版)](https://www.bilibili.com/opus/1251619470881849366?spm_id_from=333.1387.0.0)
+* **EXE 桌面版说明**：[NIKKE 词条优化辅助小工具 (EXE 版)](https://www.bilibili.com/opus/1251619470881849366)
 * 桌面 EXE 版需要手动填 Cookie 和角色地址抓取数据；**Chrome 插件版**可以直接在开启 BlablaLink 角色词条页时一键读取并自动同步角色，也支持纯手动编辑与全离线使用，并针对侧边栏、宽屏三栏和不同浏览器比例做了自适应优化。
 * **安全边界**：源码与 `manifest.json` 零硬编码凭据、零外传账号数据，全部提取与推演均在本地浏览器沙箱内完成。
 
@@ -81,6 +81,6 @@ python -m unittest discover -s tests -v
 ---
 
 ## 📦 下载地址
-* **网盘下载**：https://pan.baidu.com/s/1Zp6mX8LXv7oaNyxXEUfrJw?pwd=v7bi （提取码：`v7bi`）
+* **网盘下载**：https://pan.baidu.com/s/1aI9QeBbCK0OWJmd-Vldb2Q?pwd=a7ih （提取码：`a7ih`）
 
 *遇到任何 Bug 或有改进建议欢迎随时反馈；本文与工具均为原创发布，仅供玩家学习交流，未经授权禁止转载或商业倒卖。*

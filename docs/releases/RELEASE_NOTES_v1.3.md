@@ -9,7 +9,7 @@
 1. **阶段一 · 只读全面审计与方案规划**
    - 并行扫描 Python 核心模块、Chrome 扩展前后端代码及测试套件，盘点超 300 行大文件、硬编码规则常量、双端算法漂移、历史遗留死代码与性能热点，拟定拆分蓝图与验证基线。
 2. **阶段二 · 增量重构与双端同步验证**
-   - **安全基线与历史资产清理**：在 `HEAD (bc0ceed)` 建立回滚分支 `backup/pre-audit-20261124`；将 19 个旧桌面 EXE 版历史文件归档至离线压缩包（不纳入 Git 主线），移除私钥 `extension.pem`、测试截图、未用第三方依赖 `chroma.min.js`、系统残留 Emoji、14 条死 CSS 规则与 7 份无断言/损坏测试脚本。
+   - **安全基线与历史资产清理**：将 19 个旧桌面 EXE 版历史文件归档至离线压缩包（不纳入 Git 主线），移除打包签名私钥（`*.pem`）、测试截图、未用第三方依赖 `chroma.min.js`、系统残留 Emoji、14 条死 CSS 规则与 7 份无断言/损坏测试脚本。
    - **单一数据源 (SSoT) 与构建同步**：建立 `config/game_rules.json` 与 `scripts/build_extension.py --check` 漂移检测，将规则同步与双端组装纳入自动化构建。
    - **高内聚模块化拆分**：按「配置 / 概率与马尔可夫引擎 / 全局调度 / 数据源适配器 / 持久化 / UI 渲染」边界拆解 Python 后端与 Chrome 扩展前后端。
    - **根因修复与算法/DOM 优化**：逐项修复潜伏 Bug，补齐四件套精确分布卷积，完成 Stage-1 DAG、Stage-2 马尔可夫、PMF 前缀和及侧边栏卡片原地 DOM 修补优化。
@@ -21,8 +21,8 @@
 ## 二、单一数据源 (SSoT) 与模块化架构拆分
 
 ### 1. 统一配置源与确定性组装
-* **[config/game_rules.json](config/game_rules.json)**（405 行）：集中托管装备部位、槽位概率 (`100%/50%/30%`)、9 词条 `10%/12%` 权重组、15 阶数值表、锁定与消耗常数、v3 策略与高配速成预警阈值 (`min_lines=8, min_avg_tier=10.0`)、推荐模板及 BlablaLink API/抓取黑名单规则（同步修正 `5101: 小紅帽`、`5105: 紅蓮：暗影` 编码映射）。
-* **[core/config_loader.py](core/config_loader.py)**（18 行）与 **[scripts/build_extension.py](scripts/build_extension.py)**（347 行）：构建脚本自动生成 `extension/shared/core/config.js`，同步 `BLABLA_RULES`/`BASE_NAMES`/`INPAGE_RULES` 自动块，并将模块化 CSS/JS 确定性组装为 4 个静态入口文件（适配测试单线程 HTTP 服务器并发限制），支持 `--check` 零漂移校验。
+* **[config/game_rules.json](../../config/game_rules.json)**（405 行）：集中托管装备部位、槽位概率 (`100%/50%/30%`)、9 词条 `10%/12%` 权重组、15 阶数值表、锁定与消耗常数、v3 策略与高配速成预警阈值 (`min_lines=8, min_avg_tier=10.0`)、推荐模板及 BlablaLink API/抓取黑名单规则（同步修正 `5101: 小紅帽`、`5105: 紅蓮：暗影` 编码映射）。
+* **[core/config_loader.py](../../core/config_loader.py)**（18 行）与 **[scripts/build_extension.py](../../scripts/build_extension.py)**（347 行）：构建脚本自动生成 `extension/shared/core/config.js`，同步 `BLABLA_RULES`/`BASE_NAMES`/`INPAGE_RULES` 自动块，并将模块化 CSS/JS 确定性组装为 4 个静态入口文件（适配测试单线程 HTTP 服务器并发限制），支持 `--check` 零漂移校验。
 
 ### 2. Python 后端模块拓扑（含 `server/*` 向后兼容垫片）
 | 层级 | 模块与职责 | 行数 |
@@ -47,13 +47,13 @@
 
 ## 三、根因 Bug 修复与双端严格一致性
 
-1. **`LineState.value` 零阶越界取 T15 修复**（[core/mechanics.py](core/mechanics.py)）：增加 `1 <= int(tier) <= 15` 合法性校验，消除 `tier=0` 负索引绕回取 T15 满值隐患。
-2. **预设数值修正**（[adapters/blablalink_api.py](adapters/blablalink_api.py)）：修复 `sniper` 预设 `charge_speed` T11 数值 `4.71` → `4.92`。
-3. **「暴击伤害」抓取优先级修复**（[extension/shared/core/blabla_parser.js](extension/shared/core/blabla_parser.js)）：调整为先匹配 `CriticalDmg`/`暴擊傷害`/`暴击伤害`，再匹配暴击率，消除繁/简/英词条错认。
+1. **`LineState.value` 零阶越界取 T15 修复**（[core/mechanics.py](../../core/mechanics.py)）：增加 `1 <= int(tier) <= 15` 合法性校验，消除 `tier=0` 负索引绕回取 T15 满值隐患。
+2. **预设数值修正**（[adapters/blablalink_api.py](../../adapters/blablalink_api.py)）：修复 `sniper` 预设 `charge_speed` T11 数值 `4.71` → `4.92`。
+3. **「暴击伤害」抓取优先级修复**（[extension/shared/core/blabla_parser.js](../../extension/shared/core/blabla_parser.js)）：调整为先匹配 `CriticalDmg`/`暴擊傷害`/`暴击伤害`，再匹配暴击率，消除繁/简/英词条错认。
 4. **多部位配额平票与统计单遍复用**（`core/allocator.py` / `allocator.js`、`core/potential.py` / `potential.js`、`core/optimizer.py` / `optimizer.js`）：统一按 `PIECES` 固定序打破平票，透传单遍预计算 `global_stats` 与 `piece_potentials`，对齐前端 `.toFixed(1)` 文案精度。
 5. **四件套全球精确分布卷积 (`global_exact_cdf_prob`)**：在 `core/prob_math.py` 与 `extension/shared/core/pmf_math.js` 实现 `convolve_sparse_pmfs`，在 `optimizer.py` / `optimizer.js` 中对未毕业部位 PMF 做稀疏卷积并按剩余库存预算精确截断，使侧边栏「全身4件」达成率正式使用`精确分布`计算。
-6. **完成态横幅撤回条补齐 & 输入框焦点保持**（[extension/ui/decision_panel.js](extension/ui/decision_panel.js)）：模拟达到“目标全部达成”横幅时仍渲染 `X抽 · Y石/Z钥` 统计胶囊与`撤回`按钮；重绘决策区前后保留 `.calc-input-modules` / `.calc-input-keys` 焦点。
-7. **内容脚本重复注入护栏与安全加固**（[extension/content.js](extension/content.js)、[extension/persistence/profile_store.js](extension/persistence/profile_store.js)）：引入 `__NIKKE_OPTIMIZER_CONTENT_ACTIVE__` 幂等护栏与 `chrome-extension://` Origin 校验；移除模板字符串拼接注入风险并增加 `pagehide`/`beforeunload` 存储刷盘。
+6. **完成态横幅撤回条补齐 & 输入框焦点保持**（[extension/ui/decision_panel.js](../../extension/ui/decision_panel.js)）：模拟达到“目标全部达成”横幅时仍渲染 `X抽 · Y石/Z钥` 统计胶囊与`撤回`按钮；重绘决策区前后保留 `.calc-input-modules` / `.calc-input-keys` 焦点。
+7. **内容脚本重复注入护栏与安全加固**（[extension/content.js](../../extension/content.js)、[extension/persistence/profile_store.js](../../extension/persistence/profile_store.js)）：引入 `__NIKKE_OPTIMIZER_CONTENT_ACTIVE__` 幂等护栏与 `chrome-extension://` Origin 校验；移除模板字符串拼接注入风险并增加 `pagehide`/`beforeunload` 存储刷盘。
 
 ---
 

@@ -73,15 +73,13 @@
 5. 若此前使用 `.crx` 打包版，直接卸载旧版再重新加载新版目录即可。
 
 ### 和 EXE 桌面版的区别
-* **EXE 桌面版说明**：[NIKKE 词条优化辅助小工具 (EXE 版)](https://www.bilibili.com/opus/1251619470881849366?spm_id_from=333.1387.0.0&spm_id_from=333.1369.0.0)
+* **EXE 桌面版说明**：[NIKKE 词条优化辅助小工具 (EXE 版)](https://www.bilibili.com/opus/1251619470881849366)
 * 桌面 EXE 版需要手动填 Cookie 和角色地址抓取；**Chrome 插件版**直接在 BlablaLink 角色页一键读取自动同步，也支持纯手动编辑与全离线使用，侧边栏/宽屏/窄屏都能自适应。
 * **安全承诺**：扩展全程纯本地浏览器沙箱运行，无任何账号密码或 Cookie 外传逻辑。
 
 ---
 
 ## 📦 下载地址
-* **网盘下载（v1.3.0 发布时请替换为新版压缩包链接；以下为原页面/v1.2.0参考链接）**：
-  * 原 v1.1.0 动态链接：`https://pan.baidu.com/s/1aI9QeBbCK0OWJmd-Vldb2Q?pwd=a7ih`（提取码：`a7ih`）
-  * 原 v1.2.0 README 链接：`https://pan.baidu.com/s/1Zp6mX8LXv7oaNyxXEUfrJw?pwd=v7bi`（提取码：`v7bi`）
+* **网盘下载**：https://pan.baidu.com/s/1aI9QeBbCK0OWJmd-Vldb2Q?pwd=a7ih （提取码：`a7ih`）
 
 *遇到任何 Bug 或有改进建议欢迎随时在评论区反馈；本文与工具均为原创发布，仅供玩家学习交流，未经授权禁止转载或商业倒卖。*
