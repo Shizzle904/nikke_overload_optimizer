@@ -1,0 +1,964 @@
+/**
+ * Global 4-Piece OverloadOptimizer & Decision Tree Builder.
+ * Merges potential and allocator prototype methods onto OverloadOptimizer.prototype.
+ */
+(function (global) {
+  'use strict';
+
+  var ns = global.__NIKKE_CORE_NS = global.__NIKKE_CORE_NS || {};
+  var C = ns.constants || (typeof require === 'function' ? require('./constants.js') : {});
+  var PMF = ns.pmf_math || (typeof require === 'function' ? require('./pmf_math.js') : {});
+  var Mech = ns.mechanics || (typeof require === 'function' ? require('./mechanics.js') : {});
+  var EV = ns.ev_locks || (typeof require === 'function' ? require('./ev_locks.js') : {});
+  var Pot = ns.potential || (typeof require === 'function' ? require('./potential.js') : {});
+  var Alloc = ns.allocator || (typeof require === 'function' ? require('./allocator.js') : {});
+
+  var convolve_sparse_pmfs = PMF.convolve_sparse_pmfs;
+  var pmf_cdf_at = PMF.pmf_cdf_at;
+  var pmf_quantile = PMF.pmf_quantile;
+
+  var PIECES = C.PIECES;
+  var PIECE_NAMES_CN = C.PIECE_NAMES_CN;
+  var ATTRIBUTE_NAMES_CN = C.ATTRIBUTE_NAMES_CN;
+  var ATTRIBUTE_SHORT_CN = C.ATTRIBUTE_SHORT_CN;
+  var ATTRIBUTE_PRIORITIES = C.ATTRIBUTE_PRIORITIES;
+  var LineState = Mech.LineState;
+  var GearState = Mech.GearState;
+  var SingleGearDPSolver = EV.SingleGearDPSolver;
+
+  /** Coordinates 4-piece overload reroll recommendation, lock selection, and budget breakdown. */
+  class OverloadOptimizer {
+    constructor(
+      gear_set,
+      target_counts,
+      min_tiers = null,
+      lock_mode = 'smart',
+      strategy_mode = 'speed',
+      secondary_attrs = null,
+      secondary_min_tier = 11,
+      inventory_modules = null,
+      inventory_keys = null
+    ) {
+      var targets = target_counts;
+      var minT = min_tiers;
+      var lockM = lock_mode;
+      var stratM = strategy_mode;
+      var secAttrs = secondary_attrs;
+      var secTier = secondary_min_tier;
+      var invMods = inventory_modules;
+      var invKeys = inventory_keys;
+
+      if (target_counts && typeof target_counts === 'object' && ('target_counts' in target_counts || 'targets' in target_counts)) {
+        targets = target_counts.target_counts || target_counts.targets || {};
+        minT = target_counts.min_tiers || {};
+        lockM = target_counts.lock_mode || lock_mode;
+        stratM = target_counts.strategy_mode || strategy_mode;
+        secAttrs = target_counts.secondary_attrs || secondary_attrs;
+        secTier = target_counts.secondary_min_tier || secondary_min_tier;
+        if (target_counts.inventory) {
+          invMods = target_counts.inventory.modules;
+          invKeys = target_counts.inventory.keys;
+        } else {
+          if ('inventory_modules' in target_counts) invMods = target_counts.inventory_modules;
+          if ('inventory_keys' in target_counts) invKeys = target_counts.inventory_keys;
+        }
+      }
+
+      this.gear_set = {};
+      for (var pi = 0; pi < PIECES.length; pi++) {
+        var p = PIECES[pi];
+        var pData = gear_set && gear_set[p];
+        if (pData && typeof pData.clone === 'function') {
+          this.gear_set[p] = pData.clone();
+        } else if (pData && Array.isArray(pData.lines)) {
+          var lines = pData.lines.map(function (ld) {
+            return (ld && typeof ld.clone === 'function') ? ld.clone() : LineState.from_dict(ld);
+          });
+          this.gear_set[p] = new GearState(lines);
+        } else {
+          this.gear_set[p] = new GearState();
+        }
+      }
+
+      var rawCounts = {};
+      var totalReq = 0;
+      var tEntries = Object.entries(targets || {});
+      for (var te = 0; te < tEntries.length; te++) {
+        var cntNum = parseInt(tEntries[te][1], 10) || 0;
+        if (cntNum > 0) {
+          rawCounts[tEntries[te][0]] = cntNum;
+          totalReq += cntNum;
+        }
+      }
+
+      this.target_counts = {};
+      if (totalReq > 12) {
+        var alloc = 0;
+        var rEntries = Object.entries(rawCounts);
+        for (var re = 0; re < rEntries.length; re++) {
+          var avail = Math.max(0, Math.min(rEntries[re][1], 12 - alloc));
+          if (avail > 0) {
+            this.target_counts[rEntries[re][0]] = avail;
+            alloc += avail;
+          }
+          if (alloc >= 12) break;
+        }
+      } else {
+        this.target_counts = rawCounts;
+      }
+
+      this.min_tiers = {};
+      if (minT && typeof minT === 'object') {
+        var mEntries = Object.entries(minT);
+        for (var me = 0; me < mEntries.length; me++) {
+          this.min_tiers[mEntries[me][0]] = Math.max(1, Math.min(15, parseInt(mEntries[me][1], 10) || 11));
+        }
+      }
+      var tKeys = Object.keys(this.target_counts);
+      for (var tk = 0; tk < tKeys.length; tk++) {
+        if (!(tKeys[tk] in this.min_tiers)) this.min_tiers[tKeys[tk]] = 11;
+      }
+      this.lock_mode = ['smart', 'key', 'module'].includes(lockM) ? lockM : 'smart';
+      this.strategy_mode = stratM || 'speed';
+      this.inventory_modules = invMods;
+      this.inventory_keys = invKeys;
+
+      var totalPrimary = Object.values(this.target_counts).reduce(function (a, b) { return a + b; }, 0);
+      var self = this;
+      var cleanSec = (secAttrs || []).filter(function (a) { return a in ATTRIBUTE_NAMES_CN && !(a in self.target_counts); });
+      this.secondary_attrs = cleanSec;
+      this.secondary_min_tier = Math.max(1, Math.min(15, parseInt(secTier, 10) || 11));
+      this.is_secondary_enabled = (totalPrimary < 12 && this.secondary_attrs.length > 0);
+      this.secondary_capacity = this.is_secondary_enabled ? Math.max(0, 12 - totalPrimary) : 0;
+    }
+
+    _compute_global_p50_p90(global_pmf_pairs, total_ev) {
+      if (!global_pmf_pairs || global_pmf_pairs.length === 0) return [0, 0];
+      if (global_pmf_pairs.length === 1) {
+        var pair0 = global_pmf_pairs[0];
+        var pmf0 = pair0.pmf || pair0[0];
+        var s0 = parseInt(pair0.shift !== undefined ? pair0.shift : (pair0[1] || 0), 10) || 0;
+        var p50_1 = pmf_quantile(pmf0, 0.50, s0);
+        var p90_1 = Math.max(p50_1, pmf_quantile(pmf0, 0.90, s0));
+        return [p50_1, p90_1];
+      }
+      var cap = Math.min(3000, Math.max(400, Math.ceil(Number(total_ev || 0.0) * 3.5 + 120)));
+      var conv = convolve_sparse_pmfs(global_pmf_pairs, cap);
+      var p50 = pmf_quantile(conv.pmf, 0.50, conv.shift);
+      var p90 = Math.max(p50, pmf_quantile(conv.pmf, 0.90, conv.shift));
+      return [p50, p90];
+    }
+
+    _evaluate_allocation(piece_targets, global_stats, piece_potentials, sec_pool, baseline_targets) {
+      var self = this;
+      var proj_stats = this._project_global_stats_for_allocation(piece_targets, global_stats, baseline_targets);
+      var effRes = this.compute_effective_piece_targets(piece_targets, proj_stats);
+      var eff_targets_map = effRes[0];
+      var target_details_map = effRes[1];
+      var sec_needed_map = effRes[2];
+      var floor_safe_map = this.compute_floor_safe_attrs(piece_targets, proj_stats);
+      var floor_req_map = this.compute_floor_required_tiers(piece_targets, proj_stats);
+      var urgencies = this._get_attr_urgencies(proj_stats);
+
+      var pieces_analysis = {};
+      var piece_cost_budgets = {};
+      var piece_lock_maps = {};
+      var piece_actions = {};
+      var satisfied_pieces = new Set();
+      var pinned_pieces = new Set();
+      var total_rem_mods = 0.0;
+      var total_rem_keys = 0;
+      var global_pmf_pairs = [];
+
+      for (var pi = 0; pi < PIECES.length; pi++) {
+        var p = PIECES[pi];
+        var gear = this.gear_set[p];
+        var targets_for_p = eff_targets_map[p];
+        var sec_needed_p = sec_needed_map[p];
+        var pri_assigned = Object.keys(piece_targets[p] || {}).filter(function (a) { return a in self.target_counts; });
+        var present_attrs = new Set();
+        gear.lines.forEach(function (l) {
+          if (l && l.attribute) present_attrs.add(l.attribute);
+        });
+        if (pri_assigned.length > 0 && pri_assigned.every(function (a) { return present_attrs.has(a); })) {
+          pinned_pieces.add(p);
+        }
+
+        var solver = new SingleGearDPSolver(
+          targets_for_p,
+          this.lock_mode,
+          this.strategy_mode,
+          sec_pool,
+          sec_needed_p,
+          this.secondary_min_tier,
+          this.inventory_modules,
+          this.inventory_keys,
+          urgencies,
+          floor_safe_map[p],
+          floor_req_map[p]
+        );
+        var plan = solver.get_best_action_for_gear(gear);
+
+        var curr_sat = solver.count_satisfied_targets(gear);
+        var target_sat = Object.keys(targets_for_p).length + sec_needed_p;
+        var needed_gain = Math.max(0, target_sat - curr_sat);
+
+        var piece_val_gain = 0.0;
+        var piece_weighted_val_gain = 0.0;
+        for (var tdi = 0; tdi < target_details_map[p].length; tdi++) {
+          var td = target_details_map[p][tdi];
+          if (td.is_secondary) continue;
+          var t_attr = td.attr;
+          var t_val = td.min_value;
+          var curr_attr_val = td.current_value;
+          var glob_def = proj_stats.sum_deficits[t_attr] || 0.0;
+          if (glob_def > 0 && t_val > 0) {
+            var val_gap = Math.min(glob_def, Math.max(0.0, t_val - curr_attr_val));
+            var attr_w = (ATTRIBUTE_PRIORITIES[t_attr] || 50) / 100.0;
+            piece_val_gain += val_gap;
+            piece_weighted_val_gain += val_gap * attr_w;
+          }
+        }
+
+        if (needed_gain === 0 && piece_weighted_val_gain > 0.1 && plan.recommended_action !== 'none') {
+          needed_gain = 1;
+        }
+
+        var eff_cost = plan.next_milestone_modules !== undefined
+          ? plan.next_milestone_modules
+          : (plan.recommended_action === 'change_effects' ? plan.stage1_modules : plan.stage2_modules);
+
+        var roi = 0.0;
+        if (plan.recommended_action === 'reset_attributes' && eff_cost <= 0.0) {
+          roi = 0.0;
+        } else if (this.strategy_mode === 'ceiling' && piece_weighted_val_gain > 0) {
+          roi = piece_weighted_val_gain / Math.max(0.5, eff_cost);
+        } else if (needed_gain > 0) {
+          roi = needed_gain / Math.max(0.5, eff_cost);
+        }
+
+        if (needed_gain > 0 && plan.recommended_action !== 'none') {
+          total_rem_mods += plan.expected_modules;
+          total_rem_keys += plan.expected_keys;
+          if (plan._grad_pmf && plan._grad_pmf.length > 0) {
+            global_pmf_pairs.push({ pmf: plan._grad_pmf, shift: plan._grad_shift || 0 });
+          }
+        }
+
+        delete plan._grad_pmf;
+        delete plan._grad_shift;
+
+        if (target_sat === 0) {
+          piece_cost_budgets[p] = this._default_piece_budget('no_targets');
+        } else if (plan.is_satisfied || (needed_gain === 0 && plan.recommended_action === 'none')) {
+          piece_cost_budgets[p] = this._default_piece_budget('satisfied');
+          satisfied_pieces.add(p);
+          pinned_pieces.add(p);
+        } else {
+          piece_cost_budgets[p] = plan.cost_budget || this._default_piece_budget('satisfied');
+        }
+
+        var p_action = plan.recommended_action || 'none';
+        piece_actions[p] = p_action;
+        var p_locks = Array.from(plan.lock_indices || []);
+        var p_lock_types = Object.assign({}, plan.lock_types || {});
+        var allow_unlock_p = new Set(plan.allow_unlock_perm || []);
+        if (p_action === 'change_effects') {
+          gear.lines.forEach(function (line, idx) {
+            if (line && line.lock_type === 'module' && !allow_unlock_p.has(idx)) {
+              if (!p_locks.includes(idx)) p_locks.push(idx);
+              p_lock_types[idx] = 'module';
+            }
+          });
+        }
+        p_locks.sort(function (a, b) { return a - b; });
+        var p_lock_map = {};
+        for (var pli = 0; pli < p_locks.length; pli++) {
+          var lIdx = p_locks[pli];
+          p_lock_map[String(lIdx)] = p_lock_types[lIdx] || 'key';
+        }
+        piece_lock_maps[p] = p_lock_map;
+        var kept_set = new Set(p_locks);
+        for (var kti = 0; kti < target_details_map[p].length; kti++) {
+          var tdItem = target_details_map[p][kti];
+          var is_kept = (tdItem.is_secondary || tdItem.attr === 'secondary_pool')
+            ? Array.from(kept_set).some(function (idx) {
+                return gear.lines[idx] &&
+                  gear.lines[idx].attribute &&
+                  self.secondary_attrs.includes(gear.lines[idx].attribute) &&
+                  !(gear.lines[idx].attribute in self.target_counts);
+              })
+            : Array.from(kept_set).some(function (idx) {
+                return gear.lines[idx] && gear.lines[idx].attribute === tdItem.attr;
+              });
+          tdItem.is_unkept = Boolean(
+            p_action === 'change_effects' &&
+            (tdItem.status === 'upgrade' || tdItem.status === 'satisfied') &&
+            !is_kept
+          );
+        }
+
+        pieces_analysis[p] = {
+          piece: p,
+          piece_name: PIECE_NAMES_CN[p],
+          assigned_targets: targets_for_p,
+          target_details: target_details_map[p],
+          potential: piece_potentials[p],
+          currently_satisfied: curr_sat,
+          needed_gain: needed_gain,
+          piece_val_gain: Number(piece_val_gain.toFixed(2)),
+          piece_weighted_val_gain: Number(piece_weighted_val_gain.toFixed(2)),
+          plan: plan,
+          roi: roi
+        };
+      }
+
+      return {
+        piece_targets: piece_targets,
+        target_details_map: target_details_map,
+        pieces_analysis: pieces_analysis,
+        piece_cost_budgets: piece_cost_budgets,
+        piece_lock_maps: piece_lock_maps,
+        piece_actions: piece_actions,
+        satisfied_pieces: satisfied_pieces,
+        pinned_pieces: pinned_pieces,
+        total_rem_mods: total_rem_mods,
+        total_rem_keys: total_rem_keys,
+        global_pmf_pairs: global_pmf_pairs
+      };
+    }
+
+    compute_next_best_action() {
+      var self = this;
+      var global_stats = this.get_global_stats();
+      var piece_potentials = this.compute_piece_potentials(global_stats);
+      var ceiling_analysis = this.compute_ceiling_analysis(global_stats, piece_potentials);
+
+      if (Object.keys(this.target_counts).length === 0) {
+        return {
+          status: 'no_targets',
+          recommended_piece: null,
+          recommended_piece_name: '请先设定目标',
+          action_type: 'none',
+          action_name: '未设置主目标词条',
+          locks: [],
+          unlocks: [],
+          recommended_lock_map: {},
+          recommended_lock_details: [],
+          piece_lock_maps: { head: {}, torso: {}, arms: {}, legs: {} },
+          piece_actions: { head: 'none', torso: 'none', arms: 'none', legs: 'none' },
+          recommended_targets: [],
+          piece_targets_details: { head: [], torso: [], arms: [], legs: [] },
+          piece_potentials: piece_potentials,
+          piece_cost_budgets: {
+            head: this._default_piece_budget('no_targets'),
+            torso: this._default_piece_budget('no_targets'),
+            arms: this._default_piece_budget('no_targets'),
+            legs: this._default_piece_budget('no_targets')
+          },
+          speed_endgame_warning: this._compute_speed_endgame_warning(false),
+          cost_per_roll: 0,
+          key_cost_per_roll: 0,
+          perm_module_lock_cost: 0,
+          stage1_modules: 0.0,
+          stage1_keys: 0,
+          stage2_modules: 0.0,
+          stage2_keys: 0,
+          expected_modules: 0.0,
+          expected_keys: 0,
+          short_term_modules: 0.0,
+          short_term_p90_modules: 0,
+          short_term_p95_modules: 0,
+          graduation_p90_modules: 0,
+          graduation_p95_modules: 0,
+          piece_exact_cdf_prob: 1.0,
+          total_remaining_modules: 0.0,
+          total_remaining_keys: 0,
+          total_remaining_p50_modules: 0,
+          total_remaining_p90_modules: 0,
+          global_reallocation: { active: false, moves: [], summary: '' },
+          formula_modules: '0.0 + 0.0 = 0.0',
+          formula_keys: '0 + 0 = 0',
+          lock_mode: this.lock_mode,
+          strategy_mode: this.strategy_mode,
+          rationale: '请先在【洗练目标】区域选择一个或多个主词条与条数，系统将立即为您推演最优路径。',
+          decision_tree: [],
+          global_stats: global_stats,
+          ceiling_analysis: ceiling_analysis,
+          pieces_analysis: {}
+        };
+      }
+
+      if (global_stats.is_all_satisfied) {
+        return {
+          status: 'completed',
+          recommended_piece: null,
+          recommended_piece_name: '全部位已达标',
+          action_type: 'none',
+          action_name: '已完成全部目标',
+          locks: [],
+          unlocks: [],
+          recommended_lock_map: {},
+          recommended_lock_details: [],
+          piece_lock_maps: { head: {}, torso: {}, arms: {}, legs: {} },
+          piece_actions: { head: 'none', torso: 'none', arms: 'none', legs: 'none' },
+          recommended_targets: [],
+          piece_targets_details: { head: [], torso: [], arms: [], legs: [] },
+          piece_potentials: piece_potentials,
+          piece_cost_budgets: {
+            head: this._default_piece_budget('satisfied'),
+            torso: this._default_piece_budget('satisfied'),
+            arms: this._default_piece_budget('satisfied'),
+            legs: this._default_piece_budget('satisfied')
+          },
+          speed_endgame_warning: this._compute_speed_endgame_warning(true),
+          cost_per_roll: 0,
+          key_cost_per_roll: 0,
+          perm_module_lock_cost: 0,
+          stage1_modules: 0.0,
+          stage1_keys: 0,
+          stage2_modules: 0.0,
+          stage2_keys: 0,
+          expected_modules: 0.0,
+          expected_keys: 0,
+          short_term_modules: 0.0,
+          short_term_p90_modules: 0,
+          short_term_p95_modules: 0,
+          graduation_p90_modules: 0,
+          graduation_p95_modules: 0,
+          piece_exact_cdf_prob: 1.0,
+          total_remaining_modules: 0.0,
+          total_remaining_keys: 0,
+          total_remaining_p50_modules: 0,
+          total_remaining_p90_modules: 0,
+          global_reallocation: { active: false, moves: [], summary: '' },
+          formula_modules: '0.0 + 0.0 = 0.0',
+          formula_keys: '0 + 0 = 0',
+          lock_mode: this.lock_mode,
+          strategy_mode: this.strategy_mode,
+          rationale: '恭喜！您设定的所有装备词条目标均已全部达成，无需继续消耗模块与钥匙。',
+          decision_tree: [],
+          global_stats: global_stats,
+          ceiling_analysis: ceiling_analysis,
+          pieces_analysis: {}
+        };
+      }
+
+      var sec_pool = this.is_secondary_enabled ? this.secondary_attrs : [];
+      var baseline_targets = this.allocate_targets_to_pieces(global_stats);
+      var baseline_eval = this._evaluate_allocation(baseline_targets, global_stats, piece_potentials, sec_pool);
+      var baseline_ev = Number(baseline_eval.total_rem_mods.toFixed(1));
+      var baseline_keys = Math.round(baseline_eval.total_rem_keys);
+      var baseQ = this._compute_global_p50_p90(baseline_eval.global_pmf_pairs, baseline_ev);
+      var baseline_p50 = baseQ[0];
+      var baseline_p90 = baseQ[1];
+
+      var chosen_eval = baseline_eval;
+      var chosen_ev = baseline_ev;
+      var chosen_p50 = baseline_p50;
+      var chosen_p90 = baseline_p90;
+      var global_reallocation = { active: false, moves: [], summary: '' };
+
+      var candidates = this._generate_global_allocation_candidates(baseline_targets, global_stats, baseline_eval.pinned_pieces);
+      if (candidates.length > 0) {
+        var best_cand = null;
+        for (var ci = 0; ci < candidates.length; ci++) {
+          var cand_targets = candidates[ci];
+          var cand_sig = this._allocation_primary_sig(cand_targets);
+          var cand_eval = this._evaluate_allocation(cand_targets, global_stats, piece_potentials, sec_pool, baseline_targets);
+          var cand_ev = Number(cand_eval.total_rem_mods.toFixed(1));
+          var cand_keys = Math.round(cand_eval.total_rem_keys);
+          var ev_saving = Number((baseline_ev - cand_ev).toFixed(1));
+          if (ev_saving < 3.0) continue;
+          if (this.lock_mode === 'key' && cand_keys > baseline_keys && ev_saving < 5.0) continue;
+          var candQ = this._compute_global_p50_p90(cand_eval.global_pmf_pairs, cand_ev);
+          var cand_p50 = candQ[0];
+          var cand_p90 = candQ[1];
+          if (cand_p90 > baseline_p90) continue;
+          var p90_saving = baseline_p90 - cand_p90;
+          if (!(ev_saving >= Math.min(10.0, Math.max(5.0, baseline_ev * 0.06)) || (ev_saving >= 3.0 && p90_saving >= 20))) continue;
+
+          var isBetter = false;
+          if (!best_cand) {
+            isBetter = true;
+          } else if (cand_ev !== best_cand.ev) {
+            isBetter = cand_ev < best_cand.ev;
+          } else if (cand_p90 !== best_cand.p90) {
+            isBetter = cand_p90 < best_cand.p90;
+          } else if (cand_keys !== best_cand.keys) {
+            isBetter = cand_keys < best_cand.keys;
+          } else {
+            isBetter = cand_sig < best_cand.sig;
+          }
+          if (isBetter) {
+            best_cand = {
+              eval: cand_eval,
+              ev: cand_ev,
+              p50: cand_p50,
+              p90: cand_p90,
+              keys: cand_keys,
+              sig: cand_sig,
+              ev_saving: ev_saving,
+              p90_saving: p90_saving
+            };
+          }
+        }
+
+        if (best_cand) {
+          chosen_eval = best_cand.eval;
+          chosen_ev = best_cand.ev;
+          chosen_p50 = best_cand.p50;
+          chosen_p90 = best_cand.p90;
+          var chosen_targets = chosen_eval.piece_targets;
+          var moves = [];
+          var tKeysList = Object.keys(this.target_counts);
+          for (var tki = 0; tki < tKeysList.length; tki++) {
+            var attrM = tKeysList[tki];
+            var from_ps = PIECES.filter(function (p) { return (attrM in (baseline_targets[p] || {})) && !(attrM in (chosen_targets[p] || {})); });
+            var to_ps = PIECES.filter(function (p) { return !(attrM in (baseline_targets[p] || {})) && (attrM in (chosen_targets[p] || {})); });
+            var pairLen = Math.min(from_ps.length, to_ps.length);
+            for (var pmi = 0; pmi < pairLen; pmi++) {
+              moves.push({
+                attr: attrM,
+                attr_short: ATTRIBUTE_SHORT_CN[attrM] || attrM,
+                from_piece: from_ps[pmi],
+                from_piece_name: PIECE_NAMES_CN[from_ps[pmi]],
+                to_piece: to_ps[pmi],
+                to_piece_name: PIECE_NAMES_CN[to_ps[pmi]]
+              });
+            }
+          }
+          var moveStr = moves.map(function (m) {
+            return '将【' + m.attr_short + '】从' + m.from_piece_name + '挪至' + m.to_piece_name;
+          }).join('、');
+          var summaryStr = moveStr
+            ? (moveStr + '，全套总期望省 ~' + best_cand.ev_saving + ' 石' + (best_cand.p90_saving > 0 ? ('（P90 降 ' + best_cand.p90_saving + ' 石：' + baseline_p90 + '→' + chosen_p90 + ' 石）') : ''))
+            : ('全套重分配总期望省 ~' + best_cand.ev_saving + ' 石');
+          global_reallocation = {
+            active: true,
+            ev_saving: best_cand.ev_saving,
+            p90_saving: best_cand.p90_saving,
+            baseline_ev: baseline_ev,
+            optimized_ev: chosen_ev,
+            baseline_p90: baseline_p90,
+            optimized_p90: chosen_p90,
+            moves: moves,
+            summary: summaryStr
+          };
+        }
+      }
+
+      var pieces_analysis = chosen_eval.pieces_analysis;
+      var piece_cost_budgets = chosen_eval.piece_cost_budgets;
+      var piece_lock_maps = chosen_eval.piece_lock_maps;
+      var piece_actions = chosen_eval.piece_actions;
+      var target_details_map = chosen_eval.target_details_map;
+      var total_rem_mods = chosen_eval.total_rem_mods;
+      var total_rem_keys = chosen_eval.total_rem_keys;
+      var global_pmf_pairs = chosen_eval.global_pmf_pairs;
+
+      var pieces_with_sub2_satisfied = PIECES.filter(function (p) {
+        return pieces_analysis[p].currently_satisfied < Math.min(2, Object.keys(pieces_analysis[p].assigned_targets).length);
+      });
+
+      var best_p = null;
+      var best_score = -9999.0;
+
+      for (var bi = 0; bi < PIECES.length; bi++) {
+        var bp = PIECES[bi];
+        var analysis = pieces_analysis[bp];
+        if (
+          analysis.needed_gain === 0 ||
+          analysis.plan.recommended_action === 'none' ||
+          (analysis.plan.recommended_action === 'reset_attributes' && analysis.plan.expected_modules <= 0.0)
+        ) continue;
+
+        var bPlan = analysis.plan;
+        var bGear = this.gear_set[bp];
+
+        var present_target_count = bGear.lines.filter(function (l) {
+          return l.attribute && l.attribute in self.target_counts;
+        }).length;
+        var is_blank_piece = (present_target_count === 0);
+        var blank_pieces_exist = PIECES.some(function (other_p) {
+          return other_p !== bp && self.gear_set[other_p].lines.filter(function (l) {
+            return l.attribute && l.attribute in self.target_counts;
+          }).length === 0;
+        });
+
+        var washes_away_target = false;
+        var washes_away_satisfied_attr = false;
+        var washes_away_secondary_attr = false;
+        if (bPlan.recommended_action === 'change_effects') {
+          bGear.lines.forEach(function (line, l_idx) {
+            if (line.attribute && line.attribute in self.target_counts) {
+              if (!bPlan.lock_indices.includes(l_idx)) {
+                washes_away_target = true;
+                if (global_stats.satisfied_by_sum[line.attribute]) {
+                  var t_sum = (global_stats.target_sums || {})[line.attribute] || 0.0;
+                  var glob_total = (global_stats.total_sums || {})[line.attribute] || 0.0;
+                  if ((glob_total - line.value) < t_sum - 1e-4) {
+                    washes_away_satisfied_attr = true;
+                  }
+                }
+              }
+            } else if (line.attribute && self.is_secondary_enabled && self.secondary_attrs.includes(line.attribute)) {
+              if (line.tier >= self.secondary_min_tier && !bPlan.lock_indices.includes(l_idx)) {
+                washes_away_secondary_attr = true;
+              }
+            }
+          });
+        }
+
+        var needed_primary_on_p = Object.keys(analysis.assigned_targets).filter(function (a) {
+          return (a in self.target_counts) && !bGear.lines.some(function (l) { return l.attribute === a; });
+        }).length;
+
+        var score;
+        if (bPlan.recommended_action === 'reset_attributes') {
+          var mode_bonus = this.strategy_mode === 'speed' ? 35.0 : 40.0;
+          score = analysis.roi * 100.0 + mode_bonus + analysis.piece_val_gain * 0.5;
+        } else if (this.strategy_mode === 'speed') {
+          score = analysis.roi * 100.0;
+          var is_two_lock_fishing = (
+            bPlan.recommended_action === 'change_effects' &&
+            bPlan.lock_indices.length === 2 &&
+            !bPlan.lock_indices.includes(2)
+          );
+          if (is_two_lock_fishing && pieces_with_sub2_satisfied.length > 0) score -= 500.0;
+          if (bPlan.lock_indices.includes(1)) score += 35.0;
+          else if (bPlan.lock_indices.includes(2)) score += 50.0;
+
+          if (bPlan.lock_indices.includes(2) && this.is_secondary_enabled) {
+            if (this.secondary_attrs.includes(bGear.lines[2].attribute)) score += 35.0;
+          }
+          if (
+            bPlan.lock_indices.includes(1) &&
+            this.secondary_attrs.includes(bGear.lines[1].attribute) &&
+            !bPlan.lock_indices.includes(2) &&
+            needed_primary_on_p > 0
+          ) {
+            score -= 250.0;
+          }
+          if (is_blank_piece) score += 80.0;
+          else if (bPlan.recommended_action === 'change_effects' && bPlan.lock_indices.length === 0) score += 10.0;
+        } else {
+          score = analysis.roi * 50.0;
+          if (bPlan.lock_indices.includes(2)) score += 80.0;
+          if (bPlan.lock_indices.includes(1)) score += 45.0;
+          if (bPlan.lock_indices.includes(0) && !bPlan.lock_indices.includes(2)) score -= 60.0;
+          if ('elemental_damage' in analysis.assigned_targets && !bGear.lines.some(function (l) { return l.attribute === 'elemental_damage'; })) score += 40.0;
+          else if ('atk' in analysis.assigned_targets && !bGear.lines.some(function (l) { return l.attribute === 'atk'; })) score += 20.0;
+          if (is_blank_piece) score += 60.0;
+
+          var is_two_lock_fishing_c = (
+            bPlan.recommended_action === 'change_effects' &&
+            bPlan.lock_indices.length === 2 &&
+            !bPlan.lock_indices.includes(2)
+          );
+          if (is_two_lock_fishing_c && pieces_with_sub2_satisfied.length > 0) score -= 600.0;
+        }
+
+        if (washes_away_satisfied_attr) score -= 1000.0;
+        if (washes_away_target && blank_pieces_exist) score -= 500.0;
+        if (washes_away_secondary_attr && blank_pieces_exist) score -= 300.0;
+
+        if (score > best_score) {
+          best_score = score;
+          best_p = bp;
+        }
+      }
+
+      if (!best_p) {
+        best_p = PIECES.find(function (p) { return pieces_analysis[p].needed_gain > 0; }) || PIECES[0];
+      }
+
+      var best_analysis = pieces_analysis[best_p];
+      var best_plan = best_analysis.plan;
+      var chosen_gear = this.gear_set[best_p];
+
+      var recommended_locks = best_plan.lock_indices.slice();
+      var lock_types_raw = Object.assign({}, best_plan.lock_types || {});
+      var lock_details_raw = Object.assign({}, best_plan.lock_details || {});
+
+      var best_allow_unlock = new Set(best_plan.allow_unlock_perm || []);
+      if (best_plan.recommended_action === 'change_effects') {
+        chosen_gear.lines.forEach(function (line, idx) {
+          if (line.lock_type === 'module' && !best_allow_unlock.has(idx)) {
+            if (!recommended_locks.includes(idx)) recommended_locks.push(idx);
+            lock_types_raw[idx] = 'module';
+            if (!(idx in lock_details_raw)) {
+              lock_details_raw[idx] = {
+                lock_type: 'module',
+                existing_perm: true,
+                lock_pos: recommended_locks.length,
+                perm_module_fee: 0,
+                key_per_roll: 0,
+                n_hold: 0.0,
+                reason: '已有永久锁 (0新增成本)'
+              };
+            }
+          }
+        });
+      }
+      recommended_locks.sort(function (a, b) { return a - b; });
+
+      var recommended_unlocks = [];
+      chosen_gear.lines.forEach(function (line, idx) {
+        var isLocked = Boolean(line.is_locked || (line.lock_type && line.lock_type !== 'none'));
+        if (
+          !recommended_locks.includes(idx) &&
+          isLocked &&
+          (line.lock_type !== 'module' || best_plan.recommended_action === 'reset_attributes' || best_allow_unlock.has(idx))
+        ) {
+          recommended_unlocks.push(idx);
+        }
+      });
+
+      var recommended_lock_map = {};
+      var recommended_lock_details = [];
+      for (var rli = 0; rli < recommended_locks.length; rli++) {
+        var idxL = recommended_locks[rli];
+        var lineL = chosen_gear.lines[idxL];
+        var infoL = lock_details_raw[idxL] || {};
+        var ltype = infoL.lock_type || lock_types_raw[idxL] || 'key';
+        recommended_lock_map[String(idxL)] = ltype;
+        recommended_lock_details.push({
+          slot: idxL,
+          attr: lineL.attribute,
+          attr_short: ATTRIBUTE_SHORT_CN[lineL.attribute] || lineL.attribute || '空槽',
+          tier: lineL.tier,
+          lock_type: ltype,
+          existing_perm: Boolean(infoL.existing_perm),
+          perm_module_fee: infoL.perm_module_fee || 0,
+          key_per_roll: infoL.key_per_roll || 0,
+          n_hold: infoL.n_hold || 0.0,
+          reason: infoL.reason || ''
+        });
+      }
+
+      var action_name = best_plan.recommended_action === 'change_effects'
+        ? '【变更效果】(Change Effects)'
+        : '【重新设置数值】(Reset Attributes)';
+      var cost_per_roll = best_plan.cost_per_roll;
+      var key_cost_per_roll = best_plan.key_cost_per_roll || 0;
+      var module_perm_fee = best_plan.perm_module_lock_cost || 0;
+
+      var mode_title = this.strategy_mode === 'speed' ? '**速成达标**' : '**极限上限**';
+      var action_short = best_plan.recommended_action === 'change_effects' ? '变更效果' : '重设数值';
+      var rationale_lines = [
+        mode_title + '：当前最推荐洗练【' + PIECE_NAMES_CN[best_p] + '】执行 **' + action_short + '**。'
+      ];
+
+      if (global_reallocation && global_reallocation.active && global_reallocation.summary) {
+        rationale_lines.push('**全局跨件改派**：' + global_reallocation.summary + '。');
+      }
+
+      if (global_stats.is_primary_satisfied && !global_stats.is_all_satisfied) {
+        rationale_lines.push('**副词条补充阶段**：主词条总和已全部达成！正在为【' + PIECE_NAMES_CN[best_p] + '】补充副词条冲刺 12 词条。');
+      }
+
+      if (best_plan.recommended_action === 'reset_attributes') {
+        rationale_lines.push('**直接洗数值**：该件目标词条已齐，重设数值不重阶且无洗掉词条风险。');
+        var modUnlocks = recommended_unlocks.filter(function (u) { return chosen_gear.lines[u] && chosen_gear.lines[u].lock_type === 'module'; });
+        if (modUnlocks.length > 0) {
+          var uDescs = modUnlocks.map(function (u) {
+            var l = chosen_gear.lines[u];
+            return (u + 1) + '槽 ' + (ATTRIBUTE_SHORT_CN[l.attribute] || l.attribute || '') + 'T' + l.tier;
+          });
+          rationale_lines.push('**需先解除未达标模块锁**：' + uDescs.join('、') + ' 尚未达标，请先解除锁定后再重设数值。');
+        }
+        if (recommended_lock_details.length > 0) {
+          var descsR = recommended_lock_details.map(function (ld) {
+            return (ld.slot + 1) + '槽 ' + ld.attr_short + 'T' + ld.tier + ' ➔ ' + (ld.lock_type === 'module' ? '模块锁' : '钥匙锁') + ' (' + ld.reason + ')';
+          });
+          rationale_lines.push('**EV 混锁建议**：' + descsR.join('；') + '。');
+        }
+        var recLockSetR = new Set(recommended_lock_details.map(function (ld) { return ld.slot; }));
+        var lowMetUnlocked = [];
+        chosen_gear.lines.forEach(function (line, idx) {
+          if (
+            !recLockSetR.has(idx) &&
+            line.lock_type !== 'module' &&
+            (line.attribute in best_analysis.assigned_targets) &&
+            line.tier >= best_analysis.assigned_targets[line.attribute] &&
+            line.tier < 11
+          ) {
+            lowMetUnlocked.push((idx + 1) + '槽 ' + (ATTRIBUTE_SHORT_CN[line.attribute] || line.attribute || '') + 'T' + line.tier);
+          }
+        });
+        if (lowMetUnlocked.length > 0) {
+          rationale_lines.push('**低阶已达标槽不锁**：' + lowMetUnlocked.join('、') + ' 虽已满足当前总和/门槛，但锁住会拉高每抽耗石；不锁顺带重随可显著省石并顺手拉高阶数。');
+        }
+      } else {
+        var modUnlocksCe = recommended_unlocks.filter(function (u) { return chosen_gear.lines[u] && chosen_gear.lines[u].lock_type === 'module'; });
+        if (recommended_lock_details.length > 0) {
+          var descsC = recommended_lock_details.map(function (ld) {
+            return (ld.slot + 1) + '槽 ' + ld.attr_short + 'T' + ld.tier + ' ➔ ' + (ld.lock_type === 'module' ? '模块锁' : '钥匙锁') + ' (' + ld.reason + ')';
+          });
+          rationale_lines.push('**智能锁位分配**：' + descsC.join('；') + '。');
+          if (modUnlocksCe.length > 0) {
+            var uDescsCe2 = modUnlocksCe.map(function (u) {
+              var l = chosen_gear.lines[u];
+              return (u + 1) + '槽 ' + (ATTRIBUTE_SHORT_CN[l.attribute] || l.attribute || '') + 'T' + l.tier;
+            });
+            rationale_lines.push('**建议先解除多余前/中槽模块锁**：' + uDescsCe2.join('、') + '，仅保留高价值锁定槽以降低 3 槽(30%)卡槽成本与长尾风险。');
+          }
+        } else {
+          if (modUnlocksCe.length > 0) {
+            var uDescsCe = modUnlocksCe.map(function (u) {
+              var l = chosen_gear.lines[u];
+              return (u + 1) + '槽 ' + (ATTRIBUTE_SHORT_CN[l.attribute] || l.attribute || '') + 'T' + l.tier;
+            });
+            rationale_lines.push('**建议解锁前/中槽模块锁改0锁重洗**：' + uDescsCe.join('、') + ' 在 3 词条目标下锁住会严重压低 3 槽(30%)出货率并抬高总耗石，建议先解除模块锁，以 0 锁(1石/抽)优先赌 3 槽出货后再锁。');
+          }
+          rationale_lines.push('**0 锁直接洗**：仅 1 石/抽，利用 2/3 槽稀缺位置出高价值词条再锁。');
+          if ((chosen_gear.lines[0].attribute in best_analysis.assigned_targets) && chosen_gear.lines[0].tier < 12) {
+            var s1_attr = ATTRIBUTE_SHORT_CN[chosen_gear.lines[0].attribute] || '';
+            var s1_t = chosen_gear.lines[0].tier;
+            rationale_lines.push('**1 槽白字不锁**：1 槽【' + s1_attr + ' T' + s1_t + '】100% 必出，白字不值得浪费锁资源。');
+          }
+        }
+      }
+
+      var best_budget = piece_cost_budgets[best_p] || this._default_piece_budget('satisfied');
+      var grad_p90 = best_budget.graduation.p90_modules;
+      var grad_p95 = best_budget.graduation.p95_modules;
+      var short_mods = best_budget.short_term.expected_modules;
+      var short_p90 = best_budget.short_term.p90_modules;
+      var short_p95 = best_budget.short_term.p95_modules;
+      var speed_warning = this._compute_speed_endgame_warning(false);
+      var global_exact_cdf_prob = 1.0;
+      if (this.inventory_modules !== null && this.inventory_modules !== undefined && global_pmf_pairs.length > 0 && convolve_sparse_pmfs) {
+        var total_shift = 0;
+        for (var gsi = 0; gsi < global_pmf_pairs.length; gsi++) total_shift += (global_pmf_pairs[gsi].shift | 0);
+        var rem_budget = Math.floor(Number(this.inventory_modules)) - total_shift;
+        if (rem_budget < 0) {
+          global_exact_cdf_prob = 0.0;
+        } else {
+          var conv = convolve_sparse_pmfs(global_pmf_pairs, Math.min(4000, rem_budget));
+          global_exact_cdf_prob = pmf_cdf_at(conv.pmf, this.inventory_modules, conv.shift);
+        }
+      }
+
+      if (speed_warning.active) {
+        rationale_lines.push('**后期路线风险提醒**：' + speed_warning.reason);
+      }
+
+      if (best_plan.expected_keys > 0) {
+        rationale_lines.push(
+          '**花费拆解**：洗词条阶段 **~' + Number(best_plan.stage1_modules).toFixed(1) + ' 颗石头** (' + best_plan.stage1_keys + ' 把钥匙) + 单独洗数值阶段 **~' + Number(best_plan.stage2_modules).toFixed(1) + ' 颗石头** (' + best_plan.stage2_keys + ' 把钥匙) = 总计 **~' + Number(best_plan.expected_modules).toFixed(1) + ' 颗石头** (' + best_plan.expected_keys + ' 把钥匙)（90% 概率 ≤' + grad_p90 + ' 石 / 95% ≤' + grad_p95 + ' 石）。'
+        );
+      } else {
+        rationale_lines.push(
+          '**花费拆解**：洗词条阶段 **~' + Number(best_plan.stage1_modules).toFixed(1) + ' 颗石头** + 单独洗数值阶段 **~' + Number(best_plan.stage2_modules).toFixed(1) + ' 颗石头** = 总计 **~' + Number(best_plan.expected_modules).toFixed(1) + ' 颗石头**（90% 概率 ≤' + grad_p90 + ' 石 / 95% ≤' + grad_p95 + ' 石）。'
+        );
+      }
+
+      var decision_tree = this._build_decision_tree(best_p, chosen_gear, best_plan, best_analysis.target_details, recommended_locks);
+
+      return {
+        status: 'ready',
+        recommended_piece: best_p,
+        recommended_piece_name: PIECE_NAMES_CN[best_p],
+        action_type: best_plan.recommended_action,
+        action_name: action_name,
+        locks: recommended_locks,
+        unlocks: recommended_unlocks,
+        recommended_lock_map: recommended_lock_map,
+        recommended_lock_details: recommended_lock_details,
+        piece_lock_maps: piece_lock_maps,
+        piece_actions: piece_actions,
+        recommended_targets: best_analysis.target_details,
+        piece_targets_details: target_details_map,
+        piece_potentials: piece_potentials,
+        piece_cost_budgets: piece_cost_budgets,
+        speed_endgame_warning: speed_warning,
+        cost_per_roll: cost_per_roll,
+        key_cost_per_roll: key_cost_per_roll,
+        perm_module_lock_cost: module_perm_fee,
+        stage1_modules: best_plan.stage1_modules,
+        stage1_keys: best_plan.stage1_keys,
+        stage2_modules: best_plan.stage2_modules,
+        stage2_keys: best_plan.stage2_keys,
+        expected_modules: best_plan.expected_modules,
+        expected_keys: best_plan.expected_keys,
+        short_term_modules: short_mods,
+        short_term_p90_modules: short_p90,
+        short_term_p95_modules: short_p95,
+        graduation_p90_modules: grad_p90,
+        graduation_p95_modules: grad_p95,
+        piece_exact_cdf_prob: best_plan.exact_cdf_prob !== undefined ? best_plan.exact_cdf_prob : 1.0,
+        global_exact_cdf_prob: global_exact_cdf_prob,
+        total_remaining_modules: Number(total_rem_mods.toFixed(1)),
+        total_remaining_keys: Math.round(total_rem_keys),
+        total_remaining_p50_modules: chosen_p50,
+        total_remaining_p90_modules: chosen_p90,
+        global_reallocation: global_reallocation,
+        formula_modules: best_plan.formula_modules,
+        formula_keys: best_plan.formula_keys,
+        lock_mode: this.lock_mode,
+        strategy_mode: this.strategy_mode,
+        rationale: rationale_lines.join('\n\n'),
+        decision_tree: decision_tree,
+        global_stats: global_stats,
+        ceiling_analysis: ceiling_analysis,
+        pieces_analysis: pieces_analysis
+      };
+    }
+
+    _build_decision_tree(piece, gear, plan, target_details, recommended_locks) {
+      var tree = [];
+      if (plan.recommended_action === 'reset_attributes') {
+        var unmet_td = target_details.filter(function (td) { return td.status !== 'satisfied'; });
+        var cond_hit = '若待提阶词条跃迁至达标线';
+        if (unmet_td.length > 0) {
+          var req_strs = unmet_td.slice(0, 2).map(function (td) {
+            return td.is_reduced_by_sum
+              ? (td.attr_short + ' ≥' + td.min_value.toFixed(1) + '% (T' + td.min_tier + '+)')
+              : (td.attr_short + ' T' + td.min_tier + '+');
+          });
+          cond_hit = '若洗出 ' + req_strs.join(' / ');
+        }
+        tree.push({ tag: '达标', condition: cond_hit, action: '【应用新数值】，达标位转锁/毕业', type: 'success' });
+        tree.push({ tag: '小涨', condition: '若主力槽升阶但未满当前线', action: '应用保底不重阶阶位再续洗', type: 'pivot' });
+        tree.push({ tag: '未升', condition: '若总阶降低或无效持平', action: '【维持原数值】绝不覆盖', type: 'retry' });
+      } else {
+        var missing_td = target_details.filter(function (td) { return td.status === 'missing'; });
+        var pri_missing = missing_td.filter(function (td) { return !td.is_secondary; });
+        var open_slot_cnt = 3 - recommended_locks.length;
+
+        if (pri_missing.length > 0) {
+          var m0 = pri_missing[0];
+          var req_suffix = m0.is_reduced_by_sum ? ' (需≥' + m0.min_value.toFixed(1) + '%/T' + m0.min_tier + '+)' : '';
+          var other_names = pri_missing.slice(0, 2).map(function (td) { return td.attr_short; }).join('、');
+          if (open_slot_cnt <= 1) {
+            tree.push({ tag: '命中', condition: '若空位洗出 ' + other_names + req_suffix, action: '【应用新效果】，视阶决定毕业或微调', type: 'success' });
+          } else {
+            tree.push({ tag: '命中', condition: '若 2/3 槽洗出 ' + other_names + req_suffix, action: '【应用并转锁】稀有后槽，续洗余位', type: 'success' });
+          }
+        } else {
+          tree.push({ tag: '命中', condition: '若 2/3 槽出现候选副词条', action: '【应用并锁后槽】补齐 12 词条', type: 'success' });
+        }
+
+        if (!recommended_locks.includes(0) && pri_missing.length > 0) {
+          tree.push({ tag: '1槽', condition: '若仅 1 槽出 ' + pri_missing[0].attr_short + ' 白字 (<T12)', action: '留待收尾再取或 T12+ 再锁，防锁死 1 槽', type: 'pivot' });
+        } else {
+          tree.push({ tag: '副池', condition: '若后槽出现暴击/暴伤等通用强词条', action: '视本件锁位富余与否决定转洗他件', type: 'pivot' });
+        }
+
+        tree.push({ tag: '未中', condition: '若全为无关杂词条或少于现有有效条数', action: '【维持原效果】不退步，继续洗', type: 'retry' });
+      }
+      return tree.slice(0, 3);
+    }
+  }
+
+  Object.assign(OverloadOptimizer.prototype, Pot.methods || {}, Alloc.methods || {});
+
+  var optimizer = { OverloadOptimizer: OverloadOptimizer };
+  ns.optimizer = optimizer;
+
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = optimizer;
+  }
+})(typeof window !== 'undefined' ? window : globalThis);

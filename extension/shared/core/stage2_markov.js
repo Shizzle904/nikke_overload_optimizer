@@ -1,0 +1,542 @@
+/**
+ * Stage-2 Reset-Attributes Markov Chain & Post-Stage-1 Mixture Solver.
+ */
+(function (global) {
+  'use strict';
+
+  var ns = global.__NIKKE_CORE_NS = global.__NIKKE_CORE_NS || {};
+  var C = ns.constants || (typeof require === 'function' ? require('./constants.js') : {});
+  var PMF = ns.pmf_math || (typeof require === 'function' ? require('./pmf_math.js') : {});
+  var Mech = ns.mechanics || (typeof require === 'function' ? require('./mechanics.js') : {});
+
+  var TIER_WEIGHTS = C.TIER_WEIGHTS;
+  var REROLL_MODULE_COST = C.REROLL_MODULE_COST;
+  var CUSTOM_LOCK_KEY_COST = C.CUSTOM_LOCK_KEY_COST;
+  var geometric_quantile_rolls = PMF.geometric_quantile_rolls;
+  var get_conditional_tier_probs = Mech.get_conditional_tier_probs;
+
+  var _TIER_SURVIVAL_PROB = (function () {
+    var out = [0.0];
+    for (var t = 1; t <= 15; t++) {
+      var s = 0.0;
+      for (var k = t - 1; k < TIER_WEIGHTS.length; k++) s += TIER_WEIGHTS[k];
+      out.push(s);
+    }
+    return out;
+  })();
+
+  var _AVG_RETRY_PROB = (function () {
+    var out = [1.0, 1.0];
+    for (var t = 2; t <= 15; t++) {
+      var fail_weights = [];
+      var sum_fw = 0.0;
+      for (var k = 1; k < t; k++) {
+        var fw = TIER_WEIGHTS[k - 1];
+        fail_weights.push(fw);
+        sum_fw += fw;
+      }
+      if (sum_fw <= 0.0) {
+        out.push(1.0);
+        continue;
+      }
+      var p_retry = 0.0;
+      for (var ti = 0; ti < fail_weights.length; ti++) {
+        var c_probs = get_conditional_tier_probs(ti + 1);
+        var sHit = 0.0;
+        for (var j = t - 1; j < c_probs.length; j++) sHit += c_probs[j];
+        p_retry += (fail_weights[ti] / sum_fw) * sHit;
+      }
+      out.push(Math.max(0.01, Math.min(1.0, p_retry)));
+    }
+    return out;
+  })();
+
+  function _solve_stage2_plan_pmf(plan, cap) {
+    var n_unmet = plan.n_unmet;
+    if (n_unmet === 0) {
+      var zeroOut = new Float64Array(cap + 1);
+      zeroOut[0] = 1.0;
+      return { pmf: zeroOut, hi: 0 };
+    }
+
+    var trans_cache = plan.trans_cache;
+    var init_children = plan.init_children;
+    var c_mod_0 = plan.c_mod_0;
+    var zeroVec = new Float64Array(cap + 1);
+    zeroVec[0] = 1.0;
+    var pmf_retry = { 0: { arr: zeroVec, hi: 0 } };
+
+    for (var msk = 1; msk < (1 << n_unmet); msk++) {
+      var tc = trans_cache[msk];
+      var c_mod_i = tc.c_mod_i;
+      var p_stay_m = tc.p_stay;
+      var ch_list = tc.children_list;
+      var sum_child_p = 0.0;
+      for (var ci = 0; ci < ch_list.length; ci++) sum_child_p += ch_list[ci][1];
+      var child_pmf = new Float64Array(cap + 1);
+      var child_hi = -1;
+      if (sum_child_p > 0.0) {
+        for (var cj = 0; cj < ch_list.length; cj++) {
+          var n_mask = ch_list[cj][0];
+          var tp = ch_list[cj][1];
+          var w_c = tp / sum_child_p;
+          var srcEntry = pmf_retry[n_mask];
+          if (srcEntry.hi < 0) continue;
+          var end_m = srcEntry.hi > cap ? cap : srcEntry.hi;
+          if (end_m > child_hi) child_hi = end_m;
+          var src = srcEntry.arr;
+          for (var m = 0; m <= end_m; m++) {
+            var v = src[m];
+            if (v > 0.0) child_pmf[m] += w_c * v;
+          }
+        }
+      }
+
+      var arr = new Float64Array(cap + 1);
+      if (child_hi < 0 || c_mod_i > cap) {
+        pmf_retry[msk] = { arr: arr, hi: -1 };
+        continue;
+      }
+
+      var p_adv_eff = Math.max(1e-6, 1.0 - p_stay_m);
+      var main_end = Math.min(cap, child_hi + c_mod_i);
+      var hi = -1;
+      for (var am = c_mod_i; am <= main_end; am++) {
+        var val = p_adv_eff * child_pmf[am - c_mod_i] + p_stay_m * arr[am - c_mod_i];
+        arr[am] = val;
+        if (val > 1e-15) hi = am;
+      }
+      if (p_stay_m > 0.0 && main_end < cap) {
+        var zero_run = 0;
+        for (var tm = main_end + 1; tm <= cap; tm++) {
+          var tval = p_stay_m * arr[tm - c_mod_i];
+          if (tval <= 1e-15) {
+            zero_run += 1;
+            if (zero_run >= c_mod_i) break;
+          } else {
+            zero_run = 0;
+            arr[tm] = tval;
+            hi = tm;
+          }
+        }
+      }
+      pmf_retry[msk] = { arr: arr, hi: hi };
+    }
+
+    var s2_pmf = new Float64Array(cap + 1);
+    var s2_hi = -1;
+    if (c_mod_0 <= cap) {
+      for (var ic = 0; ic < init_children.length; ic++) {
+        var nm_i = init_children[ic][0];
+        var tp_i = init_children[ic][1];
+        var srcEntryI = pmf_retry[nm_i];
+        if (srcEntryI.hi < 0) continue;
+        var endI = Math.min(cap, srcEntryI.hi + c_mod_0);
+        var src_i = srcEntryI.arr;
+        for (var sm = c_mod_0; sm <= endI; sm++) {
+          var sv = src_i[sm - c_mod_0];
+          if (sv > 0.0) {
+            s2_pmf[sm] += tp_i * sv;
+            if (sm > s2_hi) s2_hi = sm;
+          }
+        }
+      }
+    }
+    return { pmf: s2_pmf, hi: s2_hi };
+  }
+
+  /** Stage-2 Markov prototype methods attached onto SingleGearDPSolver.prototype. */
+  var stage2Methods = {
+    _average_retry_prob_for_tier: function (min_t) {
+      if (min_t <= 1) return 1.0;
+      if (min_t > 15) return _AVG_RETRY_PROB[15];
+      return _AVG_RETRY_PROB[min_t | 0];
+    },
+
+    _solve_stage2_from_unmet_specs: function (unmet_specs, base_locks, compute_pmf, max_cost, return_plan) {
+      if (compute_pmf === undefined) compute_pmf = true;
+      if (max_cost === undefined) max_cost = null;
+
+      var self = this;
+      var n_unmet = unmet_specs.length;
+      if (n_unmet === 0) {
+        var cap0 = (max_cost !== null && max_cost !== undefined) ? parseInt(max_cost, 10) : 0;
+        var zeroPmf = [];
+        if (compute_pmf) {
+          zeroPmf = new Float64Array(cap0 + 1);
+          zeroPmf[0] = 1.0;
+        }
+        var out0 = {
+          n_unmet: 0,
+          expected_rolls: 0.0,
+          expected_modules_rolls: 0.0,
+          extra_keys_rolls: 0.0,
+          next_hit_rolls: 0.0,
+          next_hit_modules: 0.0,
+          next_hit_p50_modules: 0,
+          next_hit_p90_modules: 0,
+          next_hit_p95_modules: 0,
+          pmf: zeroPmf
+        };
+        if (return_plan) out0._pmf_plan = { n_unmet: 0 };
+        return out0;
+      }
+
+      var bLocks = Math.min(2, Math.max(0, parseInt(base_locks, 10) || 0));
+      var _extra_lock_key_cost = function (num_l) {
+        if (self.lock_mode === 'module' || num_l <= bLocks) return 0.0;
+        var cost = 0.0;
+        for (var lk_pos = bLocks + 1; lk_pos <= Math.min(2, num_l); lk_pos++) {
+          cost += CUSTOM_LOCK_KEY_COST[lk_pos];
+        }
+        return cost;
+      };
+
+      var v_retry_rolls = { 0: 0.0 };
+      var v_retry_mods = { 0: 0.0 };
+      var v_retry_extra_keys = { 0: 0.0 };
+      var trans_cache = {};
+
+      for (var mask = 1; mask < (1 << n_unmet); mask++) {
+        var bits = [];
+        for (var i = 0; i < n_unmet; i++) {
+          if (mask & (1 << i)) bits.push(i);
+        }
+        var cur_locks = Math.min(2, bLocks + (n_unmet - bits.length));
+        var c_mod = REROLL_MODULE_COST[cur_locks] || 1;
+        var c_extra_key = _extra_lock_key_cost(cur_locks);
+
+        var p_stay = 0.0;
+        var sum_child_r = 0.0;
+        var sum_child_m = 0.0;
+        var sum_child_k = 0.0;
+        var children_list = [];
+
+        var k_len = bits.length;
+        for (var h_mask = 0; h_mask < (1 << k_len); h_mask++) {
+          var trans_p = 1.0;
+          var next_mask = mask;
+          for (var bi = 0; bi < k_len; bi++) {
+            var p_s = unmet_specs[bits[bi]][1];
+            if (h_mask & (1 << bi)) {
+              trans_p *= p_s;
+              next_mask &= ~(1 << bits[bi]);
+            } else {
+              trans_p *= (1.0 - p_s);
+            }
+          }
+          if (next_mask === mask) {
+            p_stay = trans_p;
+          } else {
+            children_list.push([next_mask, trans_p]);
+            sum_child_r += trans_p * v_retry_rolls[next_mask];
+            sum_child_m += trans_p * v_retry_mods[next_mask];
+            sum_child_k += trans_p * v_retry_extra_keys[next_mask];
+          }
+        }
+
+        var denom = Math.max(1e-6, 1.0 - p_stay);
+        v_retry_rolls[mask] = (1.0 + sum_child_r) / denom;
+        v_retry_mods[mask] = (c_mod + sum_child_m) / denom;
+        v_retry_extra_keys[mask] = (c_extra_key + sum_child_k) / denom;
+        trans_cache[mask] = { c_mod_i: c_mod, p_stay: p_stay, denom: denom, children_list: children_list };
+      }
+
+      var full_mask = (1 << n_unmet) - 1;
+      var c_mod_0 = REROLL_MODULE_COST[bLocks] || 1;
+      var c_extra_key_0 = _extra_lock_key_cost(bLocks);
+
+      var exp_r = 1.0;
+      var exp_m = c_mod_0;
+      var exp_extra_k = c_extra_key_0;
+      var init_children = [];
+
+      for (var hm = 0; hm < (1 << n_unmet); hm++) {
+        var tp0 = 1.0;
+        var nm0 = full_mask;
+        for (var bi0 = 0; bi0 < n_unmet; bi0++) {
+          var p_init = unmet_specs[bi0][0];
+          if (hm & (1 << bi0)) {
+            tp0 *= p_init;
+            nm0 &= ~(1 << bi0);
+          } else {
+            tp0 *= (1.0 - p_init);
+          }
+        }
+        if (tp0 > 0.0) init_children.push([nm0, tp0]);
+        if (nm0 > 0) {
+          exp_r += tp0 * v_retry_rolls[nm0];
+          exp_m += tp0 * v_retry_mods[nm0];
+          exp_extra_k += tp0 * v_retry_extra_keys[nm0];
+        }
+      }
+
+      var prod_miss_0 = 1.0;
+      var prod_miss_r = 1.0;
+      for (var si = 0; si < unmet_specs.length; si++) {
+        prod_miss_0 *= (1.0 - unmet_specs[si][0]);
+        prod_miss_r *= (1.0 - unmet_specs[si][1]);
+      }
+      var p0_any = Math.max(1e-6, Math.min(1.0, 1.0 - prod_miss_0));
+      var pr_any = Math.max(1e-6, Math.min(1.0, 1.0 - prod_miss_r));
+      var next_hit_rolls = 1.0 + (1.0 - p0_any) / pr_any;
+      var next_hit_mods = next_hit_rolls * c_mod_0;
+      var next_hit_p50_mods = geometric_quantile_rolls(p0_any, pr_any, 0.50) * c_mod_0;
+      var next_hit_p90_mods = geometric_quantile_rolls(p0_any, pr_any, 0.90) * c_mod_0;
+      var next_hit_p95_mods = geometric_quantile_rolls(p0_any, pr_any, 0.95) * c_mod_0;
+
+      var plan = {
+        n_unmet: n_unmet,
+        c_mod_0: c_mod_0,
+        trans_cache: trans_cache,
+        init_children: init_children
+      };
+      var s2_pmf = [];
+      if (compute_pmf) {
+        var cap = (max_cost !== null && max_cost !== undefined)
+          ? parseInt(max_cost, 10)
+          : Math.min(3000, Math.max(240, Math.ceil(3.6 * exp_m + 80)));
+        s2_pmf = _solve_stage2_plan_pmf(plan, cap).pmf;
+      }
+
+      var out = {
+        n_unmet: n_unmet,
+        expected_rolls: exp_r,
+        expected_modules_rolls: exp_m,
+        extra_keys_rolls: exp_extra_k,
+        next_hit_rolls: next_hit_rolls,
+        next_hit_modules: next_hit_mods,
+        next_hit_p50_modules: next_hit_p50_mods,
+        next_hit_p90_modules: next_hit_p90_mods,
+        next_hit_p95_modules: next_hit_p95_mods,
+        pmf: s2_pmf
+      };
+      if (return_plan) out._pmf_plan = plan;
+      return out;
+    },
+
+    _compute_stage2_markov: function (gear, fixed_locks, compute_pmf, max_cost) {
+      if (compute_pmf === undefined) compute_pmf = true;
+      if (max_cost === undefined) max_cost = null;
+
+      var self = this;
+      var fixedSet = fixed_locks instanceof Set ? fixed_locks : new Set(fixed_locks || []);
+      var unmet_specs = [];
+
+      gear.lines.forEach(function (line, idx) {
+        if (fixedSet.has(idx)) return;
+        var attr = line.attribute;
+        if (!attr) return;
+        var min_t;
+        if (attr in self.target_attrs) min_t = self.target_attrs[attr];
+        else if (self.secondary_needed > 0 && self.secondary_pool.includes(attr)) min_t = self.secondary_min_tier;
+        else return;
+
+        if (line.tier < min_t) {
+          var cond_init = get_conditional_tier_probs(line.tier);
+          var sumInit = 0.0;
+          for (var j = min_t - 1; j < cond_init.length; j++) sumInit += cond_init[j];
+          var p_init = Math.max(0.01, Math.min(1.0, sumInit));
+          var p_retry = self._average_retry_prob_for_tier(min_t);
+          unmet_specs.push([p_init, p_retry]);
+        }
+      });
+
+      var base_locks = Math.min(2, fixedSet.size);
+      return this._solve_stage2_from_unmet_specs(unmet_specs, base_locks, compute_pmf, max_cost);
+    },
+
+    _prepare_stage2_mixture: function (gear, lock_indices) {
+      var lockSet = lock_indices instanceof Set ? lock_indices : new Set(lock_indices || []);
+      var locked_attrs = new Set();
+      lockSet.forEach(function (i) {
+        if (gear.lines[i] && gear.lines[i].attribute) locked_attrs.add(gear.lines[i].attribute);
+      });
+      var needed_primary = this.target_keys.filter(function (k) { return !locked_attrs.has(k); });
+
+      var fixed_met_locks = 0;
+      var fixed_perm_met = 0;
+      var locked_sec_count = 0;
+      var certain_unmet_specs = [];
+      var uncertain_items = [];
+
+      var self = this;
+      lockSet.forEach(function (i) {
+        var line = gear.lines[i];
+        var attr = line ? line.attribute : null;
+        if (!attr) return;
+        var is_perm = line.lock_type === 'module';
+        if (attr in self.target_attrs) {
+          var min_t = self.target_attrs[attr];
+          var needs_lk = is_perm || !self.floor_safe_attrs.has(attr) || line.tier >= 12;
+          if (line.tier >= min_t) {
+            if (needs_lk) {
+              fixed_met_locks += 1;
+              if (is_perm) fixed_perm_met += 1;
+            }
+          } else {
+            var cond_init = get_conditional_tier_probs(line.tier);
+            var sumC = 0.0;
+            for (var cj = min_t - 1; cj < cond_init.length; cj++) sumC += cond_init[cj];
+            var p_init = Math.max(0.01, Math.min(1.0, sumC));
+            certain_unmet_specs.push([p_init, self._average_retry_prob_for_tier(min_t)]);
+          }
+        } else if (self.secondary_needed > 0 && self.secondary_pool.includes(attr)) {
+          locked_sec_count += 1;
+          var sec_t = self.secondary_min_tier;
+          var needs_lk_s = is_perm || sec_t > 1 || line.tier >= 12;
+          if (line.tier >= sec_t) {
+            if (needs_lk_s) {
+              fixed_met_locks += 1;
+              if (is_perm) fixed_perm_met += 1;
+            }
+          } else {
+            var cond_init_s = get_conditional_tier_probs(line.tier);
+            var sumS = 0.0;
+            for (var sj = sec_t - 1; sj < cond_init_s.length; sj++) sumS += cond_init_s[sj];
+            var p_init_s = Math.max(0.01, Math.min(1.0, sumS));
+            certain_unmet_specs.push([p_init_s, self._average_retry_prob_for_tier(sec_t)]);
+          }
+        }
+      });
+
+      for (var pi = 0; pi < needed_primary.length; pi++) {
+        var attrP = needed_primary[pi];
+        var min_t_p = this.target_attrs[attrP];
+        var needs_lk_p = !this.floor_safe_attrs.has(attrP) || min_t_p >= 12;
+        if (min_t_p <= 1) {
+          if (needs_lk_p) fixed_met_locks += 1;
+        } else {
+          var surv = min_t_p <= 15 ? _TIER_SURVIVAL_PROB[min_t_p] : 0.0;
+          var fail_prob = Math.max(0.0, Math.min(1.0, 1.0 - surv));
+          var p_retry_p = this._average_retry_prob_for_tier(min_t_p);
+          uncertain_items.push([fail_prob, p_retry_p, p_retry_p, needs_lk_p]);
+        }
+      }
+
+      var rem_sec = Math.max(0, this.secondary_needed - locked_sec_count);
+      for (var s = 0; s < rem_sec; s++) {
+        var sec_t_u = this.secondary_min_tier;
+        if (sec_t_u > 1) {
+          var surv_s = sec_t_u <= 15 ? _TIER_SURVIVAL_PROB[sec_t_u] : 0.0;
+          var fail_prob_s = Math.max(0.0, Math.min(1.0, 1.0 - surv_s));
+          var p_retry_u = this._average_retry_prob_for_tier(sec_t_u);
+          uncertain_items.push([fail_prob_s, p_retry_u, p_retry_u, true]);
+        }
+      }
+
+      if (uncertain_items.length > 3) uncertain_items = uncertain_items.slice(0, 3);
+      var n_unc = uncertain_items.length;
+      var grouped = new Map();
+
+      for (var u_mask = 0; u_mask < (1 << n_unc); u_mask++) {
+        var prob_u = 1.0;
+        var unmet_specs_u = certain_unmet_specs.slice();
+        var met_locks_u = fixed_met_locks;
+        for (var bi = 0; bi < n_unc; bi++) {
+          var item = uncertain_items[bi];
+          var fp = item[0], p_i = item[1], p_r = item[2], needs_lk_u = item[3];
+          if (u_mask & (1 << bi)) {
+            prob_u *= fp;
+            unmet_specs_u.push([p_i, p_r]);
+          } else {
+            prob_u *= (1.0 - fp);
+            if (needs_lk_u) met_locks_u += 1;
+          }
+        }
+        if (prob_u <= 1e-12) continue;
+
+        var base_locks_u = Math.min(2, met_locks_u);
+        var sorted_specs = unmet_specs_u.slice().sort(function (a, b) {
+          return (a[0] - b[0]) || (a[1] - b[1]);
+        });
+        var gkey = base_locks_u + '|' + sorted_specs.map(function (sp) { return sp[0] + ',' + sp[1]; }).join(';');
+        var prev = grouped.get(gkey);
+        if (prev) prev.prob += prob_u;
+        else grouped.set(gkey, { base_locks: base_locks_u, specs: sorted_specs, prob: prob_u });
+      }
+
+      var exp_s2_rolls = 0.0;
+      var exp_s2_mods = 0.0;
+      var exp_s2_keys = 0.0;
+      var plan_weights = [];
+
+      grouped.forEach(function (grp) {
+        var res_u = self._solve_stage2_from_unmet_specs(grp.specs, grp.base_locks, false, null, true);
+        var prob_g = grp.prob;
+        exp_s2_rolls += prob_g * res_u.expected_rolls;
+        exp_s2_mods += prob_g * res_u.expected_modules_rolls;
+
+        var keys_u = 0.0;
+        if (self.lock_mode !== 'module' && res_u.expected_rolls > 0.0) {
+          var base_k_cost = 0.0;
+          for (var pos = fixed_perm_met + 1; pos <= grp.base_locks; pos++) {
+            base_k_cost += CUSTOM_LOCK_KEY_COST[pos] || 0;
+          }
+          if (self.lock_mode === 'key' || res_u.expected_rolls <= 3.0) {
+            keys_u = base_k_cost * res_u.expected_rolls + res_u.extra_keys_rolls;
+          } else {
+            keys_u = res_u.extra_keys_rolls;
+          }
+        }
+        exp_s2_keys += prob_g * keys_u;
+        plan_weights.push({ prob: prob_g, plan: res_u._pmf_plan });
+      });
+
+      return {
+        expected_rolls: exp_s2_rolls,
+        expected_modules: exp_s2_mods,
+        expected_keys: exp_s2_keys,
+        plan_weights: plan_weights
+      };
+    },
+
+    _eval_stage2_mixture_pmf: function (s2_meta, max_cost) {
+      var cap = Math.max(0, parseInt(max_cost || 0, 10) || 0);
+      var mix_pmf = new Float64Array(cap + 1);
+      var pws = s2_meta.plan_weights;
+      for (var i = 0; i < pws.length; i++) {
+        var prob_g = pws[i].prob;
+        var out_g = _solve_stage2_plan_pmf(pws[i].plan, cap);
+        if (out_g.hi < 0) continue;
+        var end_m = out_g.hi > cap ? cap : out_g.hi;
+        var pmf_g = out_g.pmf;
+        for (var m = 0; m <= end_m; m++) {
+          var v = pmf_g[m];
+          if (v > 0.0) mix_pmf[m] += prob_g * v;
+        }
+      }
+      return mix_pmf;
+    },
+
+    _compute_post_stage1_stage2_mixture: function (gear, lock_indices, compute_pmf, max_cost) {
+      if (compute_pmf === undefined) compute_pmf = false;
+      if (max_cost === undefined) max_cost = null;
+
+      var meta = this._prepare_stage2_mixture(gear, lock_indices);
+      var mix_pmf = [];
+      if (compute_pmf) {
+        var cap = (max_cost !== null && max_cost !== undefined) ? parseInt(max_cost, 10) : 0;
+        mix_pmf = this._eval_stage2_mixture_pmf(meta, cap);
+      }
+
+      return {
+        expected_rolls: meta.expected_rolls,
+        expected_modules: meta.expected_modules,
+        expected_keys: meta.expected_keys,
+        pmf: mix_pmf
+      };
+    }
+  };
+
+  if (ns.ev_locks && ns.ev_locks.SingleGearDPSolver) {
+    Object.assign(ns.ev_locks.SingleGearDPSolver.prototype, stage2Methods);
+  }
+
+  var stage2Markov = { methods: stage2Methods };
+  ns.stage2_markov = stage2Markov;
+
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = stage2Markov;
+  }
+})(typeof window !== 'undefined' ? window : globalThis);

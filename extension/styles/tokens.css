@@ -1,0 +1,125 @@
+/* ==========================================================================
+   NIKKE Overload Optimizer - Design Tokens, Base Reset & Scrollbar
+   Linear Studio Aesthetic: Deep Obsidian, Subtle 1px Hairlines, Violet Primary
+   Official NIKKE Tiering: T15 = Black BG + Blue Text, T12-14 = Blue Text Only
+   ========================================================================== */
+
+:root {
+  /* Scheme A: Linear Studio Obsidian Canvas & Surfaces */
+  --bg-body: #090a0d;
+  --bg-card: #111318;
+  --bg-input: #171a21;
+  --border-color: #232730;
+
+  /* Linear Studio Typography Hierarchy */
+  --text-primary: #f3f4f6;
+  --text-sub: #c8cdd8;
+  --text-muted: #8a909e;
+
+  /* Linear Studio Signature Accents & Semantic Tones */
+  --accent-primary: #5e6ad2;
+  --accent-primary-hover: #6875e5;
+  --accent-cyan: #38bdf8;
+  --accent-gold: #f59e0b;
+  --accent-green: #8ec0a4;
+  --accent-red: #f43f5e;
+
+  /* NIKKE Official In-Game Tier Styling:
+     T15: 黑底蓝字 (Pure Black Background + Bright Blue Text)
+     T12-T14: 仅蓝字 (Card/Input Background + Blue Text Only) */
+  --tier-15-bg: #000000;
+  --tier-15-text: #38bdf8;
+  --tier-15-border: rgba(56, 189, 248, 0.6);
+  --tier-blue: #38bdf8;
+
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+
+  --font-sans: "Noto Sans SC", "Noto Sans", "PingFang SC", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-mono: "Noto Sans Mono", "JetBrains Mono", "Fira Code", "Cascadia Code", "Roboto Mono", "Consolas", "Liberation Mono", Courier, monospace;
+}
+
+.ui-svg {
+  width: 14px;
+  height: 14px;
+  display: inline-block;
+  vertical-align: -0.14em;
+  flex-shrink: 0;
+}
+
+.ui-svg-sm {
+  width: 13px;
+  height: 13px;
+  display: inline-block;
+  vertical-align: -0.14em;
+  flex-shrink: 0;
+}
+
+.ui-svg-xs {
+  width: 11px;
+  height: 11px;
+  display: inline-block;
+  vertical-align: -0.14em;
+  flex-shrink: 0;
+}
+
+.rec-dot-inline {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent-cyan);
+  display: inline-block;
+  flex-shrink: 0;
+}
+
+.rec-lock-item,
+.rec-lock-ico {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.rec-lock-ico.mod { color: #38bdf8; }
+.rec-lock-ico.key { color: #e2a93b; }
+
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+html, body {
+  font-family: var(--font-sans);
+  font-feature-settings: "tnum" 1, "zero" 1;
+  font-variant-numeric: tabular-nums;
+  background-color: var(--bg-body);
+  color: var(--text-primary);
+  font-size: 13px;
+  line-height: 1.4;
+  overflow-x: hidden;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+select, input, button {
+  font-family: inherit;
+  font-feature-settings: "tnum" 1;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Scrollbar */
+::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+::-webkit-scrollbar-track {
+  background: var(--bg-body);
+}
+::-webkit-scrollbar-thumb {
+  background: var(--border-color);
+  border-radius: 3px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--text-muted);
+}

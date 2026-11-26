@@ -1,0 +1,15 @@
+﻿__pycache__/
+*.py[cod]
+build/
+dist/
+archives/
+backup_*/
+_backup_*/
+userdata/
+*.pem
+*.crx
+extension.zip
+*.exe
+*.log
+*.tmp
+

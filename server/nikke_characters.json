@@ -1,0 +1,887 @@
+{
+  "90": {
+    "name": "艾瑪 (Emma)",
+    "name_code": 5005,
+    "type": "mg"
+  },
+  "170": {
+    "name": "普麗瓦蒂 (Privaty)",
+    "name_code": 5007,
+    "type": "rifle"
+  },
+  "22": {
+    "name": "西格娜 (Signal)",
+    "name_code": 5015,
+    "type": "smg"
+  },
+  "30": {
+    "name": "波莉 (Poli)",
+    "name_code": 5016,
+    "type": "shotgun"
+  },
+  "32": {
+    "name": "米蘭達 (Miranda)",
+    "name_code": 5017,
+    "type": "smg"
+  },
+  "70": {
+    "name": "布麗德 (Brid)",
+    "name_code": 5018,
+    "type": "rifle"
+  },
+  "71": {
+    "name": "索林 (Soline)",
+    "name_code": 5019,
+    "type": "smg"
+  },
+  "72": {
+    "name": "迪塞爾 (Diesel)",
+    "name_code": 5020,
+    "type": "mg"
+  },
+  "91": {
+    "name": "貝斯蒂 (Vesti)",
+    "name_code": 5022,
+    "type": "rl"
+  },
+  "92": {
+    "name": "銀華 (Eunhwa)",
+    "name_code": 5023,
+    "type": "sniper"
+  },
+  "180": {
+    "name": "吉蘿婷 (Guillotine)",
+    "name_code": 5031,
+    "type": "mg"
+  },
+  "181": {
+    "name": "梅登 (Maiden)",
+    "name_code": 5032,
+    "type": "shotgun"
+  },
+  "40": {
+    "name": "D (D)",
+    "name_code": 1007,
+    "type": "smg"
+  },
+  "352": {
+    "name": "海倫 (Helm)",
+    "name_code": 5066,
+    "type": "sniper"
+  },
+  "14": {
+    "name": "尼恩：藍色海洋 (Neon: Blue Ocean)",
+    "name_code": 5071,
+    "type": "mg"
+  },
+  "350": {
+    "name": "馬斯特 (Mast)",
+    "name_code": 5079,
+    "type": "smg"
+  },
+  "353": {
+    "name": "海倫：海藍寶石 (Helm: Aquamarine)",
+    "name_code": 5098,
+    "type": "rifle"
+  },
+  "321": {
+    "name": "瑪律恰那 (Marciana)",
+    "name_code": 5048,
+    "type": "shotgun"
+  },
+  "33": {
+    "name": "基里 (Quiry)",
+    "name_code": 5082,
+    "type": "rl"
+  },
+  "313": {
+    "name": "普麗瓦蒂：不友善的女僕 (Privaty: Unkind Maid)",
+    "name_code": 5106,
+    "type": "shotgun"
+  },
+  "43": {
+    "name": "D：殺手妻子 (D: Killer Wife)",
+    "name_code": 5110,
+    "type": "sniper"
+  },
+  "390": {
+    "name": "茨瓦伊 (Zwei)",
+    "name_code": 5088,
+    "type": "shotgun"
+  },
+  "580": {
+    "name": "潘托姆 (Phantom)",
+    "name_code": 5122,
+    "type": "rifle"
+  },
+  "183": {
+    "name": "梅登：冰玫瑰 (Maiden: Ice Rose)",
+    "name_code": 5127,
+    "type": "rl"
+  },
+  "182": {
+    "name": "吉蘿婷：寒冬殺手 (Guillotine: Winter Slayer)",
+    "name_code": 5128,
+    "type": "rifle"
+  },
+  "16": {
+    "name": "拉毗：小紅帽 (Rapi: Red Hood)",
+    "name_code": 5129,
+    "type": "mg"
+  },
+  "354": {
+    "name": "馬斯特：浪漫的女僕 (Mast: Romantic Maid)",
+    "name_code": 5130,
+    "type": "mg"
+  },
+  "355": {
+    "name": "安克：天真的女僕 (Anchor: Innocent Maid)",
+    "name_code": 5131,
+    "type": "rl"
+  },
+  "581": {
+    "name": "阿爾卡娜 (Arcana)",
+    "name_code": 5140,
+    "type": "rl"
+  },
+  "41": {
+    "name": "K (K)",
+    "name_code": 5141,
+    "type": "smg"
+  },
+  "532": {
+    "name": "索拉 (Sora)",
+    "name_code": 5144,
+    "type": "rl"
+  },
+  "93": {
+    "name": "艾瑪：戰術升級 (Emma: Tactical Upgrade)",
+    "name_code": 5147,
+    "type": "mg"
+  },
+  "94": {
+    "name": "貝斯蒂：戰術升級 (Vesti: Tactical Upgrade)",
+    "name_code": 5148,
+    "type": "rl"
+  },
+  "95": {
+    "name": "銀華：戰術升級 (Eunhwa: Tactical Upgrade)",
+    "name_code": 5149,
+    "type": "sniper"
+  },
+  "23": {
+    "name": "德爾塔：怪盜忍者 (Delta: Ninja Thief)",
+    "name_code": 5154,
+    "type": "mg"
+  },
+  "74": {
+    "name": "索林：霜雪車票 (Soline: Frost Ticket)",
+    "name_code": 5158,
+    "type": "shotgun"
+  },
+  "75": {
+    "name": "迪塞爾：冬日甜心 (Diesel: Winter Sweets)",
+    "name_code": 5159,
+    "type": "rl"
+  },
+  "73": {
+    "name": "布麗德：靜默軌道 (Brid: Silent Track)",
+    "name_code": 5160,
+    "type": "shotgun"
+  },
+  "102": {
+    "name": "麥斯威爾 (Maxwell)",
+    "name_code": 5001,
+    "type": "sniper"
+  },
+  "160": {
+    "name": "尤妮 (Yuni)",
+    "name_code": 5006,
+    "type": "rl"
+  },
+  "82": {
+    "name": "麗塔 (Liter)",
+    "name_code": 5011,
+    "type": "smg"
+  },
+  "150": {
+    "name": "尤莉亞 (Julia)",
+    "name_code": 5014,
+    "type": "rifle"
+  },
+  "80": {
+    "name": "桑迪 (Centi)",
+    "name_code": 5021,
+    "type": "rl"
+  },
+  "101": {
+    "name": "德雷克 (Drake)",
+    "name_code": 5024,
+    "type": "shotgun"
+  },
+  "110": {
+    "name": "克拉烏 (Crow)",
+    "name_code": 5025,
+    "type": "smg"
+  },
+  "131": {
+    "name": "佩珀 (Pepper)",
+    "name_code": 5027,
+    "type": "shotgun"
+  },
+  "172": {
+    "name": "艾德米 (Admi)",
+    "name_code": 5030,
+    "type": "sniper"
+  },
+  "111": {
+    "name": "豺狼 (Jackal)",
+    "name_code": 1020,
+    "type": "rl"
+  },
+  "100": {
+    "name": "拉普拉斯 (Laplace)",
+    "name_code": 1010,
+    "type": "rl"
+  },
+  "400": {
+    "name": "吉爾提 (Guilty)",
+    "name_code": 5055,
+    "type": "shotgun"
+  },
+  "401": {
+    "name": "森 (Sin)",
+    "name_code": 5059,
+    "type": "rifle"
+  },
+  "402": {
+    "name": "坎西 (Quency)",
+    "name_code": 5078,
+    "type": "smg"
+  },
+  "121": {
+    "name": "安妮：奇蹟仙女 (Anne: Miracle Fairy)",
+    "name_code": 5085,
+    "type": "rl"
+  },
+  "241": {
+    "name": "艾菲涅爾 (Epinel)",
+    "name_code": 5038,
+    "type": "smg"
+  },
+  "450": {
+    "name": "娜嘉 (Naga)",
+    "name_code": 5099,
+    "type": "shotgun"
+  },
+  "451": {
+    "name": "蒂亞 (Tia)",
+    "name_code": 5100,
+    "type": "rl"
+  },
+  "192": {
+    "name": "托比 (Tove)",
+    "name_code": 5081,
+    "type": "rifle"
+  },
+  "500": {
+    "name": "伊萊格 (Elegg)",
+    "name_code": 5107,
+    "type": "mg"
+  },
+  "361": {
+    "name": "吉洛 (Kilo)",
+    "name_code": 5053,
+    "type": "mg"
+  },
+  "501": {
+    "name": "特羅尼 (Trony)",
+    "name_code": 5112,
+    "type": "sniper"
+  },
+  "391": {
+    "name": "愛因 (Ein)",
+    "name_code": 5077,
+    "type": "sniper"
+  },
+  "403": {
+    "name": "坎西：逃生女王 (Quency: Escape Queen)",
+    "name_code": 5121,
+    "type": "smg"
+  },
+  "411": {
+    "name": "芙羅拉 (Flora)",
+    "name_code": 5126,
+    "type": "mg"
+  },
+  "290": {
+    "name": "瑪娜 (Mana)",
+    "name_code": 1019,
+    "type": "rifle"
+  },
+  "412": {
+    "name": "特蕾娜 (Trina)",
+    "name_code": 5134,
+    "type": "rl"
+  },
+  "162": {
+    "name": "米哈拉：羈絆鎖鏈 (Mihara: Bonding Chain)",
+    "name_code": 5138,
+    "type": "mg"
+  },
+  "590": {
+    "name": "莫莉 (Mori)",
+    "name_code": 5139,
+    "type": "rifle"
+  },
+  "502": {
+    "name": "伊萊格：BOOM與驚嚇 (Elegg: Boom and Shock)",
+    "name_code": 5146,
+    "type": "mg"
+  },
+  "140": {
+    "name": "舒格 (Sugar)",
+    "name_code": 5002,
+    "type": "shotgun"
+  },
+  "210": {
+    "name": "艾可希雅 (Exia)",
+    "name_code": 5003,
+    "type": "sniper"
+  },
+  "191": {
+    "name": "愛麗絲 (Alice)",
+    "name_code": 5004,
+    "type": "sniper"
+  },
+  "270": {
+    "name": "布蘭兒 (Blanc)",
+    "name_code": 5008,
+    "type": "rifle"
+  },
+  "271": {
+    "name": "諾亞爾 (Noir)",
+    "name_code": 5009,
+    "type": "shotgun"
+  },
+  "142": {
+    "name": "普琳瑪 (Frima)",
+    "name_code": 5010,
+    "type": "sniper"
+  },
+  "130": {
+    "name": "梅里 (Mary)",
+    "name_code": 5026,
+    "type": "shotgun"
+  },
+  "141": {
+    "name": "米爾克 (Milk)",
+    "name_code": 5028,
+    "type": "sniper"
+  },
+  "171": {
+    "name": "尤爾夏 (Yulha)",
+    "name_code": 5029,
+    "type": "sniper"
+  },
+  "190": {
+    "name": "魯德米拉 (Ludmilla)",
+    "name_code": 5033,
+    "type": "smg"
+  },
+  "200": {
+    "name": "露菲 (Rupee)",
+    "name_code": 5034,
+    "type": "rifle"
+  },
+  "201": {
+    "name": "楊 (Yan)",
+    "name_code": 5035,
+    "type": "rl"
+  },
+  "202": {
+    "name": "朵拉 (Dolla)",
+    "name_code": 5036,
+    "type": "sniper"
+  },
+  "212": {
+    "name": "諾薇兒 (Novel)",
+    "name_code": 5037,
+    "type": "smg"
+  },
+  "242": {
+    "name": "富克旺 (Folkwang)",
+    "name_code": 5039,
+    "type": "rifle"
+  },
+  "282": {
+    "name": "櫻花 (Sakura)",
+    "name_code": 1012,
+    "type": "sniper"
+  },
+  "112": {
+    "name": "毒蛇 (Viper)",
+    "name_code": 1022,
+    "type": "shotgun"
+  },
+  "311": {
+    "name": "可可 (Cocoa)",
+    "name_code": 5050,
+    "type": "sniper"
+  },
+  "312": {
+    "name": "索達 (Soda)",
+    "name_code": 5051,
+    "type": "mg"
+  },
+  "381": {
+    "name": "餅乾 (Biscuit)",
+    "name_code": 5054,
+    "type": "rl"
+  },
+  "392": {
+    "name": "萊伊 (Rei)",
+    "name_code": 5069,
+    "type": "smg"
+  },
+  "432": {
+    "name": "阿莉亞 (Aria)",
+    "name_code": 5070,
+    "type": "mg"
+  },
+  "430": {
+    "name": "諾伊斯 (Noise)",
+    "name_code": 5074,
+    "type": "rl"
+  },
+  "431": {
+    "name": "沃綸姆 (Volume)",
+    "name_code": 5075,
+    "type": "smg"
+  },
+  "203": {
+    "name": "露菲：冬日購物狂 (Rupee: Winter Shopper)",
+    "name_code": 5087,
+    "type": "rifle"
+  },
+  "280": {
+    "name": "羅珊娜 (Rosanna)",
+    "name_code": 5045,
+    "type": "mg"
+  },
+  "132": {
+    "name": "梅里：海灣女神 (Mary: Bay Goddess)",
+    "name_code": 5064,
+    "type": "sniper"
+  },
+  "380": {
+    "name": "尼羅 (Nero)",
+    "name_code": 5068,
+    "type": "smg"
+  },
+  "15": {
+    "name": "阿妮斯：閃耀夏日 (Anis: Sparkling Summer)",
+    "name_code": 5097,
+    "type": "shotgun"
+  },
+  "194": {
+    "name": "魯德米拉：冬日之主 (Ludmilla: Winter Owner)",
+    "name_code": 5103,
+    "type": "mg"
+  },
+  "62": {
+    "name": "米卡：雪地夥伴 (Mica: Snow Buddy)",
+    "name_code": 5104,
+    "type": "smg"
+  },
+  "382": {
+    "name": "萊昂納 (Leona)",
+    "name_code": 5092,
+    "type": "shotgun"
+  },
+  "281": {
+    "name": "牡丹 (Moran)",
+    "name_code": 1021,
+    "type": "rifle"
+  },
+  "310": {
+    "name": "愛德 (Ade)",
+    "name_code": 5046,
+    "type": "rifle"
+  },
+  "550": {
+    "name": "貝伊 (Bay)",
+    "name_code": 5111,
+    "type": "rl"
+  },
+  "314": {
+    "name": "索達：閃亮兔女郎 (Soda: Twinkling Bunny)",
+    "name_code": 5113,
+    "type": "shotgun"
+  },
+  "195": {
+    "name": "愛麗絲：仙境兔女郎 (Alice: Wonderland Bunny)",
+    "name_code": 5114,
+    "type": "smg"
+  },
+  "551": {
+    "name": "克雷伊 (Clay)",
+    "name_code": 5115,
+    "type": "smg"
+  },
+  "283": {
+    "name": "羅珊娜：高雅海洋 (Rosanna: Chic Ocean)",
+    "name_code": 5116,
+    "type": "rifle"
+  },
+  "284": {
+    "name": "櫻花：夏日綻放 (Sakura: Bloom in Summer)",
+    "name_code": 5117,
+    "type": "rifle"
+  },
+  "272": {
+    "name": "露姬 (Rouge)",
+    "name_code": 5049,
+    "type": "sniper"
+  },
+  "240": {
+    "name": "魯瑪妮 (Rumani)",
+    "name_code": 3004,
+    "type": "rl"
+  },
+  "520": {
+    "name": "布蕾德 (Bready)",
+    "name_code": 5135,
+    "type": "sniper"
+  },
+  "521": {
+    "name": "克勞斯特 (Crust)",
+    "name_code": 5136,
+    "type": "rl"
+  },
+  "143": {
+    "name": "米爾克：花漾兔女郎 (Milk: Blooming Bunny)",
+    "name_code": 5150,
+    "type": "sniper"
+  },
+  "315": {
+    "name": "愛德：特務兔女郎 (Ade: Agent Bunny)",
+    "name_code": 5151,
+    "type": "sniper"
+  },
+  "220": {
+    "name": "白雪公主 (Snow White)",
+    "name_code": 5012,
+    "type": "rifle"
+  },
+  "231": {
+    "name": "伊莎貝爾 (Isabel)",
+    "name_code": 5013,
+    "type": "shotgun"
+  },
+  "221": {
+    "name": "長髮公主 (Rapunzel)",
+    "name_code": 5040,
+    "type": "rl"
+  },
+  "222": {
+    "name": "紅蓮 (Scarlet)",
+    "name_code": 5041,
+    "type": "rifle"
+  },
+  "230": {
+    "name": "哈蘭 (Harran)",
+    "name_code": 5042,
+    "type": "sniper"
+  },
+  "232": {
+    "name": "諾雅 (Noah)",
+    "name_code": 5043,
+    "type": "rl"
+  },
+  "260": {
+    "name": "神罰 (Modernia)",
+    "name_code": 5044,
+    "type": "mg"
+  },
+  "261": {
+    "name": "尼希利斯塔 (Nihilister)",
+    "name_code": 5056,
+    "type": "sniper"
+  },
+  "233": {
+    "name": "桃樂絲 (Dorothy)",
+    "name_code": 5061,
+    "type": "rifle"
+  },
+  "470": {
+    "name": "小紅帽 (Red Hood)",
+    "name_code": 5101,
+    "type": "sniper"
+  },
+  "224": {
+    "name": "白雪公主：純真年代 (Snow White: Innocent Days)",
+    "name_code": 5102,
+    "type": "rifle"
+  },
+  "225": {
+    "name": "紅蓮：暗影 (Scarlet: Black Shadow)",
+    "name_code": 5105,
+    "type": "rl"
+  },
+  "330": {
+    "name": "皇冠 (Crown)",
+    "name_code": 5065,
+    "type": "mg"
+  },
+  "226": {
+    "name": "長髮公主：純潔恩典 (Rapunzel: Pure Grace)",
+    "name_code": 5123,
+    "type": "sniper"
+  },
+  "511": {
+    "name": "灰姑娘 (Cinderella)",
+    "name_code": 5124,
+    "type": "rl"
+  },
+  "514": {
+    "name": "格拉維 (Grave)",
+    "name_code": 5125,
+    "type": "rifle"
+  },
+  "513": {
+    "name": "小美人魚 (Little Mermaid)",
+    "name_code": 5137,
+    "type": "smg"
+  },
+  "234": {
+    "name": "桃樂絲：機緣巧遇 (Dorothy: Serendipity)",
+    "name_code": 5145,
+    "type": "shotgun"
+  },
+  "223": {
+    "name": "娜由塔 (Nayuta)",
+    "name_code": 5155,
+    "type": "smg"
+  },
+  "262": {
+    "name": "莉貝雷利奧 (Liberalio)",
+    "name_code": 5156,
+    "type": "sniper"
+  },
+  "331": {
+    "name": "鐘鳴 (Chime)",
+    "name_code": 5157,
+    "type": "smg"
+  },
+  "800": {
+    "name": "真紀真 (Makima)",
+    "name_code": 5089,
+    "type": "smg"
+  },
+  "801": {
+    "name": "帕瓦 (Power)",
+    "name_code": 5090,
+    "type": "rl"
+  },
+  "810": {
+    "name": "2B (2B)",
+    "name_code": 5094,
+    "type": "rifle"
+  },
+  "811": {
+    "name": "A2 (A2)",
+    "name_code": 5095,
+    "type": "rl"
+  },
+  "820": {
+    "name": "雷姆 (Rem)",
+    "name_code": 5108,
+    "type": "mg"
+  },
+  "821": {
+    "name": "愛蜜莉雅 (Emilia)",
+    "name_code": 5109,
+    "type": "rl"
+  },
+  "830": {
+    "name": "明日香 (Asuka)",
+    "name_code": 5118,
+    "type": "rifle"
+  },
+  "831": {
+    "name": "零 (Rei)",
+    "name_code": 5119,
+    "type": "mg"
+  },
+  "832": {
+    "name": "真理 (Mari)",
+    "name_code": 5120,
+    "type": "sniper"
+  },
+  "835": {
+    "name": "明日香：WILLE (Asuka: WILLE)",
+    "name_code": 5133,
+    "type": "mg"
+  },
+  "834": {
+    "name": "零（暫稱） (Rei (Tentative Name))",
+    "name_code": 5132,
+    "type": "rifle"
+  },
+  "850": {
+    "name": "伊芙 (EVE)",
+    "name_code": 5142,
+    "type": "rifle"
+  },
+  "851": {
+    "name": "蕾雯 (Raven)",
+    "name_code": 5143,
+    "type": "rl"
+  },
+  "840": {
+    "name": "艾達 (Ada)",
+    "name_code": 5152,
+    "type": "rl"
+  },
+  "841": {
+    "name": "吉兒 (Jill)",
+    "name_code": 5153,
+    "type": "rifle"
+  },
+  "10": {
+    "name": "拉毗 (Rapi)",
+    "name_code": 3001,
+    "type": "rifle"
+  },
+  "11": {
+    "name": "尼恩 (Neon)",
+    "name_code": 3002,
+    "type": "shotgun"
+  },
+  "20": {
+    "name": "德爾塔 (Delta)",
+    "name_code": 3003,
+    "type": "sniper"
+  },
+  "351": {
+    "name": "安克 (Anchor)",
+    "name_code": 5063,
+    "type": "rl"
+  },
+  "161": {
+    "name": "米哈拉 (Mihara)",
+    "name_code": 3006,
+    "type": "rifle"
+  },
+  "120": {
+    "name": "N102 (N102)",
+    "name_code": 3009,
+    "type": "rl"
+  },
+  "291": {
+    "name": "艾瑟兒 (Ether)",
+    "name_code": 3010,
+    "type": "shotgun"
+  },
+  "12": {
+    "name": "阿妮斯 (Anis)",
+    "name_code": 3005,
+    "type": "rl"
+  },
+  "60": {
+    "name": "貝洛塔 (Belorta)",
+    "name_code": 3007,
+    "type": "rl"
+  },
+  "61": {
+    "name": "米卡 (Mica)",
+    "name_code": 3008,
+    "type": "rl"
+  },
+  "193": {
+    "name": "尼夫 (Neve)",
+    "name_code": 3011,
+    "type": "shotgun"
+  },
+  "802": {
+    "name": "姬野 (Himeno)",
+    "name_code": 3012,
+    "type": "sniper"
+  },
+  "812": {
+    "name": "帕斯卡 (Pascal)",
+    "name_code": 5096,
+    "type": "rl"
+  },
+  "822": {
+    "name": "拉姆 (Ram)",
+    "name_code": 3013,
+    "type": "sniper"
+  },
+  "833": {
+    "name": "美里 (Misato)",
+    "name_code": 3014,
+    "type": "smg"
+  },
+  "836": {
+    "name": "櫻 (Sakura)",
+    "name_code": 3015,
+    "type": "smg"
+  },
+  "852": {
+    "name": "百合 (Lily)",
+    "name_code": 3016,
+    "type": "smg"
+  },
+  "842": {
+    "name": "克蕾兒 (Claire)",
+    "name_code": 3017,
+    "type": "rl"
+  },
+  "300": {
+    "name": "士兵E.G. (Soldier EG)",
+    "name_code": 1013,
+    "type": "rifle"
+  },
+  "301": {
+    "name": "士兵F.A. (Soldier FA)",
+    "name_code": 1014,
+    "type": "shotgun"
+  },
+  "306": {
+    "name": "士兵O.W. (Soldier OW)",
+    "name_code": 1025,
+    "type": "smg"
+  },
+  "302": {
+    "name": "產品08 (Product 08)",
+    "name_code": 1015,
+    "type": "sniper"
+  },
+  "303": {
+    "name": "產品12 (Product 12)",
+    "name_code": 1016,
+    "type": "mg"
+  },
+  "307": {
+    "name": "產品23 (Product 23)",
+    "name_code": 1024,
+    "type": "shotgun"
+  },
+  "304": {
+    "name": "iDoll花 (iDoll Flower)",
+    "name_code": 1017,
+    "type": "rl"
+  },
+  "305": {
+    "name": "iDoll海 (iDoll Ocean)",
+    "name_code": 1018,
+    "type": "smg"
+  },
+  "308": {
+    "name": "iDoll太陽 (iDoll Sun)",
+    "name_code": 1023,
+    "type": "rifle"
+  }
+}
