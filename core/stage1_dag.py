@@ -256,18 +256,6 @@ class Stage1DAGMixin:
         for i in initial_locks:
             init_lock_mask |= 1 << i
 
-        if init_pri_mask == 0 and init_sec_left == 0:
-            return {
-                "expected_rolls": 0.0,
-                "first_step_hit_prob": 1.0,
-                "first_lock_hold_rolls": 0.0,
-                "roll_modules_total": 0.0,
-                "roll_keys_extra": 0.0,
-                "init_key": (init_lock_mask << 5),
-                "state_graph": {},
-                "is_empty": True,
-            }
-
         prob_blue_black = sum(TIER_WEIGHTS[11:])
         sec_set = set(self.secondary_pool)
         pri_set = set(missing_pri_list)
@@ -293,18 +281,42 @@ class Stage1DAGMixin:
                 else:
                     pool_j12 += 1
 
+        if init_pri_mask == 0 and init_sec_left == 0:
+            return {
+                "expected_rolls": 0.0,
+                "first_step_hit_prob": 1.0,
+                "first_lock_hold_rolls": 0.0,
+                "roll_modules_total": 0.0,
+                "roll_keys_extra": 0.0,
+                "init_key": (init_lock_mask << 9),
+                "state_graph": {},
+                "is_empty": True,
+            }
+
+        if _POPCNT3[init_lock_mask] + len(missing_pri_list) + init_sec_left > 3 or init_sec_left > (pool_s10 + pool_s12):
+            return {
+                "expected_rolls": 1e6,
+                "first_step_hit_prob": 1e-6,
+                "first_lock_hold_rolls": 1e6,
+                "roll_modules_total": 1e6,
+                "roll_keys_extra": 0.0,
+                "init_key": (init_lock_mask << 9),
+                "state_graph": {},
+                "is_empty": True,
+            }
+
         init_lock_count = min(2, _POPCNT3[init_lock_mask])
         memo: Dict[int, Dict[str, float]] = {}
         state_graph: Dict[int, Tuple[Tuple[Tuple[int, float], ...], float, int]] = {}
 
-        def solve_state(lock_mask: int, pri_mask: int, sec_left: int) -> Dict[str, float]:
+        def solve_state(lock_mask: int, pri_mask: int, sec_left: int, used_s10: int, used_s12: int) -> Dict[str, float]:
             if pri_mask == 0 and sec_left == 0:
                 return {"rolls": 0.0, "roll_mods": 0.0, "roll_keys": 0.0, "hit_prob": 1.0, "hold_rolls": 0.0}
-            key = (lock_mask << 5) | (pri_mask << 2) | sec_left
+            key = (lock_mask << 9) | (pri_mask << 6) | (sec_left << 4) | (used_s10 << 2) | used_s12
             if key in memo:
                 return memo[key]
 
-            if len(memo) >= 64:
+            if len(memo) >= 128:
                 unlocked = [s for s in range(3) if not (lock_mask & (1 << s))]
                 locked_excl = {missing_pri_list[b] for b in range(len(missing_pri_list)) if not (pri_mask & (1 << b))}
                 need_set = {missing_pri_list[b] for b in range(len(missing_pri_list)) if (pri_mask & (1 << b))}
@@ -318,7 +330,9 @@ class Stage1DAGMixin:
             if lock_mask == 7:
                 return {"rolls": 0.0, "roll_mods": 0.0, "roll_keys": 0.0, "hit_prob": 1.0, "hold_rolls": 0.0}
 
-            avail_total_w = pool_nonpri_w
+            rem_s10 = max(0, pool_s10 - used_s10)
+            rem_s12 = max(0, pool_s12 - used_s12)
+            avail_total_w = pool_nonpri_w - 10 * used_s10 - 12 * used_s12
             for b, w in pri_items:
                 if pri_mask & (1 << b):
                     avail_total_w += w
@@ -326,9 +340,9 @@ class Stage1DAGMixin:
                 return {"rolls": 0.0, "roll_mods": 0.0, "roll_keys": 0.0, "hit_prob": 1.0, "hold_rolls": 0.0}
 
             if sec_left > 0:
-                s10, s12, j10, j12 = pool_s10, pool_s12, pool_j10, pool_j12
+                s10, s12, j10, j12 = rem_s10, rem_s12, pool_j10, pool_j12
             else:
-                s10, s12, j10, j12 = 0, 0, pool_s10 + pool_j10, pool_s12 + pool_j12
+                s10, s12, j10, j12 = 0, 0, rem_s10 + pool_j10, rem_s12 + pool_j12
 
             transitions: Dict[int, float] = {}
 
@@ -349,20 +363,22 @@ class Stage1DAGMixin:
                 cj12: int,
                 cur_prob: float,
                 cur_lock_mask: int,
+                cur_us10: int,
+                cur_us12: int,
             ) -> None:
                 if cur_prob <= 1e-12:
                     return
                 if idx_slot == n_active:
                     if rem_pri_mask == 0 and rem_sec == 0:
-                        _add_trans(cur_lock_mask << 5, cur_prob)
+                        _add_trans(cur_lock_mask << 9, cur_prob)
                         return
                     final_l = _EVICT_3_MASK[lock_mask] if cur_lock_mask == 7 else cur_lock_mask
-                    _add_trans((final_l << 5) | (rem_pri_mask << 2) | rem_sec, cur_prob)
+                    _add_trans((final_l << 9) | (rem_pri_mask << 6) | (rem_sec << 4) | (cur_us10 << 2) | cur_us12, cur_prob)
                     return
 
                 slot_id = active_slots[idx_slot]
                 if cur_total_w <= 0:
-                    enum_draws(idx_slot + 1, active_slots, n_active, cur_total_w, rem_pri_mask, rem_sec, cs10, cs12, cj10, cj12, cur_prob, cur_lock_mask)
+                    enum_draws(idx_slot + 1, active_slots, n_active, cur_total_w, rem_pri_mask, rem_sec, cs10, cs12, cj10, cj12, cur_prob, cur_lock_mask, cur_us10, cur_us12)
                     return
 
                 nxt_idx = idx_slot + 1
@@ -373,34 +389,36 @@ class Stage1DAGMixin:
                     p_draw = w / cur_total_w
                     next_pri_m = rem_pri_mask & ~(1 << b_idx)
                     if slot_id > 0:
-                        enum_draws(nxt_idx, active_slots, n_active, cur_total_w - w, next_pri_m, rem_sec, cs10, cs12, cj10, cj12, cur_prob * p_draw, next_lk_set)
+                        enum_draws(nxt_idx, active_slots, n_active, cur_total_w - w, next_pri_m, rem_sec, cs10, cs12, cj10, cj12, cur_prob * p_draw, next_lk_set, cur_us10, cur_us12)
                     elif next_pri_m == 0 and rem_sec == 0:
-                        enum_draws(nxt_idx, active_slots, n_active, cur_total_w - w, 0, 0, cs10, cs12, cj10, cj12, cur_prob * p_draw, next_lk_set)
+                        enum_draws(nxt_idx, active_slots, n_active, cur_total_w - w, 0, 0, cs10, cs12, cj10, cj12, cur_prob * p_draw, next_lk_set, cur_us10, cur_us12)
                     else:
-                        enum_draws(nxt_idx, active_slots, n_active, cur_total_w - w, next_pri_m, rem_sec, cs10, cs12, cj10, cj12, cur_prob * p_draw * prob_blue_black, next_lk_set)
-                        enum_draws(nxt_idx, active_slots, n_active, cur_total_w - w, rem_pri_mask, rem_sec, cs10, cs12, cj10, cj12, cur_prob * p_draw * (1.0 - prob_blue_black), cur_lock_mask)
+                        enum_draws(nxt_idx, active_slots, n_active, cur_total_w - w, next_pri_m, rem_sec, cs10, cs12, cj10, cj12, cur_prob * p_draw * prob_blue_black, next_lk_set, cur_us10, cur_us12)
+                        enum_draws(nxt_idx, active_slots, n_active, cur_total_w - w, rem_pri_mask, rem_sec, cs10, cs12, cj10, cj12, cur_prob * p_draw * (1.0 - prob_blue_black), cur_lock_mask, cur_us10, cur_us12)
 
                 if rem_sec > 0:
                     can_keep_sec = (slot_id == 2) or (slot_id == 1 and rem_pri_mask == 0)
                     keep_hit = can_keep_sec or (rem_pri_mask == 0 and rem_sec - 1 == 0)
                     nxt_sec = (rem_sec - 1) if keep_hit else rem_sec
                     nxt_lk_s = next_lk_set if keep_hit else cur_lock_mask
+                    nxt_us10 = (cur_us10 + 1) if keep_hit else cur_us10
+                    nxt_us12 = (cur_us12 + 1) if keep_hit else cur_us12
                     if cs10 > 0:
-                        enum_draws(nxt_idx, active_slots, n_active, cur_total_w - 10, rem_pri_mask, nxt_sec, cs10 - 1, cs12, cj10, cj12, cur_prob * ((10 * cs10) / cur_total_w), nxt_lk_s)
+                        enum_draws(nxt_idx, active_slots, n_active, cur_total_w - 10, rem_pri_mask, nxt_sec, cs10 - 1, cs12, cj10, cj12, cur_prob * ((10 * cs10) / cur_total_w), nxt_lk_s, nxt_us10, cur_us12)
                     if cs12 > 0:
-                        enum_draws(nxt_idx, active_slots, n_active, cur_total_w - 12, rem_pri_mask, nxt_sec, cs10, cs12 - 1, cj10, cj12, cur_prob * ((12 * cs12) / cur_total_w), nxt_lk_s)
+                        enum_draws(nxt_idx, active_slots, n_active, cur_total_w - 12, rem_pri_mask, nxt_sec, cs10, cs12 - 1, cj10, cj12, cur_prob * ((12 * cs12) / cur_total_w), nxt_lk_s, cur_us10, nxt_us12)
 
                 if cj10 > 0:
-                    enum_draws(nxt_idx, active_slots, n_active, cur_total_w - 10, rem_pri_mask, rem_sec, cs10, cs12, cj10 - 1, cj12, cur_prob * ((10 * cj10) / cur_total_w), cur_lock_mask)
+                    enum_draws(nxt_idx, active_slots, n_active, cur_total_w - 10, rem_pri_mask, rem_sec, cs10, cs12, cj10 - 1, cj12, cur_prob * ((10 * cj10) / cur_total_w), cur_lock_mask, cur_us10, cur_us12)
                 if cj12 > 0:
-                    enum_draws(nxt_idx, active_slots, n_active, cur_total_w - 12, rem_pri_mask, rem_sec, cs10, cs12, cj10, cj12 - 1, cur_prob * ((12 * cj12) / cur_total_w), cur_lock_mask)
+                    enum_draws(nxt_idx, active_slots, n_active, cur_total_w - 12, rem_pri_mask, rem_sec, cs10, cs12, cj10, cj12 - 1, cur_prob * ((12 * cj12) / cur_total_w), cur_lock_mask, cur_us10, cur_us12)
 
             for active, cfg_p in _SLOT_CONFIGS[lock_mask]:
                 n_act = len(active)
                 if n_act == 0:
                     _add_trans(key, cfg_p)
                 else:
-                    enum_draws(0, active, n_act, avail_total_w, pri_mask, sec_left, s10, s12, j10, j12, cfg_p, lock_mask)
+                    enum_draws(0, active, n_act, avail_total_w, pri_mask, sec_left, s10, s12, j10, j12, cfg_p, lock_mask, used_s10, used_s12)
 
             p_stay = transitions.get(key, 0.0)
             p_advance = max(1e-6, 1.0 - p_stay)
@@ -423,7 +441,7 @@ class Stage1DAGMixin:
                 sum_ns += tr_prob
                 non_stay_raw.append((next_key, tr_prob))
                 cond_prob = tr_prob / p_advance
-                child = solve_state(next_key >> 5, (next_key >> 2) & 7, next_key & 3)
+                child = solve_state(next_key >> 9, (next_key >> 6) & 7, (next_key >> 4) & 3, (next_key >> 2) & 3, next_key & 3)
                 total_rolls += cond_prob * child["rolls"]
                 total_mods += cond_prob * child["roll_mods"]
                 total_keys += cond_prob * child["roll_keys"]
@@ -434,14 +452,14 @@ class Stage1DAGMixin:
             memo[key] = res
             return res
 
-        dp_res = solve_state(init_lock_mask, init_pri_mask, init_sec_left)
+        dp_res = solve_state(init_lock_mask, init_pri_mask, init_sec_left, 0, 0)
         return {
             "expected_rolls": dp_res["rolls"],
             "first_step_hit_prob": dp_res["hit_prob"],
             "first_lock_hold_rolls": dp_res["hold_rolls"],
             "roll_modules_total": dp_res["roll_mods"],
             "roll_keys_extra": dp_res["roll_keys"],
-            "init_key": (init_lock_mask << 5) | (init_pri_mask << 2) | init_sec_left,
+            "init_key": (init_lock_mask << 9) | (init_pri_mask << 6) | (init_sec_left << 4),
             "state_graph": state_graph,
             "is_empty": False,
         }
@@ -475,14 +493,14 @@ class Stage1DAGMixin:
         pmf_memo: Dict[int, Tuple[List[float], int, int, List[float], int, int]] = {}
 
         def _dag_dual(key: int) -> Tuple[List[float], int, int, List[float], int, int]:
-            if (key & 31) == 0:
+            if ((key >> 4) & 31) == 0:
                 return term_vec1, 0, 0, term_vec2, lo2, hi2
             cached = pmf_memo.get(key)
             if cached is not None:
                 return cached
             node = state_graph.get(key)
             if node is None:
-                lc = min(2, _POPCNT3[key >> 5])
+                lc = min(2, _POPCNT3[key >> 9])
                 c_fb = int(REROLL_MODULE_COST.get(lc, 1))
                 arr1, l1, h1 = _advance_recurrence_sparse(term_vec1, 0, 0, c_fb, p_fb_default, 1.0 - p_fb_default, cap)
                 arr2, l2, h2 = _advance_recurrence_sparse(term_vec2, lo2, hi2, c_fb, p_fb_default, 1.0 - p_fb_default, cap)

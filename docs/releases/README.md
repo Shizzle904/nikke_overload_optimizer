@@ -8,6 +8,7 @@
 
 | 版本 | 发布日期 | 核心主题 | 详细文档 |
 | :--- | :--- | :--- | :--- |
+| **v1.3.3** | 2026-11-27 | 副词条补充死锁、鸽巢永锁、跨件最小子集计费、Stage-1 副池无放回扣减等 7 项双端算法缺陷修复与 63 项全量回归 | [RELEASE_NOTES_v1.3.3.md](RELEASE_NOTES_v1.3.3.md) |
 | **v1.3.2** | 2026-11-24 | 两阶段智能降锁、滞回全局跨件改派（去幽灵总和）、BlablaLink 延时防漏读与 46 组全阶段双端回归矩阵 | [RELEASE_NOTES_v1.3.2.md](RELEASE_NOTES_v1.3.2.md) |
 | **v1.3.0** | 2026-11-24 | 单一数据源 (SSoT) 配置、Python/扩展双端模块化架构、`4.5x~4.9x` 算力与 DOM 性能优化及 8 项 Bug 修复 | [RELEASE_NOTES_v1.3.md](RELEASE_NOTES_v1.3.md) |
 | **v1.2.0** | 2026-11-24 | 离散 PMF 精确花费预测 (`P90`/`P95`)、单件概率分布曲线、高配速成预警与 Linear Obsidian UI | [RELEASE_NOTES_v1.2.md](RELEASE_NOTES_v1.2.md) |

@@ -326,12 +326,11 @@ class TargetAllocatorMixin:
                 need_sec_cnt = 0
                 if is_primary_satisfied and rem_sec_global > 0 and len(pri_targets_on_p) < 3:
                     room = 3 - len(pri_targets_on_p)
+                    max_sec_on_piece = min(room, len(self.secondary_attrs))
                     if present_sec_any > present_sec_met:
-                        need_sec_cnt = min(room, present_sec_any)
-                    elif sec_assigned_on_p:
-                        need_sec_cnt = min(room, max(1, present_sec_met))
+                        need_sec_cnt = min(max_sec_on_piece, present_sec_any)
                     else:
-                        need_sec_cnt = min(room, present_sec_met + 1)
+                        need_sec_cnt = min(max_sec_on_piece, max(len(sec_assigned_on_p), present_sec_met + 1))
                 elif (
                     not is_primary_satisfied and len(pri_targets_on_p) <= 2
                     and gear.lines[2].attribute and gear.lines[2].attribute in self.secondary_attrs
@@ -345,7 +344,7 @@ class TargetAllocatorMixin:
                     sec_min_v = TIER_VALUES.get(self.secondary_attrs[0], [0.0] * 15)[self.secondary_min_tier - 1]
                     matching_sec = [l for l in gear.lines if l.attribute in self.secondary_attrs and l.attribute not in self.target_counts]
                     best_sec = max(matching_sec, key=lambda x: x.tier, default=None)
-                    sec_status = "satisfied" if (best_sec and best_sec.tier >= self.secondary_min_tier) else ("upgrade" if best_sec else "missing")
+                    sec_status = "satisfied" if present_sec_met >= need_sec_cnt else ("upgrade" if present_sec_any >= need_sec_cnt else "missing")
                     target_details[p].append({
                         "attr": "secondary_pool", "attr_short": f"副({sec_names})", "attr_name": f"副词条池 ({sec_names})",
                         "min_tier": self.secondary_min_tier, "base_min_tier": self.secondary_min_tier,
@@ -446,13 +445,19 @@ class TargetAllocatorMixin:
             gear = self.gear_set[p]
             cand_pri = {a for a in piece_targets.get(p, {}) if a in self.target_counts}
             base_pri = {a for a in (baseline_targets.get(p, {}) if baseline_targets is not None else {}) if a in self.target_counts}
+            present_attrs_p = {l.attribute for l in gear.lines if l.attribute}
+            will_change_effects = not cand_pri.issubset(present_attrs_p)
             is_three_pri = len(cand_pri) >= 3
-            for line in gear.lines:
+            for slot_idx, line in enumerate(gear.lines):
                 attr = line.attribute
-                if not attr or attr not in self.target_counts or attr in cand_pri:
+                if not attr or attr not in self.target_counts:
                     continue
-                is_relocated = baseline_targets is not None and attr in base_pri
-                if is_relocated or is_three_pri:
+                if attr not in cand_pri:
+                    is_relocated = baseline_targets is not None and attr in base_pri
+                    if is_relocated or is_three_pri:
+                        proj_total_sums[attr] = round(max(0.0, proj_total_sums.get(attr, 0.0) - line.value), 2)
+                        changed = True
+                elif will_change_effects and slot_idx == 0 and line.lock_type != "module" and line.tier < 12:
                     proj_total_sums[attr] = round(max(0.0, proj_total_sums.get(attr, 0.0) - line.value), 2)
                     changed = True
 

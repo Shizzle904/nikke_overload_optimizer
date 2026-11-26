@@ -134,7 +134,7 @@
 
     var half_expected_keys = Math.max(60.0, expected_rolls * 15.0);
     if (inv_k < 60 || (expected_rolls > 0 && inv_k < half_expected_keys && inv_m >= 5)) {
-      var scarcity = 1.0 - Math.min(1.0, inv_k / 60.0);
+      var scarcity = 1.0 - Math.min(1.0, inv_k / half_expected_keys);
       rate = Math.max(18.0, DEFAULT_KEY_PER_MODULE_RATE - 12.0 * scarcity);
     } else if (inv_m < 15 && inv_k >= 200) {
       var mod_scarcity = 1.0 - Math.min(1.0, inv_m / 15.0);

@@ -7,7 +7,7 @@ import math
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from .allocator import TargetAllocatorMixin
-from .constants import ATTRIBUTE_NAMES_CN, ATTRIBUTE_PRIORITIES, ATTRIBUTE_SHORT_CN, PIECES, PIECE_NAMES_CN
+from .constants import ATTRIBUTE_NAMES_CN, ATTRIBUTE_PRIORITIES, ATTRIBUTE_SHORT_CN, PIECES, PIECE_NAMES_CN, TIER_VALUES
 from .mdp_solver import SingleGearDPSolver
 from .mechanics import GearState
 from .potential import PotentialAnalysisMixin
@@ -132,12 +132,12 @@ class OverloadOptimizer(PotentialAnalysisMixin, TargetAllocatorMixin):
         elif self.strategy_mode == "speed":
             score = analysis["roi"] * 100.0
             is_two_lock_fishing = plan["recommended_action"] == "change_effects" and len(plan["lock_indices"]) == 2 and 2 not in plan["lock_indices"]
-            if is_two_lock_fishing and pieces_with_sub2_satisfied:
+            if is_two_lock_fishing and any(op != piece for op in pieces_with_sub2_satisfied):
                 score -= 500.0
-            if 1 in plan["lock_indices"]:
-                score += 35.0
-            elif 2 in plan["lock_indices"]:
+            if 2 in plan["lock_indices"]:
                 score += 50.0
+            elif 1 in plan["lock_indices"]:
+                score += 35.0
             if 2 in plan["lock_indices"] and self.is_secondary_enabled and gear.lines[2].attribute in self.secondary_attrs:
                 score += 35.0
             if 1 in plan["lock_indices"] and gear.lines[1].attribute in self.secondary_attrs and 2 not in plan["lock_indices"] and needed_primary_on_p > 0:
@@ -161,7 +161,7 @@ class OverloadOptimizer(PotentialAnalysisMixin, TargetAllocatorMixin):
             if is_blank_piece:
                 score += 60.0
             is_two_lock_fishing = plan["recommended_action"] == "change_effects" and len(plan["lock_indices"]) == 2 and 2 not in plan["lock_indices"]
-            if is_two_lock_fishing and pieces_with_sub2_satisfied:
+            if is_two_lock_fishing and any(op != piece for op in pieces_with_sub2_satisfied):
                 score -= 600.0
 
         if washes_away_satisfied_attr:
@@ -255,6 +255,80 @@ class OverloadOptimizer(PotentialAnalysisMixin, TargetAllocatorMixin):
         p90 = max(p50, pmf_quantile(g_pmf, 0.90, shift=g_shift))
         return p50, p90
 
+    def _select_sufficient_unmet_subset(
+        self,
+        unmet_pieces: List[str],
+        proj_stats: Dict[str, Any],
+        eff_targets_map: Dict[str, Dict[str, int]],
+        sec_needed_map: Dict[str, int],
+        piece_actions: Dict[str, str],
+        piece_lock_maps: Dict[str, Dict[str, str]],
+        pieces_analysis: Dict[str, Any],
+    ) -> List[str]:
+        """Select minimum-cost subset of unmet pieces whose graduation suffices to satisfy global targets."""
+        if len(unmet_pieces) <= 1:
+            return list(unmet_pieces)
+
+        target_sums = proj_stats.get("target_sums", {})
+        best_rank = None
+        best_sub: Optional[List[str]] = None
+        n_u = len(unmet_pieces)
+
+        for mask in range(1, 1 << n_u):
+            sub = [unmet_pieces[i] for i in range(n_u) if (mask >> i) & 1]
+            sub_set = set(sub)
+            valid = True
+
+            for attr, t_sum in target_sums.items():
+                sim_sum = 0.0
+                for q in PIECES:
+                    gear_q = self.gear_set[q]
+                    curr_v = round(sum(l.value for l in gear_q.lines if l.attribute == attr), 2)
+                    if q not in sub_set:
+                        sim_sum += curr_v
+                    elif attr in eff_targets_map[q]:
+                        t_v = TIER_VALUES.get(attr, [0.0] * 15)[eff_targets_map[q][attr] - 1]
+                        sim_sum += max(curr_v, t_v) if piece_actions[q] == "reset_attributes" else t_v
+                    elif piece_actions[q] == "change_effects":
+                        sim_sum += round(
+                            sum(
+                                l.value for idx, l in enumerate(gear_q.lines)
+                                if l.attribute == attr and str(idx) in piece_lock_maps[q]
+                            ),
+                            2,
+                        )
+                    else:
+                        sim_sum += curr_v
+                if sim_sum < t_sum - 1e-4:
+                    valid = False
+                    break
+
+            if valid and self.is_secondary_enabled:
+                sim_sec = 0
+                for q in PIECES:
+                    gear_q = self.gear_set[q]
+                    present_met = self._count_piece_secondary(gear_q, self.secondary_min_tier)
+                    if q not in sub_set:
+                        sim_sec += present_met
+                    elif piece_actions[q] == "reset_attributes":
+                        sim_sec += max(present_met, sec_needed_map[q])
+                    else:
+                        sim_sec += sec_needed_map[q]
+                if sim_sec < self.secondary_capacity:
+                    valid = False
+
+            if not valid:
+                continue
+
+            sum_mods = sum(pieces_analysis[p]["plan"]["expected_modules"] for p in sub)
+            sum_keys = sum(pieces_analysis[p]["plan"]["expected_keys"] for p in sub)
+            rank_key = (round(sum_mods, 4), sum_keys, len(sub), tuple(PIECES.index(p) for p in sub))
+            if best_rank is None or rank_key < best_rank:
+                best_rank = rank_key
+                best_sub = sub
+
+        return best_sub if best_sub is not None else list(unmet_pieces)
+
     def _evaluate_allocation(
         self,
         piece_targets: Dict[str, Dict[str, int]],
@@ -275,8 +349,8 @@ class OverloadOptimizer(PotentialAnalysisMixin, TargetAllocatorMixin):
         piece_actions: Dict[str, str] = {}
         satisfied_pieces: Set[str] = set()
         pinned_pieces: Set[str] = set()
-        total_rem_mods, total_rem_keys = 0.0, 0
-        global_pmf_pairs: List[Any] = []
+        unmet_pieces: List[str] = []
+        raw_pmf_map: Dict[str, Tuple[Any, int]] = {}
 
         for p in PIECES:
             gear, targets_for_p, sec_needed_p = self.gear_set[p], eff_targets_map[p], sec_needed_map[p]
@@ -320,10 +394,9 @@ class OverloadOptimizer(PotentialAnalysisMixin, TargetAllocatorMixin):
                 roi = 0.0
 
             if needed_gain > 0 and plan["recommended_action"] != "none":
-                total_rem_mods += plan["expected_modules"]
-                total_rem_keys += plan["expected_keys"]
+                unmet_pieces.append(p)
                 if plan.get("_grad_pmf"):
-                    global_pmf_pairs.append((plan["_grad_pmf"], plan.get("_grad_shift", 0)))
+                    raw_pmf_map[p] = (plan["_grad_pmf"], plan.get("_grad_shift", 0))
 
             plan.pop("_grad_pmf", None)
             plan.pop("_grad_shift", None)
@@ -345,9 +418,11 @@ class OverloadOptimizer(PotentialAnalysisMixin, TargetAllocatorMixin):
             if p_action == "change_effects":
                 for idx, line in enumerate(gear.lines):
                     if line.lock_type == "module" and idx not in allow_unlock_p:
-                        if idx not in p_locks:
+                        if idx not in p_locks and len(p_locks) < 2:
                             p_locks.append(idx)
-                        p_lock_types[idx] = "module"
+                            p_lock_types[idx] = "module"
+                        elif idx in p_locks:
+                            p_lock_types[idx] = "module"
             p_locks.sort()
             piece_lock_maps[p] = {str(idx): p_lock_types.get(idx, "key") for idx in p_locks}
             kept_set = set(p_locks)
@@ -366,8 +441,17 @@ class OverloadOptimizer(PotentialAnalysisMixin, TargetAllocatorMixin):
                 "plan": plan, "roi": roi,
             }
 
+        active_subset = self._select_sufficient_unmet_subset(
+            unmet_pieces, proj_stats, eff_targets_map, sec_needed_map,
+            piece_actions, piece_lock_maps, pieces_analysis,
+        )
+        total_rem_mods = sum(pieces_analysis[p]["plan"]["expected_modules"] for p in active_subset)
+        total_rem_keys = sum(pieces_analysis[p]["plan"]["expected_keys"] for p in active_subset)
+        global_pmf_pairs = [raw_pmf_map[p] for p in active_subset if p in raw_pmf_map]
+
         return {
             "piece_targets": piece_targets,
+            "proj_stats": proj_stats,
             "target_details_map": target_details_map,
             "pieces_analysis": pieces_analysis,
             "piece_cost_budgets": piece_cost_budgets,
@@ -474,13 +558,14 @@ class OverloadOptimizer(PotentialAnalysisMixin, TargetAllocatorMixin):
         total_rem_keys = chosen_eval["total_rem_keys"]
         global_pmf_pairs = chosen_eval["global_pmf_pairs"]
 
+        chosen_proj_stats = chosen_eval.get("proj_stats", global_stats)
         pieces_with_sub2_satisfied = [p for p in PIECES if pieces_analysis[p]["currently_satisfied"] < min(2, len(pieces_analysis[p]["assigned_targets"]))]
         best_p, best_score = None, -9999.0
         for p in PIECES:
             analysis = pieces_analysis[p]
             if analysis["needed_gain"] == 0 or analysis["plan"]["recommended_action"] == "none" or (analysis["plan"]["recommended_action"] == "reset_attributes" and analysis["plan"]["expected_modules"] <= 0.0):
                 continue
-            score = self._score_piece_candidate(p, analysis, global_stats, pieces_with_sub2_satisfied)
+            score = self._score_piece_candidate(p, analysis, chosen_proj_stats, pieces_with_sub2_satisfied)
             if score > best_score:
                 best_score, best_p = score, p
 
@@ -498,13 +583,19 @@ class OverloadOptimizer(PotentialAnalysisMixin, TargetAllocatorMixin):
         if best_plan["recommended_action"] == "change_effects":
             for idx, line in enumerate(chosen_gear.lines):
                 if line.lock_type == "module" and idx not in best_allow_unlock:
-                    if idx not in recommended_locks:
+                    if idx not in recommended_locks and len(recommended_locks) < 2:
                         recommended_locks.append(idx)
-                    lock_types_raw[idx] = "module"
-                    lock_details_raw.setdefault(idx, {
-                        "lock_type": "module", "existing_perm": True, "lock_pos": len(recommended_locks),
-                        "perm_module_fee": 0, "key_per_roll": 0, "n_hold": 0.0, "reason": "已有永久锁 (0新增成本)",
-                    })
+                        lock_types_raw[idx] = "module"
+                        lock_details_raw.setdefault(idx, {
+                            "lock_type": "module", "existing_perm": True, "lock_pos": len(recommended_locks),
+                            "perm_module_fee": 0, "key_per_roll": 0, "n_hold": 0.0, "reason": "已有永久锁 (0新增成本)",
+                        })
+                    elif idx in recommended_locks:
+                        lock_types_raw[idx] = "module"
+                        lock_details_raw.setdefault(idx, {
+                            "lock_type": "module", "existing_perm": True, "lock_pos": len(recommended_locks),
+                            "perm_module_fee": 0, "key_per_roll": 0, "n_hold": 0.0, "reason": "已有永久锁 (0新增成本)",
+                        })
         recommended_locks.sort()
 
         recommended_unlocks = [
@@ -546,7 +637,11 @@ class OverloadOptimizer(PotentialAnalysisMixin, TargetAllocatorMixin):
         return {
             "status": "ready", "recommended_piece": best_p, "recommended_piece_name": PIECE_NAMES_CN[best_p],
             "action_type": best_plan["recommended_action"],
-            "action_name": "【变更效果】(Change Effects)" if best_plan["recommended_action"] == "change_effects" else "【重新设置数值】(Reset Attributes)",
+            "action_name": (
+                "【变更效果】(Change Effects)"
+                if best_plan["recommended_action"] == "change_effects"
+                else ("【重新设置数值】(Reset Attributes)" if best_plan["recommended_action"] == "reset_attributes" else "暂无可执行操作")
+            ),
             "locks": recommended_locks, "unlocks": recommended_unlocks,
             "recommended_lock_map": recommended_lock_map, "recommended_lock_details": recommended_lock_details,
             "piece_lock_maps": piece_lock_maps, "piece_actions": piece_actions,

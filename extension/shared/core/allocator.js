@@ -20,6 +20,14 @@
 
   /** Target-allocation prototype methods for OverloadOptimizer. */
   var allocatorMethods = {
+    _count_piece_secondary: function (gear, min_tier) {
+      if (min_tier === undefined) min_tier = 1;
+      var self = this;
+      return gear.lines.filter(function (l) {
+        return l && l.attribute && self.secondary_attrs.includes(l.attribute) && !(l.attribute in self.target_counts) && l.tier >= min_tier;
+      }).length;
+    },
+
     get_global_stats: function () {
       var counts = {};
       var sums = {};
@@ -537,9 +545,9 @@
           var pri_count = Object.keys(pri_targets_on_p).length;
           if (is_primary_satisfied && rem_sec_global > 0 && pri_count < 3) {
             var room = 3 - pri_count;
-            if (present_sec_any > present_sec_met) need_sec_cnt = Math.min(room, present_sec_any);
-            else if (sec_assigned_on_p.length > 0) need_sec_cnt = Math.min(room, Math.max(1, present_sec_met));
-            else need_sec_cnt = Math.min(room, present_sec_met + 1);
+            var max_sec_on_piece = Math.min(room, this.secondary_attrs.length);
+            if (present_sec_any > present_sec_met) need_sec_cnt = Math.min(max_sec_on_piece, present_sec_any);
+            else need_sec_cnt = Math.min(max_sec_on_piece, Math.max(sec_assigned_on_p.length, present_sec_met + 1));
           } else if (
             !is_primary_satisfied &&
             pri_count <= 2 &&
@@ -563,8 +571,8 @@
               ? matching_sec.reduce(function (best, cur) { return (cur.tier > best.tier ? cur : best); }, matching_sec[0])
               : null;
             var sec_status = 'missing';
-            if (best_sec && best_sec.tier >= this.secondary_min_tier) sec_status = 'satisfied';
-            else if (best_sec) sec_status = 'upgrade';
+            if (present_sec_met >= need_sec_cnt) sec_status = 'satisfied';
+            else if (present_sec_any >= need_sec_cnt) sec_status = 'upgrade';
 
             target_details[p].push({
               attr: 'secondary_pool',
@@ -714,16 +722,30 @@
         var candP = piece_targets[p] || {};
         var candPriSet = new Set(Object.keys(candP).filter(function (a) { return a in self.target_counts; }));
         var basePriSet = new Set(Object.keys(baseP).filter(function (a) { return a in self.target_counts; }));
+        var presentAttrsP = new Set();
+        gear.lines.forEach(function (l) {
+          if (l && l.attribute) presentAttrsP.add(l.attribute);
+        });
+        var will_change_effects = false;
+        candPriSet.forEach(function (a) {
+          if (!presentAttrsP.has(a)) will_change_effects = true;
+        });
         var is_three_pri = candPriSet.size >= 3;
 
         for (var li = 0; li < gear.lines.length; li++) {
           var line = gear.lines[li];
           var attr = line && line.attribute;
-          if (!attr || !(attr in this.target_counts) || candPriSet.has(attr)) continue;
-          var is_relocated = Boolean(baseline_targets) && basePriSet.has(attr);
-          if (is_relocated || is_three_pri) {
-            var nextVal = Math.max(0.0, (proj_total_sums[attr] || 0.0) - (line.value || 0.0));
-            proj_total_sums[attr] = Number(nextVal.toFixed(2));
+          if (!attr || !(attr in this.target_counts)) continue;
+          if (!candPriSet.has(attr)) {
+            var is_relocated = Boolean(baseline_targets) && basePriSet.has(attr);
+            if (is_relocated || is_three_pri) {
+              var nextVal = Math.max(0.0, (proj_total_sums[attr] || 0.0) - (line.value || 0.0));
+              proj_total_sums[attr] = Number(nextVal.toFixed(2));
+              changed = true;
+            }
+          } else if (will_change_effects && li === 0 && line.lock_type !== 'module' && line.tier < 12) {
+            var nextVal2 = Math.max(0.0, (proj_total_sums[attr] || 0.0) - (line.value || 0.0));
+            proj_total_sums[attr] = Number(nextVal2.toFixed(2));
             changed = true;
           }
         }

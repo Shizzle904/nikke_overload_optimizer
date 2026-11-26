@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "NIKKE 洗练优化助手 (SidePanel)",
-  "version": "1.3.2",
+  "version": "1.3.3",
   "description": "BlablaLink 专属 NIKKE 超载装备洗练推演与实时自动同步助手",
   "permissions": [
     "sidePanel",
