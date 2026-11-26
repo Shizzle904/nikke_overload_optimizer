@@ -346,19 +346,6 @@
       var init_lock_mask = 0;
       initLockSet.forEach(function (i) { init_lock_mask |= (1 << i); });
 
-      if (init_pri_mask === 0 && init_sec_left === 0) {
-        return {
-          expected_rolls: 0.0,
-          first_step_hit_prob: 1.0,
-          first_lock_hold_rolls: 0.0,
-          roll_modules_total: 0.0,
-          roll_keys_extra: 0.0,
-          init_key: (init_lock_mask << 5),
-          state_graph: new Map(),
-          is_empty: true
-        };
-      }
-
       var prob_blue_black = 0.0;
       for (var ti = 11; ti < TIER_WEIGHTS.length; ti++) prob_blue_black += TIER_WEIGHTS[ti];
 
@@ -388,18 +375,44 @@
         }
       }
 
+      if (init_pri_mask === 0 && init_sec_left === 0) {
+        return {
+          expected_rolls: 0.0,
+          first_step_hit_prob: 1.0,
+          first_lock_hold_rolls: 0.0,
+          roll_modules_total: 0.0,
+          roll_keys_extra: 0.0,
+          init_key: (init_lock_mask << 9),
+          state_graph: new Map(),
+          is_empty: true
+        };
+      }
+
+      if (_POPCNT3[init_lock_mask] + missing_pri_list.length + init_sec_left > 3 || init_sec_left > (pool_s10 + pool_s12)) {
+        return {
+          expected_rolls: 1e6,
+          first_step_hit_prob: 1e-6,
+          first_lock_hold_rolls: 1e6,
+          roll_modules_total: 1e6,
+          roll_keys_extra: 0.0,
+          init_key: (init_lock_mask << 9),
+          state_graph: new Map(),
+          is_empty: true
+        };
+      }
+
       var init_lock_count = Math.min(2, _POPCNT3[init_lock_mask]);
       var memo = new Map();
       var state_graph = new Map();
 
-      var solve_state = function (lock_mask, pri_mask, sec_left) {
+      var solve_state = function (lock_mask, pri_mask, sec_left, used_s10, used_s12) {
         if (pri_mask === 0 && sec_left === 0) {
           return { rolls: 0.0, roll_mods: 0.0, roll_keys: 0.0, hit_prob: 1.0, hold_rolls: 0.0 };
         }
-        var key = (lock_mask << 5) | (pri_mask << 2) | sec_left;
+        var key = (lock_mask << 9) | (pri_mask << 6) | (sec_left << 4) | (used_s10 << 2) | used_s12;
         if (memo.has(key)) return memo.get(key);
 
-        if (memo.size >= 64) {
+        if (memo.size >= 128) {
           var unlocked = [0, 1, 2].filter(function (s) { return !(lock_mask & (1 << s)); });
           var locked_excl = new Set();
           var need_set = new Set();
@@ -419,7 +432,9 @@
           return { rolls: 0.0, roll_mods: 0.0, roll_keys: 0.0, hit_prob: 1.0, hold_rolls: 0.0 };
         }
 
-        var avail_total_w = pool_nonpri_w;
+        var rem_s10 = Math.max(0, pool_s10 - used_s10);
+        var rem_s12 = Math.max(0, pool_s12 - used_s12);
+        var avail_total_w = pool_nonpri_w - 10 * used_s10 - 12 * used_s12;
         for (var pi = 0; pi < pri_items.length; pi++) {
           if (pri_mask & (1 << pri_items[pi].b)) avail_total_w += pri_items[pi].w;
         }
@@ -427,32 +442,32 @@
           return { rolls: 0.0, roll_mods: 0.0, roll_keys: 0.0, hit_prob: 1.0, hold_rolls: 0.0 };
         }
 
-        var s10 = sec_left > 0 ? pool_s10 : 0;
-        var s12 = sec_left > 0 ? pool_s12 : 0;
-        var j10 = sec_left > 0 ? pool_j10 : (pool_s10 + pool_j10);
-        var j12 = sec_left > 0 ? pool_j12 : (pool_s12 + pool_j12);
+        var s10 = sec_left > 0 ? rem_s10 : 0;
+        var s12 = sec_left > 0 ? rem_s12 : 0;
+        var j10 = sec_left > 0 ? pool_j10 : (rem_s10 + pool_j10);
+        var j12 = sec_left > 0 ? pool_j12 : (rem_s12 + pool_j12);
 
         var transitions = new Map();
         var _add_trans = function (t_key, pr) {
           if (pr > 0.0) transitions.set(t_key, (transitions.get(t_key) || 0.0) + pr);
         };
 
-        var enum_draws = function (idx_slot, active_slots, n_active, cur_total_w, rem_pri_mask, rem_sec, cs10, cs12, cj10, cj12, cur_prob, cur_lock_mask) {
+        var enum_draws = function (idx_slot, active_slots, n_active, cur_total_w, rem_pri_mask, rem_sec, cs10, cs12, cj10, cj12, cur_prob, cur_lock_mask, cur_us10, cur_us12) {
           if (cur_prob <= 1e-12) return;
           if (idx_slot === n_active) {
             if (rem_pri_mask === 0 && rem_sec === 0) {
-              _add_trans(cur_lock_mask << 5, cur_prob);
+              _add_trans(cur_lock_mask << 9, cur_prob);
               return;
             }
             var final_l = cur_lock_mask === 7 ? _EVICT_3_MASK[lock_mask] : cur_lock_mask;
-            _add_trans((final_l << 5) | (rem_pri_mask << 2) | rem_sec, cur_prob);
+            _add_trans((final_l << 9) | (rem_pri_mask << 6) | (rem_sec << 4) | (cur_us10 << 2) | cur_us12, cur_prob);
             return;
           }
 
           var slot_id = active_slots[idx_slot];
           var nxt_idx = idx_slot + 1;
           if (cur_total_w <= 0) {
-            enum_draws(nxt_idx, active_slots, n_active, cur_total_w, rem_pri_mask, rem_sec, cs10, cs12, cj10, cj12, cur_prob, cur_lock_mask);
+            enum_draws(nxt_idx, active_slots, n_active, cur_total_w, rem_pri_mask, rem_sec, cs10, cs12, cj10, cj12, cur_prob, cur_lock_mask, cur_us10, cur_us12);
             return;
           }
 
@@ -465,12 +480,12 @@
             var next_pri_m = rem_pri_mask & ~(1 << b_idx);
 
             if (slot_id > 0) {
-              enum_draws(nxt_idx, active_slots, n_active, cur_total_w - w, next_pri_m, rem_sec, cs10, cs12, cj10, cj12, cur_prob * p_draw, next_lk_set);
+              enum_draws(nxt_idx, active_slots, n_active, cur_total_w - w, next_pri_m, rem_sec, cs10, cs12, cj10, cj12, cur_prob * p_draw, next_lk_set, cur_us10, cur_us12);
             } else if (next_pri_m === 0 && rem_sec === 0) {
-              enum_draws(nxt_idx, active_slots, n_active, cur_total_w - w, 0, 0, cs10, cs12, cj10, cj12, cur_prob * p_draw, next_lk_set);
+              enum_draws(nxt_idx, active_slots, n_active, cur_total_w - w, 0, 0, cs10, cs12, cj10, cj12, cur_prob * p_draw, next_lk_set, cur_us10, cur_us12);
             } else {
-              enum_draws(nxt_idx, active_slots, n_active, cur_total_w - w, next_pri_m, rem_sec, cs10, cs12, cj10, cj12, cur_prob * p_draw * prob_blue_black, next_lk_set);
-              enum_draws(nxt_idx, active_slots, n_active, cur_total_w - w, rem_pri_mask, rem_sec, cs10, cs12, cj10, cj12, cur_prob * p_draw * (1.0 - prob_blue_black), cur_lock_mask);
+              enum_draws(nxt_idx, active_slots, n_active, cur_total_w - w, next_pri_m, rem_sec, cs10, cs12, cj10, cj12, cur_prob * p_draw * prob_blue_black, next_lk_set, cur_us10, cur_us12);
+              enum_draws(nxt_idx, active_slots, n_active, cur_total_w - w, rem_pri_mask, rem_sec, cs10, cs12, cj10, cj12, cur_prob * p_draw * (1.0 - prob_blue_black), cur_lock_mask, cur_us10, cur_us12);
             }
           }
 
@@ -479,19 +494,21 @@
             var keep_hit = can_keep_sec || (rem_pri_mask === 0 && rem_sec - 1 === 0);
             var nxt_sec = keep_hit ? (rem_sec - 1) : rem_sec;
             var nxt_lk_s = keep_hit ? next_lk_set : cur_lock_mask;
+            var nxt_us10 = keep_hit ? (cur_us10 + 1) : cur_us10;
+            var nxt_us12 = keep_hit ? (cur_us12 + 1) : cur_us12;
             if (cs10 > 0) {
-              enum_draws(nxt_idx, active_slots, n_active, cur_total_w - 10, rem_pri_mask, nxt_sec, cs10 - 1, cs12, cj10, cj12, cur_prob * ((10 * cs10) / cur_total_w), nxt_lk_s);
+              enum_draws(nxt_idx, active_slots, n_active, cur_total_w - 10, rem_pri_mask, nxt_sec, cs10 - 1, cs12, cj10, cj12, cur_prob * ((10 * cs10) / cur_total_w), nxt_lk_s, nxt_us10, cur_us12);
             }
             if (cs12 > 0) {
-              enum_draws(nxt_idx, active_slots, n_active, cur_total_w - 12, rem_pri_mask, nxt_sec, cs10, cs12 - 1, cj10, cj12, cur_prob * ((12 * cs12) / cur_total_w), nxt_lk_s);
+              enum_draws(nxt_idx, active_slots, n_active, cur_total_w - 12, rem_pri_mask, nxt_sec, cs10, cs12 - 1, cj10, cj12, cur_prob * ((12 * cs12) / cur_total_w), nxt_lk_s, cur_us10, nxt_us12);
             }
           }
 
           if (cj10 > 0) {
-            enum_draws(nxt_idx, active_slots, n_active, cur_total_w - 10, rem_pri_mask, rem_sec, cs10, cs12, cj10 - 1, cj12, cur_prob * ((10 * cj10) / cur_total_w), cur_lock_mask);
+            enum_draws(nxt_idx, active_slots, n_active, cur_total_w - 10, rem_pri_mask, rem_sec, cs10, cs12, cj10 - 1, cj12, cur_prob * ((10 * cj10) / cur_total_w), cur_lock_mask, cur_us10, cur_us12);
           }
           if (cj12 > 0) {
-            enum_draws(nxt_idx, active_slots, n_active, cur_total_w - 12, rem_pri_mask, rem_sec, cs10, cs12, cj10, cj12 - 1, cur_prob * ((12 * cj12) / cur_total_w), cur_lock_mask);
+            enum_draws(nxt_idx, active_slots, n_active, cur_total_w - 12, rem_pri_mask, rem_sec, cs10, cs12, cj10, cj12 - 1, cur_prob * ((12 * cj12) / cur_total_w), cur_lock_mask, cur_us10, cur_us12);
           }
         };
 
@@ -502,7 +519,7 @@
           if (n_act === 0) {
             _add_trans(key, cfg.cfg_p);
           } else {
-            enum_draws(0, cfg.active, n_act, avail_total_w, pri_mask, sec_left, s10, s12, j10, j12, cfg.cfg_p, lock_mask);
+            enum_draws(0, cfg.active, n_act, avail_total_w, pri_mask, sec_left, s10, s12, j10, j12, cfg.cfg_p, lock_mask, used_s10, used_s12);
           }
         }
 
@@ -530,7 +547,7 @@
           sum_ns += tr_prob;
           non_stay_raw.push([next_key, tr_prob]);
           var cond_prob = tr_prob / p_advance;
-          var child = solve_state(next_key >> 5, (next_key >> 2) & 7, next_key & 3);
+          var child = solve_state(next_key >> 9, (next_key >> 6) & 7, (next_key >> 4) & 3, (next_key >> 2) & 3, next_key & 3);
           total_rolls += cond_prob * child.rolls;
           total_mods += cond_prob * child.roll_mods;
           total_keys += cond_prob * child.roll_keys;
@@ -551,14 +568,14 @@
         return res;
       };
 
-      var dp_res = solve_state(init_lock_mask, init_pri_mask, init_sec_left);
+      var dp_res = solve_state(init_lock_mask, init_pri_mask, init_sec_left, 0, 0);
       return {
         expected_rolls: dp_res.rolls,
         first_step_hit_prob: dp_res.hit_prob,
         first_lock_hold_rolls: dp_res.hold_rolls,
         roll_modules_total: dp_res.roll_mods,
         roll_keys_extra: dp_res.roll_keys,
-        init_key: (init_lock_mask << 5) | (init_pri_mask << 2) | init_sec_left,
+        init_key: (init_lock_mask << 9) | (init_pri_mask << 6) | (init_sec_left << 4),
         state_graph: state_graph,
         is_empty: false
       };
@@ -590,13 +607,13 @@
       var pmf_memo = new Map();
 
       var _dag_dual = function (key) {
-        if ((key & 31) === 0) {
+        if (((key >> 4) & 31) === 0) {
           return { a1: term_vec1, l1: 0, h1: 0, a2: term_vec2, l2: lo2, h2: hi2 };
         }
         if (pmf_memo.has(key)) return pmf_memo.get(key);
 
         if (!state_graph.has(key)) {
-          var lc = Math.min(2, _POPCNT3[key >> 5]);
+          var lc = Math.min(2, _POPCNT3[key >> 9]);
           var c_fb = REROLL_MODULE_COST[lc] || 1;
           var r1_fb = _advance_recurrence_sparse(term_vec1, 0, 0, c_fb, p_fb_default, 1.0 - p_fb_default, cap);
           var r2_fb = _advance_recurrence_sparse(term_vec2, lo2, hi2, c_fb, p_fb_default, 1.0 - p_fb_default, cap);

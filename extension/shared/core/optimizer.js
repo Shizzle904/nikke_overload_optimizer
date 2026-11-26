@@ -22,6 +22,7 @@
   var ATTRIBUTE_NAMES_CN = C.ATTRIBUTE_NAMES_CN;
   var ATTRIBUTE_SHORT_CN = C.ATTRIBUTE_SHORT_CN;
   var ATTRIBUTE_PRIORITIES = C.ATTRIBUTE_PRIORITIES;
+  var TIER_VALUES = C.TIER_VALUES;
   var LineState = Mech.LineState;
   var GearState = Mech.GearState;
   var SingleGearDPSolver = EV.SingleGearDPSolver;
@@ -149,6 +150,94 @@
       return [p50, p90];
     }
 
+    _select_sufficient_unmet_subset(unmet_pieces, proj_stats, eff_targets_map, sec_needed_map, piece_actions, piece_lock_maps, pieces_analysis) {
+      if (!unmet_pieces || unmet_pieces.length <= 1) return unmet_pieces ? unmet_pieces.slice() : [];
+      var self = this;
+      var target_sums = proj_stats.target_sums || {};
+      var target_attrs = Object.keys(target_sums);
+      var n_u = unmet_pieces.length;
+      var best_rank = null;
+      var best_sub = null;
+
+      var _cmpRank = function (a, b) {
+        for (var i = 0; i < Math.min(a.length, b.length); i++) {
+          if (a[i] !== b[i]) return a[i] - b[i];
+        }
+        return a.length - b.length;
+      };
+
+      for (var mask = 1; mask < (1 << n_u); mask++) {
+        var sub = [];
+        for (var bi = 0; bi < n_u; bi++) {
+          if ((mask >> bi) & 1) sub.push(unmet_pieces[bi]);
+        }
+        var subSet = new Set(sub);
+        var valid = true;
+
+        for (var ai = 0; ai < target_attrs.length; ai++) {
+          var attr = target_attrs[ai];
+          var t_sum = target_sums[attr];
+          var sim_sum = 0.0;
+          for (var qi = 0; qi < PIECES.length; qi++) {
+            var q = PIECES[qi];
+            var gear_q = self.gear_set[q];
+            var curr_v = Number(
+              gear_q.lines.filter(function (l) { return l && l.attribute === attr; })
+                .reduce(function (s, l) { return s + l.value; }, 0.0).toFixed(2)
+            );
+            if (!subSet.has(q)) {
+              sim_sum += curr_v;
+            } else if (attr in eff_targets_map[q]) {
+              var t_v = (TIER_VALUES[attr] || Array(15).fill(0.0))[eff_targets_map[q][attr] - 1];
+              sim_sum += piece_actions[q] === 'reset_attributes' ? Math.max(curr_v, t_v) : t_v;
+            } else if (piece_actions[q] === 'change_effects') {
+              var kept_v = 0.0;
+              gear_q.lines.forEach(function (l, idx) {
+                if (l && l.attribute === attr && (String(idx) in piece_lock_maps[q])) kept_v += l.value;
+              });
+              sim_sum += Number(kept_v.toFixed(2));
+            } else {
+              sim_sum += curr_v;
+            }
+          }
+          if (sim_sum < t_sum - 1e-4) {
+            valid = false;
+            break;
+          }
+        }
+
+        if (valid && this.is_secondary_enabled) {
+          var sim_sec = 0;
+          for (var sqi = 0; sqi < PIECES.length; sqi++) {
+            var sq = PIECES[sqi];
+            var sgear_q = self.gear_set[sq];
+            var present_met = self._count_piece_secondary(sgear_q, self.secondary_min_tier);
+            if (!subSet.has(sq)) {
+              sim_sec += present_met;
+            } else if (piece_actions[sq] === 'reset_attributes') {
+              sim_sec += Math.max(present_met, sec_needed_map[sq]);
+            } else {
+              sim_sec += sec_needed_map[sq];
+            }
+          }
+          if (sim_sec < this.secondary_capacity) valid = false;
+        }
+
+        if (!valid) continue;
+        var sum_mods = sub.reduce(function (s, p) { return s + pieces_analysis[p].plan.expected_modules; }, 0.0);
+        var sum_keys = sub.reduce(function (s, p) { return s + pieces_analysis[p].plan.expected_keys; }, 0);
+        var rank_key = [Number(sum_mods.toFixed(4)), sum_keys, sub.length].concat(
+          sub.map(function (p) { return PIECES.indexOf(p); })
+        );
+        if (best_rank === null || _cmpRank(rank_key, best_rank) < 0) {
+          best_rank = rank_key;
+          best_sub = sub;
+        }
+      }
+
+      return best_sub !== null ? best_sub : unmet_pieces.slice();
+    }
+
     _evaluate_allocation(piece_targets, global_stats, piece_potentials, sec_pool, baseline_targets) {
       var self = this;
       var proj_stats = this._project_global_stats_for_allocation(piece_targets, global_stats, baseline_targets);
@@ -166,9 +255,8 @@
       var piece_actions = {};
       var satisfied_pieces = new Set();
       var pinned_pieces = new Set();
-      var total_rem_mods = 0.0;
-      var total_rem_keys = 0;
-      var global_pmf_pairs = [];
+      var unmet_pieces = [];
+      var raw_pmf_map = {};
 
       for (var pi = 0; pi < PIECES.length; pi++) {
         var p = PIECES[pi];
@@ -238,10 +326,9 @@
         }
 
         if (needed_gain > 0 && plan.recommended_action !== 'none') {
-          total_rem_mods += plan.expected_modules;
-          total_rem_keys += plan.expected_keys;
+          unmet_pieces.push(p);
           if (plan._grad_pmf && plan._grad_pmf.length > 0) {
-            global_pmf_pairs.push({ pmf: plan._grad_pmf, shift: plan._grad_shift || 0 });
+            raw_pmf_map[p] = { pmf: plan._grad_pmf, shift: plan._grad_shift || 0 };
           }
         }
 
@@ -266,8 +353,12 @@
         if (p_action === 'change_effects') {
           gear.lines.forEach(function (line, idx) {
             if (line && line.lock_type === 'module' && !allow_unlock_p.has(idx)) {
-              if (!p_locks.includes(idx)) p_locks.push(idx);
-              p_lock_types[idx] = 'module';
+              if (!p_locks.includes(idx) && p_locks.length < 2) {
+                p_locks.push(idx);
+                p_lock_types[idx] = 'module';
+              } else if (p_locks.includes(idx)) {
+                p_lock_types[idx] = 'module';
+              }
             }
           });
         }
@@ -313,8 +404,21 @@
         };
       }
 
+      var active_subset = this._select_sufficient_unmet_subset(
+        unmet_pieces, proj_stats, eff_targets_map, sec_needed_map,
+        piece_actions, piece_lock_maps, pieces_analysis
+      );
+      var total_rem_mods = active_subset.reduce(function (s, p) { return s + pieces_analysis[p].plan.expected_modules; }, 0.0);
+      var total_rem_keys = active_subset.reduce(function (s, p) { return s + pieces_analysis[p].plan.expected_keys; }, 0);
+      var global_pmf_pairs = [];
+      for (var asi = 0; asi < active_subset.length; asi++) {
+        var ap = active_subset[asi];
+        if (raw_pmf_map[ap]) global_pmf_pairs.push(raw_pmf_map[ap]);
+      }
+
       return {
         piece_targets: piece_targets,
+        proj_stats: proj_stats,
         target_details_map: target_details_map,
         pieces_analysis: pieces_analysis,
         piece_cost_budgets: piece_cost_budgets,
@@ -557,6 +661,7 @@
       var total_rem_keys = chosen_eval.total_rem_keys;
       var global_pmf_pairs = chosen_eval.global_pmf_pairs;
 
+      var chosen_proj_stats = chosen_eval.proj_stats || global_stats;
       var pieces_with_sub2_satisfied = PIECES.filter(function (p) {
         return pieces_analysis[p].currently_satisfied < Math.min(2, Object.keys(pieces_analysis[p].assigned_targets).length);
       });
@@ -594,9 +699,9 @@
             if (line.attribute && line.attribute in self.target_counts) {
               if (!bPlan.lock_indices.includes(l_idx)) {
                 washes_away_target = true;
-                if (global_stats.satisfied_by_sum[line.attribute]) {
-                  var t_sum = (global_stats.target_sums || {})[line.attribute] || 0.0;
-                  var glob_total = (global_stats.total_sums || {})[line.attribute] || 0.0;
+                if (chosen_proj_stats.satisfied_by_sum[line.attribute]) {
+                  var t_sum = (chosen_proj_stats.target_sums || {})[line.attribute] || 0.0;
+                  var glob_total = (chosen_proj_stats.total_sums || {})[line.attribute] || 0.0;
                   if ((glob_total - line.value) < t_sum - 1e-4) {
                     washes_away_satisfied_attr = true;
                   }
@@ -625,9 +730,9 @@
             bPlan.lock_indices.length === 2 &&
             !bPlan.lock_indices.includes(2)
           );
-          if (is_two_lock_fishing && pieces_with_sub2_satisfied.length > 0) score -= 500.0;
-          if (bPlan.lock_indices.includes(1)) score += 35.0;
-          else if (bPlan.lock_indices.includes(2)) score += 50.0;
+          if (is_two_lock_fishing && pieces_with_sub2_satisfied.some(function (op) { return op !== bp; })) score -= 500.0;
+          if (bPlan.lock_indices.includes(2)) score += 50.0;
+          else if (bPlan.lock_indices.includes(1)) score += 35.0;
 
           if (bPlan.lock_indices.includes(2) && this.is_secondary_enabled) {
             if (this.secondary_attrs.includes(bGear.lines[2].attribute)) score += 35.0;
@@ -656,7 +761,7 @@
             bPlan.lock_indices.length === 2 &&
             !bPlan.lock_indices.includes(2)
           );
-          if (is_two_lock_fishing_c && pieces_with_sub2_satisfied.length > 0) score -= 600.0;
+          if (is_two_lock_fishing_c && pieces_with_sub2_satisfied.some(function (op) { return op !== bp; })) score -= 600.0;
         }
 
         if (washes_away_satisfied_attr) score -= 1000.0;
@@ -685,18 +790,33 @@
       if (best_plan.recommended_action === 'change_effects') {
         chosen_gear.lines.forEach(function (line, idx) {
           if (line.lock_type === 'module' && !best_allow_unlock.has(idx)) {
-            if (!recommended_locks.includes(idx)) recommended_locks.push(idx);
-            lock_types_raw[idx] = 'module';
-            if (!(idx in lock_details_raw)) {
-              lock_details_raw[idx] = {
-                lock_type: 'module',
-                existing_perm: true,
-                lock_pos: recommended_locks.length,
-                perm_module_fee: 0,
-                key_per_roll: 0,
-                n_hold: 0.0,
-                reason: '已有永久锁 (0新增成本)'
-              };
+            if (!recommended_locks.includes(idx) && recommended_locks.length < 2) {
+              recommended_locks.push(idx);
+              lock_types_raw[idx] = 'module';
+              if (!(idx in lock_details_raw)) {
+                lock_details_raw[idx] = {
+                  lock_type: 'module',
+                  existing_perm: true,
+                  lock_pos: recommended_locks.length,
+                  perm_module_fee: 0,
+                  key_per_roll: 0,
+                  n_hold: 0.0,
+                  reason: '已有永久锁 (0新增成本)'
+                };
+              }
+            } else if (recommended_locks.includes(idx)) {
+              lock_types_raw[idx] = 'module';
+              if (!(idx in lock_details_raw)) {
+                lock_details_raw[idx] = {
+                  lock_type: 'module',
+                  existing_perm: true,
+                  lock_pos: recommended_locks.length,
+                  perm_module_fee: 0,
+                  key_per_roll: 0,
+                  n_hold: 0.0,
+                  reason: '已有永久锁 (0新增成本)'
+                };
+              }
             }
           }
         });
@@ -739,7 +859,7 @@
 
       var action_name = best_plan.recommended_action === 'change_effects'
         ? '【变更效果】(Change Effects)'
-        : '【重新设置数值】(Reset Attributes)';
+        : (best_plan.recommended_action === 'reset_attributes' ? '【重新设置数值】(Reset Attributes)' : '暂无可执行操作');
       var cost_per_roll = best_plan.cost_per_roll;
       var key_cost_per_roll = best_plan.key_cost_per_roll || 0;
       var module_perm_fee = best_plan.perm_module_lock_cost || 0;

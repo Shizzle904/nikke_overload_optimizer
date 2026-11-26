@@ -328,8 +328,11 @@
             var rec_rolls = (1.0 - p_ok) / Math.max(1e-6, p_retry);
             rec_mods_extra += rec_rolls * rec_step_mod;
             if (this.lock_mode !== 'module') {
+              var perm_locked_cnt = Object.values(lock_map).filter(function (info) {
+                return info && info.lock_type === 'module';
+              }).length;
               var rec_k_roll = 0;
-              for (var rlk = 1; rlk <= rec_locks; rlk++) rec_k_roll += (CUSTOM_LOCK_KEY_COST[rlk] || 0);
+              for (var rlk = perm_locked_cnt + 1; rlk <= rec_locks; rlk++) rec_k_roll += (CUSTOM_LOCK_KEY_COST[rlk] || 0);
               rec_keys_extra += rec_rolls * rec_k_roll;
             }
             var cap_rec = Math.min(1500, Math.max(120, Math.ceil(rec_rolls * rec_step_mod * 6 + 60)));
@@ -616,22 +619,47 @@
         var act = this.are_attributes_present(gear) ? 'reset_attributes' : 'change_effects';
         var ranked_locks = this._rank_keeper_lines(gear, act);
         var locks_set = new Set(ranked_locks);
+        var allow_unlock_perm = [];
+        var mandatory_unlock_perm = new Set();
+        var _selfEv = this;
+        var _is_assigned_target = function (line) {
+          var attr = line && line.attribute;
+          return Boolean(
+            attr && (
+              (attr in _selfEv.target_attrs) ||
+              (_selfEv.secondary_needed > 0 && _selfEv.secondary_pool.includes(attr))
+            )
+          );
+        };
+
+        if (act === 'change_effects') {
+          var all_perm_indices = [];
+          gear.lines.forEach(function (l, idx) {
+            if (l && l.lock_type === 'module') all_perm_indices.push(idx);
+          });
+          all_perm_indices.forEach(function (idx) {
+            if (!locks_set.has(idx)) mandatory_unlock_perm.add(idx);
+          });
+          var max_nontarget_locks = Math.max(0, 3 - (this.target_keys.length + this.secondary_needed));
+          var nontarget_locked = Array.from(locks_set)
+            .filter(function (idx) { return !_is_assigned_target(gear.lines[idx]); })
+            .sort(function (a, b) {
+              return (gear.lines[a].tier - gear.lines[b].tier) || (a - b);
+            });
+          while (nontarget_locked.length > max_nontarget_locks) {
+            var drop_idx = nontarget_locked.shift();
+            locks_set.delete(drop_idx);
+            if (gear.lines[drop_idx] && gear.lines[drop_idx].lock_type === 'module') {
+              mandatory_unlock_perm.add(drop_idx);
+            }
+          }
+          allow_unlock_perm = Array.from(mandatory_unlock_perm).sort(function (a, b) { return a - b; });
+        }
 
         var cost_data = this.evaluate_lock_candidate_cost(gear, locks_set, act);
-        var allow_unlock_perm = [];
 
         if (act === 'change_effects' && locks_set.size >= 1) {
           var orig_locks = new Set(locks_set);
-          var _selfEv = this;
-          var _is_assigned_target = function (line) {
-            var attr = line && line.attribute;
-            return Boolean(
-              attr && (
-                (attr in _selfEv.target_attrs) ||
-                (_selfEv.secondary_needed > 0 && _selfEv.secondary_pool.includes(attr))
-              )
-            );
-          };
           var _cmpTuples = function (a, b) {
             for (var ti = 0; ti < Math.min(a.length, b.length); ti++) {
               if (a[ti] !== b[ti]) return a[ti] - b[ti];
@@ -709,9 +737,11 @@
           if (best_choice !== null) {
             locks_set = best_choice.set;
             cost_data = best_choice.cost;
-            allow_unlock_perm = orig_arr.filter(function (idx) {
-              return !locks_set.has(idx) && gear.lines[idx].lock_type === 'module';
+            var unlockSet = new Set(mandatory_unlock_perm);
+            orig_arr.forEach(function (idx) {
+              if (!locks_set.has(idx) && gear.lines[idx].lock_type === 'module') unlockSet.add(idx);
             });
+            allow_unlock_perm = Array.from(unlockSet).sort(function (a, b) { return a - b; });
           }
         } else if (act === 'reset_attributes' && locks_set.size >= 1) {
           var orig_locks_r = new Set(locks_set);

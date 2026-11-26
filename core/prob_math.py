@@ -156,7 +156,7 @@ def compute_effective_exchange_rate(
     if inv_k < min_keys_warn or (
         expected_rolls > 0 and inv_k < half_expected_keys and inv_m >= min_modules_rich
     ):
-        scarcity = 1.0 - min(1.0, inv_k / float(min_keys_warn))
+        scarcity = 1.0 - min(1.0, inv_k / half_expected_keys)
         rate = max(min_rate, DEFAULT_KEY_PER_MODULE_RATE - (DEFAULT_KEY_PER_MODULE_RATE - min_rate) * scarcity)
     elif inv_m < min_modules_warn and inv_k >= rich_keys_thresh:
         mod_scarcity = 1.0 - min(1.0, inv_m / float(min_modules_warn))

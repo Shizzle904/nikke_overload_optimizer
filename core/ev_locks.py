@@ -213,7 +213,8 @@ class EVLocksMixin:
                     rec_rolls = (1.0 - p_ok) / max(1e-6, p_retry)
                     rec_mods_extra += rec_rolls * rec_step_mod
                     if self.lock_mode != "module":
-                        rec_k_roll = sum(CUSTOM_LOCK_KEY_COST[k] for k in range(1, rec_locks + 1))
+                        perm_locked_cnt = sum(1 for info in lock_map.values() if info["lock_type"] == "module")
+                        rec_k_roll = sum(CUSTOM_LOCK_KEY_COST[k] for k in range(perm_locked_cnt + 1, rec_locks + 1))
                         rec_keys_extra += rec_rolls * rec_k_roll
                     cap_rec = min(1500, max(120, int(math.ceil(rec_rolls * rec_step_mod * 6 + 60))))
                     pmf_rec = [0.0] * (cap_rec + 1)
@@ -357,21 +358,38 @@ class EVLocksMixin:
         else:
             act = "reset_attributes" if self.are_attributes_present(gear) else "change_effects"
             locks_set = set(self._rank_keeper_lines(gear, act))
-            cost_data = self.evaluate_lock_candidate_cost(gear, locks_set, act)
             allow_unlock_perm: List[int] = []
+            mandatory_unlock_perm: Set[int] = set()
+
+            def _is_assigned_target(line: Any) -> bool:
+                attr = line.attribute
+                return bool(
+                    attr
+                    and (
+                        attr in self.target_attrs
+                        or (self.secondary_needed > 0 and attr in self.secondary_pool)
+                    )
+                )
+
+            if act == "change_effects":
+                all_perm_indices = [idx for idx, l in enumerate(gear.lines) if l.lock_type == "module"]
+                mandatory_unlock_perm = {idx for idx in all_perm_indices if idx not in locks_set}
+                max_nontarget_locks = max(0, 3 - (len(self.target_keys) + self.secondary_needed))
+                nontarget_locked = sorted(
+                    [idx for idx in locks_set if not _is_assigned_target(gear.lines[idx])],
+                    key=lambda idx: (gear.lines[idx].tier, idx),
+                )
+                while len(nontarget_locked) > max_nontarget_locks:
+                    drop_idx = nontarget_locked.pop(0)
+                    locks_set.discard(drop_idx)
+                    if gear.lines[drop_idx].lock_type == "module":
+                        mandatory_unlock_perm.add(drop_idx)
+                allow_unlock_perm = sorted(mandatory_unlock_perm)
+
+            cost_data = self.evaluate_lock_candidate_cost(gear, locks_set, act)
 
             if act == "change_effects" and len(locks_set) >= 1:
                 orig_locks = set(locks_set)
-
-                def _is_assigned_target(line: Any) -> bool:
-                    attr = line.attribute
-                    return bool(
-                        attr
-                        and (
-                            attr in self.target_attrs
-                            or (self.secondary_needed > 0 and attr in self.secondary_pool)
-                        )
-                    )
 
                 cand_by_key: Dict[Tuple[int, ...], Set[int]] = {}
                 non_target_droppable = {
@@ -418,8 +436,11 @@ class EVLocksMixin:
                 if best_choice is not None:
                     _, locks_set, cost_data = best_choice
                     allow_unlock_perm = sorted(
-                        idx for idx in orig_locks
-                        if idx not in locks_set and gear.lines[idx].lock_type == "module"
+                        mandatory_unlock_perm
+                        | {
+                            idx for idx in orig_locks
+                            if idx not in locks_set and gear.lines[idx].lock_type == "module"
+                        }
                     )
             elif act == "reset_attributes" and len(locks_set) >= 1:
                 orig_locks_r = set(locks_set)
