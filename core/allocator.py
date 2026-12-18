@@ -521,7 +521,16 @@ class TargetAllocatorMixin:
         for attr in movable_attrs:
             req_c = self.target_counts[attr]
             baseline_owners = {p for p in PIECES if attr in baseline_targets.get(p, {})}
-            pinned = [p for p in PIECES if p in baseline_satisfied_pieces and attr in baseline_targets.get(p, {})]
+            pinned = [
+                p for p in PIECES
+                if attr in baseline_targets.get(p, {}) and (
+                    p in baseline_satisfied_pieces
+                    or any(
+                        l.attribute == attr and l.tier >= 12
+                        for l in self.gear_set[p].lines
+                    )
+                )
+            ]
             if len(pinned) >= req_c:
                 attr_subset_options[attr] = [tuple(pinned)]
                 continue

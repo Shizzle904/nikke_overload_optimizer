@@ -52,6 +52,14 @@
   var SECONDARY_POOL_POTENTIAL = v3.secondary_pool_potential !== undefined ? v3.secondary_pool_potential : 28.0;
   var REAR_DUAL_SYNERGY_BONUS = v3.rear_dual_synergy_bonus !== undefined ? v3.rear_dual_synergy_bonus : 25.0;
   var DEFAULT_KEY_PER_MODULE_RATE = v3.default_key_per_module_rate !== undefined ? v3.default_key_per_module_rate : 30.0;
+  var ASYMMETRIC_BNB_CFG = v3.asymmetric_bnb || {
+    enabled_modes: ['speed'],
+    max_rounds: 2,
+    max_tier_cap: 14,
+    tier_bump_cap: 2,
+    min_ev_saving: 5.0,
+    min_ev_saving_ratio: 0.08
+  };
 
   var BLABLA_CONFIG = cfg.blablalink || {};
 
@@ -106,6 +114,7 @@
     REAR_DUAL_SYNERGY_BONUS: REAR_DUAL_SYNERGY_BONUS,
     DEFAULT_KEY_PER_MODULE_RATE: DEFAULT_KEY_PER_MODULE_RATE,
     V3_STRATEGY: V3_STRATEGY,
+    ASYMMETRIC_BNB_CFG: ASYMMETRIC_BNB_CFG,
     BLABLA_CONFIG: BLABLA_CONFIG,
     get_tier_color_type: get_tier_color_type,
     value_to_closest_tier: value_to_closest_tier,

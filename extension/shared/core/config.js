@@ -5,7 +5,7 @@
 (function (global) {
   'use strict';
   const GAME_CONFIG = {
-  "schema_version": "1.2.0",
+  "schema_version": "1.3.0",
   "pieces": [
     "head",
     "torso",
@@ -342,6 +342,16 @@
       "max": 3000,
       "mult": 3.6,
       "pad": 80
+    },
+    "asymmetric_bnb": {
+      "enabled_modes": [
+        "speed"
+      ],
+      "max_rounds": 2,
+      "max_tier_cap": 14,
+      "tier_bump_cap": 2,
+      "min_ev_saving": 5.0,
+      "min_ev_saving_ratio": 0.08
     }
   },
   "templates": [

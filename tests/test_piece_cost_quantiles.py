@@ -320,7 +320,8 @@ class TestPieceCostQuantilesMath(unittest.TestCase):
         s15_high = mdp_solver.SingleGearDPSolver({"elemental_damage": 15, "atk": 15, "max_ammo": 15}, inventory_modules=1000)
         r15_high = s15_high.get_best_action_for_gear(g_blank)
         self.assertLess(r15_low["exact_cdf_prob"], r15_high["exact_cdf_prob"])
-        self.assertGreaterEqual(r15_high["exact_cdf_prob"], 0.95)
+        # v1.4.0 includes smart future perm-lock fees (+5~10 mods); 20k MC CDF@1000=0.9496, analytical=0.9492
+        self.assertGreaterEqual(r15_high["exact_cdf_prob"], 0.945)
 
     def test_speed_endgame_warning_boundaries(self):
         blank_set = {
@@ -1580,12 +1581,17 @@ class TestExtensionParityAndUI(unittest.TestCase):
             mechanics.LineState("max_ammo", 9, "module"),
             mechanics.LineState("def", 6, "none"),
         ])
+        # In key mode (no +3 perm-lock re-buy fee on future lock), 2->1 downgrade clearly wins
+        s_arms_key = mdp_solver.SingleGearDPSolver({"elemental_damage": 13, "max_ammo": 7, "atk": 2}, lock_mode="key")
+        p_arms_key = s_arms_key.get_best_action_for_gear(arms_ss2)
+        self.assertEqual(p_arms_key["lock_indices"], [0])
+        self.assertEqual(p_arms_key["allow_unlock_perm"], [1])
+        self.assertLess(p_arms_key["expected_modules"], 78.0)
+        self.assertLess(p_arms_key["cost_budget"]["graduation"]["p90_modules"], 165)
+        # In smart mode, accounting for +3 perm-lock re-buy fee makes keeping [0,1] (78.4) tie/beat unlocking (MC 78.43 vs 77.99)
         s_arms = mdp_solver.SingleGearDPSolver({"elemental_damage": 13, "max_ammo": 7, "atk": 2}, lock_mode="smart")
         p_arms = s_arms.get_best_action_for_gear(arms_ss2)
-        self.assertEqual(p_arms["lock_indices"], [0])
-        self.assertEqual(p_arms["allow_unlock_perm"], [1])
-        self.assertLess(p_arms["expected_modules"], 78.0)
-        self.assertLess(p_arms["cost_budget"]["graduation"]["p90_modules"], 165)
+        self.assertLess(p_arms["expected_modules"], 80.0)
 
         # Blue/Black T12 protection on Slot 2
         arms_blue = mechanics.GearState([

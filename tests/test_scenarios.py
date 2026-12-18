@@ -21,15 +21,15 @@ class TestRealisticScenarios(unittest.TestCase):
                 LineState(attribute="atk", tier=12),               # T12 Blue, keep!
                 LineState(attribute="max_ammo", tier=3)            # T3 White, needs upgrade!
             ]),
-            "torso": GearState([LineState(attribute="def", tier=1)]),
-            "arms": GearState([LineState(attribute="def", tier=1)]),
-            "legs": GearState([LineState(attribute="def", tier=1)])
+            "torso": GearState([LineState(attribute="max_ammo", tier=11)]),
+            "arms": GearState([LineState(attribute="max_ammo", tier=11)]),
+            "legs": GearState([LineState(attribute="max_ammo", tier=11)])
         }
 
-        # Target: 1 Elemental (T11+), 1 ATK (T11+), 1 Ammo (T11+)
+        # Target: 1 Elemental (T11+), 1 ATK (T11+), 4 Ammo (T11+) so head cannot relocate ammo off
         optimizer = OverloadOptimizer(
             gear_set=gear_set,
-            target_counts={"elemental_damage": 1, "atk": 1, "max_ammo": 1},
+            target_counts={"elemental_damage": 1, "atk": 1, "max_ammo": 4},
             min_tiers={"elemental_damage": 11, "atk": 11, "max_ammo": 11},
             lock_mode="key"
         )

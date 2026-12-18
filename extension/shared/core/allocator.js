@@ -826,7 +826,17 @@
         var attr = movable_attrs[mi];
         var req_c = this.target_counts[attr];
         var baseline_owners = new Set(PIECES.filter(function (p) { return baseline_targets[p] && (attr in baseline_targets[p]); }));
-        var pinned = PIECES.filter(function (p) { return satSet.has(p) && baseline_targets[p] && (attr in baseline_targets[p]); });
+        var pinned = PIECES.filter(function (p) {
+          if (!baseline_targets[p] || !(attr in baseline_targets[p])) return false;
+          if (satSet.has(p)) return true;
+          var reqT = baseline_targets[p][attr];
+          var lines = self.gear_set[p] ? self.gear_set[p].lines : [];
+          for (var li = 0; li < lines.length; li++) {
+            var ln = lines[li];
+            if (ln && ln.attribute === attr && ln.tier >= 12) return true;
+          }
+          return false;
+        });
         if (pinned.length >= req_c) {
           attr_subset_options[attr] = [pinned];
           continue;

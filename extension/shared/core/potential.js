@@ -98,6 +98,7 @@
       var analysis = {};
       var total_ceiling_score = 0.0;
 
+      var self = this;
       for (var pi = 0; pi < PIECES.length; pi++) {
         var p = PIECES[pi];
         var gear = this.gear_set[p];
@@ -122,20 +123,21 @@
           score += s_mult * prio * Math.max(0.5, tier_mult);
           var attr_short = ATTRIBUTE_SHORT_CN[line.attribute] || line.attribute;
 
+          var is_primary_target = line.attribute in self.target_counts;
           if (s_idx === 2) {
-            if (prio >= 60) {
+            if (is_primary_target) {
               slot_insights.push({ slot: s_idx, slot_name: s_name, text: s_name + ' (' + s_chance + '): ' + attr_short + ' T' + line.tier + ' 极品后置 (必锁)', status: 'god_tier' });
             } else {
               slot_insights.push({ slot: s_idx, slot_name: s_name, text: s_name + ' (' + s_chance + '): ' + attr_short + ' T' + line.tier, status: 'good' });
             }
           } else if (s_idx === 1) {
-            if (prio >= 60) {
+            if (is_primary_target) {
               slot_insights.push({ slot: s_idx, slot_name: s_name, text: s_name + ' (' + s_chance + '): ' + attr_short + ' T' + line.tier + ' 优良可用', status: 'good' });
             } else {
               slot_insights.push({ slot: s_idx, slot_name: s_name, text: s_name + ' (' + s_chance + '): ' + attr_short + ' T' + line.tier, status: 'normal' });
             }
           } else {
-            if (prio >= 60 && line.tier < 12) {
+            if (is_primary_target && line.tier < 12) {
               has_inversion_warning = true;
               slot_insights.push({ slot: s_idx, slot_name: s_name, text: s_name + ' (' + s_chance + '): ' + attr_short + ' T' + line.tier + ' 白字勿锁 (防前置倒挂)', status: 'inversion' });
             } else if (line.tier >= 12) {

@@ -161,6 +161,7 @@ class EVLocksMixin:
         lock_indices: Set[int],
         action_type: str,
         resolved_locks: Optional[Dict[int, Dict[str, Any]]] = None,
+        skip_pmf: bool = False,
     ) -> Dict[str, Any]:
         """Compute two-stage analytical expectation, exact PMF quantiles, and EV lock billing."""
         if self.is_target_satisfied(gear):
@@ -179,7 +180,7 @@ class EVLocksMixin:
         )
 
         if action_type == "reset_attributes":
-            s2_data = self._compute_stage2_markov(gear, lock_indices, compute_pmf=True)
+            s2_data = self._compute_stage2_markov(gear, lock_indices, compute_pmf=(not skip_pmf))
             s2_rolls = s2_data["expected_rolls"]
             if s2_rolls <= 0:
                 return self._satisfied_cost_result()
@@ -188,54 +189,23 @@ class EVLocksMixin:
             perm_fee = sum(info["perm_module_fee"] for info in lock_map.values())
             key_per_roll_0 = sum(info["key_per_roll"] for info in lock_map.values())
 
-            rec_mods_extra = 0.0
-            rec_keys_extra = 0.0
-            rec_pmf_pairs: List[Tuple[List[float], int]] = []
-            for idx, line in enumerate(gear.lines):
-                if idx in lock_indices or not line.attribute:
-                    continue
-                attr = line.attribute
-                if attr in self.target_attrs:
-                    min_t = self.target_attrs[attr]
-                    eff_req_t = max(min_t, self.floor_required_tiers.get(attr, 1))
-                elif self.secondary_needed > 0 and attr in self.secondary_pool:
-                    min_t = self.secondary_min_tier
-                    eff_req_t = min_t
-                else:
-                    continue
-                if line.tier < min_t:
-                    continue
-                if eff_req_t >= 2:
-                    p_ok = max(0.0, min(1.0, sum(TIER_WEIGHTS[eff_req_t - 1 :])))
-                    p_retry = self._average_retry_prob_for_tier(eff_req_t)
-                    rec_locks = min(2, len(lock_indices) + s2_data["n_unmet"])
-                    rec_step_mod = int(REROLL_MODULE_COST.get(rec_locks, 1))
-                    rec_rolls = (1.0 - p_ok) / max(1e-6, p_retry)
-                    rec_mods_extra += rec_rolls * rec_step_mod
-                    if self.lock_mode != "module":
-                        perm_locked_cnt = sum(1 for info in lock_map.values() if info["lock_type"] == "module")
-                        rec_k_roll = sum(CUSTOM_LOCK_KEY_COST[k] for k in range(perm_locked_cnt + 1, rec_locks + 1))
-                        rec_keys_extra += rec_rolls * rec_k_roll
-                    cap_rec = min(1500, max(120, int(math.ceil(rec_rolls * rec_step_mod * 6 + 60))))
-                    pmf_rec = [0.0] * (cap_rec + 1)
-                    pmf_rec[0] = p_ok
-                    k = 1
-                    while k * rec_step_mod <= cap_rec:
-                        pmf_rec[k * rec_step_mod] = (1.0 - p_ok) * ((1.0 - p_retry) ** (k - 1)) * p_retry
-                        k += 1
-                    rec_pmf_pairs.append((pmf_rec, 0))
-
+            # Unlocked satisfied target slots are solved jointly inside _compute_stage2_markov (exact concurrent Markov).
             x_mod, x_key = 0.0, 0
-            y_mod = round(perm_fee + s2_data["expected_modules_rolls"] + rec_mods_extra, 1)
-            y_key = int(round(s2_rolls * key_per_roll_0 + s2_data["extra_keys_rolls"] + rec_keys_extra))
+            y_mod = round(perm_fee + s2_data["expected_modules_rolls"], 1)
+            y_key = int(round(s2_rolls * key_per_roll_0 + s2_data["extra_keys_rolls"]))
             z_mod, z_key = round(x_mod + y_mod, 1), x_key + y_key
-
-            if rec_pmf_pairs:
-                cap_grad = min(3000, max(240, int(math.ceil(y_mod * 3.6 + 80))))
-                grad_pmf, _ = convolve_sparse_pmfs([(s2_data["pmf"], 0)] + rec_pmf_pairs, max_cap=cap_grad)
-            else:
-                grad_pmf = s2_data["pmf"]
             shift = int(perm_fee)
+            if skip_pmf:
+                proxy_p90 = int(round(z_mod * 2.0))
+                fast_budget = {
+                    "status": "stage2",
+                    "short_term": {"expected_modules": y_mod, "p50_modules": int(round(y_mod)), "p90_modules": proxy_p90, "p95_modules": proxy_p90, "expected_keys": y_key, "distribution": None},
+                    "graduation": {"expected_modules": z_mod, "p50_modules": int(round(z_mod)), "p90_modules": proxy_p90, "p95_modules": proxy_p90, "expected_keys": z_key, "same_as_short_term": True, "distribution": None},
+                    "next_step": {"expected_modules": y_mod, "p90_modules": proxy_p90},
+                    "meta": {"stage1_modules": x_mod, "stage2_modules": y_mod, "cost_per_roll": module_cost_per_roll, "key_cost_per_roll": key_per_roll_0, "perm_fee": perm_fee},
+                }
+                return self._assemble_cost_result(x_mod, x_key, y_mod, y_key, y_mod, key_per_roll_0, perm_fee, lock_map, fast_budget, [1.0], shift)
+            grad_pmf = s2_data["pmf"]
             grad_p50 = pmf_quantile(grad_pmf, 0.50, shift=shift, step_hint=module_cost_per_roll)
             grad_p90 = max(grad_p50, pmf_quantile(grad_pmf, 0.90, shift=shift, step_hint=module_cost_per_roll))
             grad_p95 = max(grad_p90, pmf_quantile(grad_pmf, 0.95, shift=shift, step_hint=module_cost_per_roll))
@@ -279,6 +249,20 @@ class EVLocksMixin:
 
         x_mod_raw = perm_fee + s1_graph["roll_modules_total"]
         x_key_raw = (stage1_rolls * key_per_roll_0) + s1_graph["roll_keys_extra"]
+        if skip_pmf:
+            x_mod, x_key = round(x_mod_raw, 1), int(round(x_key_raw))
+            y_mod, y_key = round(stage2_reset_modules, 1), int(round(stage2_reset_keys))
+            z_mod, z_key = round(x_mod + y_mod, 1), x_key + y_key
+            shift = int(perm_fee)
+            proxy_p90 = int(round(z_mod * 2.0))
+            fast_budget = {
+                "status": "stage1",
+                "short_term": {"expected_modules": x_mod, "p50_modules": int(round(x_mod)), "p90_modules": int(round(x_mod * 2.0)), "p95_modules": int(round(x_mod * 2.0)), "expected_keys": x_key, "distribution": None},
+                "graduation": {"expected_modules": z_mod, "p50_modules": int(round(z_mod)), "p90_modules": proxy_p90, "p95_modules": proxy_p90, "expected_keys": z_key, "same_as_short_term": (y_mod <= 0.0 and z_mod == x_mod), "distribution": None},
+                "next_step": {"expected_modules": x_mod, "p90_modules": proxy_p90},
+                "meta": {"stage1_modules": x_mod, "stage2_modules": y_mod, "cost_per_roll": module_cost_per_roll, "key_cost_per_roll": key_per_roll_0, "perm_fee": perm_fee},
+            }
+            return self._assemble_cost_result(x_mod, x_key, y_mod, y_key, x_mod, key_per_roll_0, perm_fee, lock_map, fast_budget, [1.0], shift)
         exp_total_roll_mods = s1_graph["roll_modules_total"] + stage2_reset_modules
         cap = min(int(PMF_CAP.get("max", 3000)), max(int(PMF_CAP.get("min", 240)), int(math.ceil(float(PMF_CAP.get("mult", 3.6)) * exp_total_roll_mods + int(PMF_CAP.get("pad", 80))))))
         s2_pmf = self._eval_stage2_mixture_pmf(s2_meta, cap)
@@ -335,7 +319,7 @@ class EVLocksMixin:
             self.inventory_keys,
         )
 
-    def get_best_action_for_gear(self, gear: GearState) -> Dict[str, Any]:
+    def get_best_action_for_gear(self, gear: GearState, skip_pmf: bool = False) -> Dict[str, Any]:
         """Evaluate legal actions and lock combinations for a single gear piece (LRU cached)."""
         cache_key = self._solver_cache_key(gear)
         cached = _GEAR_ACTION_LRU.get(cache_key)
@@ -386,7 +370,7 @@ class EVLocksMixin:
                         mandatory_unlock_perm.add(drop_idx)
                 allow_unlock_perm = sorted(mandatory_unlock_perm)
 
-            cost_data = self.evaluate_lock_candidate_cost(gear, locks_set, act)
+            cost_data = self.evaluate_lock_candidate_cost(gear, locks_set, act, skip_pmf=skip_pmf)
 
             if act == "change_effects" and len(locks_set) >= 1:
                 orig_locks = set(locks_set)
@@ -415,7 +399,7 @@ class EVLocksMixin:
                 best_choice = None
                 for key_tuple in sorted(cand_by_key.keys(), key=lambda t: (len(t), t)):
                     cand_set = cand_by_key[key_tuple]
-                    cand_cost = self.evaluate_lock_candidate_cost(gear, cand_set, "change_effects")
+                    cand_cost = self.evaluate_lock_candidate_cost(gear, cand_set, "change_effects", skip_pmf=skip_pmf)
                     dropped = [idx for idx in orig_locks if idx not in cand_set]
                     dropped_perm_cnt = sum(1 for idx in dropped if gear.lines[idx].lock_type == "module")
                     margin = 1.5 * dropped_perm_cnt if dropped_perm_cnt > 0 else 0.5
@@ -460,7 +444,7 @@ class EVLocksMixin:
                     base_p90_r = cost_data["cost_budget"]["graduation"]["p90_modules"]
                     for key_tuple in sorted(cand_by_key_r.keys(), key=lambda t: (len(t), t)):
                         cand_set = cand_by_key_r[key_tuple]
-                        cand_cost = self.evaluate_lock_candidate_cost(gear, cand_set, "reset_attributes")
+                        cand_cost = self.evaluate_lock_candidate_cost(gear, cand_set, "reset_attributes", skip_pmf=skip_pmf)
                         cand_p90_r = cand_cost["cost_budget"]["graduation"]["p90_modules"]
                         if (
                             cand_cost["expected_modules"] + 1.5 < cost_data["expected_modules"]
@@ -499,7 +483,8 @@ class EVLocksMixin:
                 "_grad_shift": cost_data.get("_grad_shift", 0),
             }
 
-        _GEAR_ACTION_LRU[cache_key] = result
-        if len(_GEAR_ACTION_LRU) > _GEAR_ACTION_LRU_MAX:
-            _GEAR_ACTION_LRU.popitem(last=False)
+        if not skip_pmf:
+            _GEAR_ACTION_LRU[cache_key] = result
+            if len(_GEAR_ACTION_LRU) > _GEAR_ACTION_LRU_MAX:
+                _GEAR_ACTION_LRU.popitem(last=False)
         return dict(result)

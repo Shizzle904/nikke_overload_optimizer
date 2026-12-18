@@ -7,9 +7,11 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from .constants import (
     CUSTOM_LOCK_KEY_COST,
+    CUSTOM_MODULE_PERM_LOCK_COST,
     PMF_CAP,
     REROLL_MODULE_COST,
     TIER_WEIGHTS,
+    compute_effective_exchange_rate,
     geometric_quantile_rolls,
 )
 from .mechanics import GearState, get_conditional_tier_probs
@@ -49,11 +51,35 @@ def _solve_stage2_plan_pmf(plan: Dict[str, Any], cap: int) -> Tuple[List[float],
     trans_cache = plan["trans_cache"]
     init_children = plan["init_children"]
     c_mod_0 = plan["c_mod_0"]
+    smart_perm_fees = plan.get("smart_perm_fees") or {}
+    base_locks = int(plan.get("base_locks", 0))
     zero_vec = [0.0] * (cap + 1)
     zero_vec[0] = 1.0
-    pmf_retry: Dict[int, Tuple[List[float], int]] = {0: (zero_vec, 0)}
 
-    for mask in range(1, 1 << n_unmet):
+    def _shift_arr(arr_in: List[float], hi_in: int, shift_i: int) -> Tuple[List[float], int]:
+        if shift_i <= 0 or hi_in < 0:
+            return arr_in, hi_in
+        out_a = [0.0] * (cap + 1)
+        end = min(hi_in, cap - shift_i)
+        n_hi = -1
+        for m in range(end + 1):
+            v = arr_in[m]
+            if v > 0.0:
+                nm = m + shift_i
+                out_a[nm] = v
+                if nm > n_hi:
+                    n_hi = nm
+        return out_a, n_hi
+
+    pmf_retry: Dict[Tuple[int, int], Tuple[List[float], int]] = {}
+
+    def _solve_mask_pmf(mask: int, perm_cnt: int) -> Tuple[List[float], int]:
+        if mask == 0:
+            return zero_vec, 0
+        mk = (mask, perm_cnt)
+        if mk in pmf_retry:
+            return pmf_retry[mk]
+        add_perm_fee, next_perm_cnt = smart_perm_fees.get(mk, (0, perm_cnt))
         c_mod_i, p_stay, _, children_list = trans_cache[mask]
         sum_child_p = sum(tp for _, tp in children_list)
         child_pmf = [0.0] * (cap + 1)
@@ -61,7 +87,7 @@ def _solve_stage2_plan_pmf(plan: Dict[str, Any], cap: int) -> Tuple[List[float],
         if sum_child_p > 0.0:
             for n_mask, tp in children_list:
                 w_c = tp / sum_child_p
-                src, src_hi = pmf_retry[n_mask]
+                src, src_hi = _solve_mask_pmf(n_mask, next_perm_cnt)
                 if src_hi < 0:
                     continue
                 end_m = cap if src_hi > cap else src_hi
@@ -74,8 +100,8 @@ def _solve_stage2_plan_pmf(plan: Dict[str, Any], cap: int) -> Tuple[List[float],
 
         arr = [0.0] * (cap + 1)
         if child_hi < 0 or c_mod_i > cap:
-            pmf_retry[mask] = (arr, -1)
-            continue
+            pmf_retry[mk] = (arr, -1)
+            return arr, -1
 
         p_adv_eff = max(1e-6, 1.0 - p_stay)
         main_end = min(cap, child_hi + c_mod_i)
@@ -97,13 +123,16 @@ def _solve_stage2_plan_pmf(plan: Dict[str, Any], cap: int) -> Tuple[List[float],
                     zero_run = 0
                     arr[m] = val
                     hi = m
-        pmf_retry[mask] = (arr, hi)
+        if add_perm_fee > 0:
+            arr, hi = _shift_arr(arr, hi, add_perm_fee)
+        pmf_retry[mk] = (arr, hi)
+        return arr, hi
 
     s2_pmf = [0.0] * (cap + 1)
     s2_hi = -1
     if c_mod_0 <= cap:
         for n_mask, tp in init_children:
-            src, src_hi = pmf_retry[n_mask]
+            src, src_hi = _solve_mask_pmf(n_mask, base_locks)
             if src_hi < 0:
                 continue
             end_m = min(cap, src_hi + c_mod_0)
@@ -252,9 +281,58 @@ class Stage2MarkovMixin:
         next_hit_p90_mods = geometric_quantile_rolls(p0_any, pr_any, 0.90) * c_mod_0_i
         next_hit_p95_mods = geometric_quantile_rolls(p0_any, pr_any, 0.95) * c_mod_0_i
 
+        smart_perm_fees: Dict[Tuple[int, int], Tuple[int, int]] = {}
+        if self.lock_mode == "smart" and n_unmet >= 1:
+            lambda_eff = compute_effective_exchange_rate(
+                self.inventory_modules, self.inventory_keys, expected_rolls=max(1.0, exp_r)
+            )
+            s2_smart_memo: Dict[Tuple[int, int], Tuple[float, float]] = {}
+
+            def _solve_s2_smart(mask: int, perm_cnt: int) -> Tuple[float, float]:
+                if mask == 0:
+                    return 0.0, 0.0
+                sid = (mask, perm_cnt)
+                if sid in s2_smart_memo:
+                    return s2_smart_memo[sid]
+                c_mod_i, p_stay_m, denom_m, children_list = trans_cache[mask]
+                bits_rem = bin(mask).count("1")
+                cur_locks = min(2, base_locks + (n_unmet - bits_rem))
+                r_rem = v_retry_rolls[mask]
+                add_perm = 0
+                new_perm = perm_cnt
+                k_roll = 0.0
+                for pos in range(perm_cnt + 1, cur_locks + 1):
+                    k_rate = float(CUSTOM_LOCK_KEY_COST[pos])
+                    f_mod = int(CUSTOM_MODULE_PERM_LOCK_COST[pos])
+                    if r_rem * k_rate > f_mod * lambda_eff:
+                        add_perm += f_mod
+                        new_perm = pos
+                    else:
+                        k_roll += k_rate
+                smart_perm_fees[sid] = (add_perm, new_perm)
+                sm = 0.0
+                sk = 0.0
+                for nm, tp_c in children_list:
+                    cm, ck = _solve_s2_smart(nm, new_perm)
+                    sm += tp_c * cm
+                    sk += tp_c * ck
+                res_s = (float(add_perm) + (float(c_mod_i) + sm) / denom_m, (k_roll + sk) / denom_m)
+                s2_smart_memo[sid] = res_s
+                return res_s
+
+            exp_m = float(c_mod_0_i)
+            exp_extra_k = float(c_extra_key_0)
+            for nm0, tp0 in init_children:
+                if nm0 > 0:
+                    cm0, ck0 = _solve_s2_smart(nm0, base_locks)
+                    exp_m += tp0 * cm0
+                    exp_extra_k += tp0 * ck0
+
         plan = {
             "n_unmet": n_unmet,
             "c_mod_0": c_mod_0_i,
+            "base_locks": base_locks,
+            "smart_perm_fees": smart_perm_fees,
             "trans_cache": trans_cache,
             "init_children": init_children,
         }
@@ -305,14 +383,19 @@ class Stage2MarkovMixin:
             attr = line.attribute
             if attr in self.target_attrs:
                 min_t = self.target_attrs[attr]
+                eff_req_t = max(min_t, self.floor_required_tiers.get(attr, 1))
             elif self.secondary_needed > 0 and attr in self.secondary_pool:
                 min_t = self.secondary_min_tier
+                eff_req_t = min_t
             else:
                 continue
-            if line.tier < min_t:
+            # Joint Markov: include both unmet slots and unlocked satisfied slots (eff_req_t >= 2)
+            # that will roll concurrently during reset_attributes under the 2026.09 no-repeat rule.
+            if line.tier < min_t or eff_req_t >= 2:
+                req_t = min_t if line.tier < min_t else eff_req_t
                 cond_init = get_conditional_tier_probs(exclude_tier=line.tier)
-                p_init = max(0.01, min(1.0, sum(cond_init[min_t - 1 :])))
-                p_retry = self._average_retry_prob_for_tier(min_t)
+                p_init = max(0.01, min(1.0, sum(cond_init[req_t - 1 :])))
+                p_retry = self._average_retry_prob_for_tier(req_t)
                 unmet_specs.append((p_init, p_retry))
 
         base_locks = min(2, len(fixed_locks))

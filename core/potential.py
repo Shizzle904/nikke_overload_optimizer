@@ -150,18 +150,19 @@ class PotentialAnalysisMixin:
                 score += s_mult * prio * max(0.5, tier_mult)
                 attr_short = ATTRIBUTE_SHORT_CN.get(line.attribute, line.attribute)
 
+                is_primary_target = line.attribute in self.target_counts
                 if s_idx == 2:
-                    if prio >= 60:
+                    if is_primary_target:
                         text, status = f"{s_name} ({s_chance}): {attr_short} T{line.tier} 极品后置 (必锁)", "god_tier"
                     else:
                         text, status = f"{s_name} ({s_chance}): {attr_short} T{line.tier}", "good"
                 elif s_idx == 1:
-                    if prio >= 60:
+                    if is_primary_target:
                         text, status = f"{s_name} ({s_chance}): {attr_short} T{line.tier} 优良可用", "good"
                     else:
                         text, status = f"{s_name} ({s_chance}): {attr_short} T{line.tier}", "normal"
                 else:
-                    if prio >= 60 and line.tier < 12:
+                    if is_primary_target and line.tier < 12:
                         has_inversion_warning = True
                         text, status = f"{s_name} ({s_chance}): {attr_short} T{line.tier} 白字勿锁 (防前置倒挂)", "inversion"
                     elif line.tier >= 12:

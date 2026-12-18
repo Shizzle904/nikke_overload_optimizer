@@ -84,6 +84,14 @@ TIER_MULTIPLIERS: Dict[str, float] = dict(_V3["tier_multipliers"])
 SPEED_ENDGAME_WARNING_CFG: Dict[str, float] = dict(_V3["speed_endgame_warning"])
 PMF_BINS: int = int(_V3["pmf_bins"])
 PMF_CAP: Dict[str, float] = dict(_V3["pmf_cap"])
+ASYMMETRIC_BNB_CFG: Dict[str, object] = dict(_V3.get("asymmetric_bnb", {
+    "enabled_modes": ["speed"],
+    "max_rounds": 2,
+    "max_tier_cap": 14,
+    "tier_bump_cap": 2,
+    "min_ev_saving": 5.0,
+    "min_ev_saving_ratio": 0.08,
+}))
 
 # Re-export math & PMF helpers for backward compatibility
 from .prob_math import (  # noqa: E402, F401

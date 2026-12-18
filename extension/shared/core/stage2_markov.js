@@ -12,6 +12,8 @@
   var TIER_WEIGHTS = C.TIER_WEIGHTS;
   var REROLL_MODULE_COST = C.REROLL_MODULE_COST;
   var CUSTOM_LOCK_KEY_COST = C.CUSTOM_LOCK_KEY_COST;
+  var CUSTOM_MODULE_PERM_LOCK_COST = C.CUSTOM_MODULE_PERM_LOCK_COST;
+  var compute_effective_exchange_rate = PMF.compute_effective_exchange_rate;
   var geometric_quantile_rolls = PMF.geometric_quantile_rolls;
   var get_conditional_tier_probs = Mech.get_conditional_tier_probs;
 
@@ -62,11 +64,35 @@
     var trans_cache = plan.trans_cache;
     var init_children = plan.init_children;
     var c_mod_0 = plan.c_mod_0;
+    var smart_perm_fees = plan.smart_perm_fees || new Map();
+    var base_locks = plan.base_locks || 0;
     var zeroVec = new Float64Array(cap + 1);
     zeroVec[0] = 1.0;
-    var pmf_retry = { 0: { arr: zeroVec, hi: 0 } };
 
-    for (var msk = 1; msk < (1 << n_unmet); msk++) {
+    var _shift_arr = function (arr_in, hi_in, shift_i) {
+      if (shift_i <= 0 || hi_in < 0) return { arr: arr_in, hi: hi_in };
+      var outA = new Float64Array(cap + 1);
+      var end = Math.min(hi_in, cap - shift_i);
+      var n_hi = -1;
+      for (var m = 0; m <= end; m++) {
+        var v = arr_in[m];
+        if (v > 0.0) {
+          var nm = m + shift_i;
+          outA[nm] = v;
+          if (nm > n_hi) n_hi = nm;
+        }
+      }
+      return { arr: outA, hi: n_hi };
+    };
+
+    var pmf_retry = new Map();
+    var _solve_mask_pmf = function (msk, perm_cnt) {
+      if (msk === 0) return { arr: zeroVec, hi: 0 };
+      var mk = (msk << 2) | perm_cnt;
+      if (pmf_retry.has(mk)) return pmf_retry.get(mk);
+      var feeInfo = smart_perm_fees.get(mk);
+      var add_perm_fee = feeInfo ? feeInfo.fee : 0;
+      var next_perm_cnt = feeInfo ? feeInfo.next_perm : perm_cnt;
       var tc = trans_cache[msk];
       var c_mod_i = tc.c_mod_i;
       var p_stay_m = tc.p_stay;
@@ -80,7 +106,7 @@
           var n_mask = ch_list[cj][0];
           var tp = ch_list[cj][1];
           var w_c = tp / sum_child_p;
-          var srcEntry = pmf_retry[n_mask];
+          var srcEntry = _solve_mask_pmf(n_mask, next_perm_cnt);
           if (srcEntry.hi < 0) continue;
           var end_m = srcEntry.hi > cap ? cap : srcEntry.hi;
           if (end_m > child_hi) child_hi = end_m;
@@ -94,8 +120,9 @@
 
       var arr = new Float64Array(cap + 1);
       if (child_hi < 0 || c_mod_i > cap) {
-        pmf_retry[msk] = { arr: arr, hi: -1 };
-        continue;
+        var emptyE = { arr: arr, hi: -1 };
+        pmf_retry.set(mk, emptyE);
+        return emptyE;
       }
 
       var p_adv_eff = Math.max(1e-6, 1.0 - p_stay_m);
@@ -120,8 +147,10 @@
           }
         }
       }
-      pmf_retry[msk] = { arr: arr, hi: hi };
-    }
+      var resE = add_perm_fee > 0 ? _shift_arr(arr, hi, add_perm_fee) : { arr: arr, hi: hi };
+      pmf_retry.set(mk, resE);
+      return resE;
+    };
 
     var s2_pmf = new Float64Array(cap + 1);
     var s2_hi = -1;
@@ -129,7 +158,7 @@
       for (var ic = 0; ic < init_children.length; ic++) {
         var nm_i = init_children[ic][0];
         var tp_i = init_children[ic][1];
-        var srcEntryI = pmf_retry[nm_i];
+        var srcEntryI = _solve_mask_pmf(nm_i, base_locks);
         if (srcEntryI.hi < 0) continue;
         var endI = Math.min(cap, srcEntryI.hi + c_mod_0);
         var src_i = srcEntryI.arr;
@@ -285,9 +314,67 @@
       var next_hit_p90_mods = geometric_quantile_rolls(p0_any, pr_any, 0.90) * c_mod_0;
       var next_hit_p95_mods = geometric_quantile_rolls(p0_any, pr_any, 0.95) * c_mod_0;
 
+      var smart_perm_fees = new Map();
+      if (this.lock_mode === 'smart' && n_unmet >= 1) {
+        var lambda_eff = compute_effective_exchange_rate(
+          this.inventory_modules, this.inventory_keys, Math.max(1.0, exp_r)
+        );
+        var s2_smart_memo = new Map();
+        var _popcnt = function (x) {
+          var c = 0;
+          while (x) { c += (x & 1); x >>= 1; }
+          return c;
+        };
+        var _solve_s2_smart = function (msk, perm_cnt) {
+          if (msk === 0) return { m: 0.0, k: 0.0 };
+          var sid = (msk << 2) | perm_cnt;
+          if (s2_smart_memo.has(sid)) return s2_smart_memo.get(sid);
+          var tc = trans_cache[msk];
+          var bits_rem = _popcnt(msk);
+          var c_locks = Math.min(2, bLocks + (n_unmet - bits_rem));
+          var r_rem = v_retry_rolls[msk];
+          var add_perm = 0;
+          var new_perm = perm_cnt;
+          var k_roll = 0.0;
+          for (var pos = perm_cnt + 1; pos <= c_locks; pos++) {
+            var k_rate = CUSTOM_LOCK_KEY_COST[pos];
+            var f_mod = CUSTOM_MODULE_PERM_LOCK_COST[pos];
+            if (r_rem * k_rate > f_mod * lambda_eff) {
+              add_perm += f_mod;
+              new_perm = pos;
+            } else {
+              k_roll += k_rate;
+            }
+          }
+          smart_perm_fees.set(sid, { fee: add_perm, next_perm: new_perm });
+          var sm = 0.0, sk = 0.0;
+          for (var ci = 0; ci < tc.children_list.length; ci++) {
+            var ch = _solve_s2_smart(tc.children_list[ci][0], new_perm);
+            sm += tc.children_list[ci][1] * ch.m;
+            sk += tc.children_list[ci][1] * ch.k;
+          }
+          var sres = { m: add_perm + (tc.c_mod_i + sm) / tc.denom, k: (k_roll + sk) / tc.denom };
+          s2_smart_memo.set(sid, sres);
+          return sres;
+        };
+        exp_m = c_mod_0;
+        exp_extra_k = c_extra_key_0;
+        for (var ii0 = 0; ii0 < init_children.length; ii0++) {
+          var nm0 = init_children[ii0][0];
+          var tp0 = init_children[ii0][1];
+          if (nm0 > 0) {
+            var ch0 = _solve_s2_smart(nm0, bLocks);
+            exp_m += tp0 * ch0.m;
+            exp_extra_k += tp0 * ch0.k;
+          }
+        }
+      }
+
       var plan = {
         n_unmet: n_unmet,
         c_mod_0: c_mod_0,
+        base_locks: bLocks,
+        smart_perm_fees: smart_perm_fees,
         trans_cache: trans_cache,
         init_children: init_children
       };
@@ -327,17 +414,24 @@
         if (fixedSet.has(idx)) return;
         var attr = line.attribute;
         if (!attr) return;
-        var min_t;
-        if (attr in self.target_attrs) min_t = self.target_attrs[attr];
-        else if (self.secondary_needed > 0 && self.secondary_pool.includes(attr)) min_t = self.secondary_min_tier;
-        else return;
+        var min_t, eff_req_t;
+        if (attr in self.target_attrs) {
+          min_t = self.target_attrs[attr];
+          eff_req_t = Math.max(min_t, (self.floor_required_tiers && self.floor_required_tiers[attr]) || 1);
+        } else if (self.secondary_needed > 0 && self.secondary_pool.includes(attr)) {
+          min_t = self.secondary_min_tier;
+          eff_req_t = min_t;
+        } else {
+          return;
+        }
 
-        if (line.tier < min_t) {
+        if (line.tier < min_t || eff_req_t >= 2) {
+          var req_t = line.tier < min_t ? min_t : eff_req_t;
           var cond_init = get_conditional_tier_probs(line.tier);
           var sumInit = 0.0;
-          for (var j = min_t - 1; j < cond_init.length; j++) sumInit += cond_init[j];
+          for (var j = req_t - 1; j < cond_init.length; j++) sumInit += cond_init[j];
           var p_init = Math.max(0.01, Math.min(1.0, sumInit));
-          var p_retry = self._average_retry_prob_for_tier(min_t);
+          var p_retry = self._average_retry_prob_for_tier(req_t);
           unmet_specs.push([p_init, p_retry]);
         }
       });

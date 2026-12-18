@@ -23,6 +23,7 @@
   var ATTRIBUTE_SHORT_CN = C.ATTRIBUTE_SHORT_CN;
   var ATTRIBUTE_PRIORITIES = C.ATTRIBUTE_PRIORITIES;
   var TIER_VALUES = C.TIER_VALUES;
+  var ASYMMETRIC_BNB_CFG = C.ASYMMETRIC_BNB_CFG || {};
   var LineState = Mech.LineState;
   var GearState = Mech.GearState;
   var SingleGearDPSolver = EV.SingleGearDPSolver;
@@ -196,6 +197,15 @@
                 if (l && l.attribute === attr && (String(idx) in piece_lock_maps[q])) kept_v += l.value;
               });
               sim_sum += Number(kept_v.toFixed(2));
+            } else if (piece_actions[q] === 'reset_attributes') {
+              var t1_v = (TIER_VALUES[attr] || Array(15).fill(0.0))[0];
+              var kept_r = 0.0;
+              gear_q.lines.forEach(function (l, idx) {
+                if (l && l.attribute === attr) {
+                  kept_r += (String(idx) in piece_lock_maps[q]) ? l.value : t1_v;
+                }
+              });
+              sim_sum += Number(kept_r.toFixed(2));
             } else {
               sim_sum += curr_v;
             }
@@ -238,13 +248,35 @@
       return best_sub !== null ? best_sub : unmet_pieces.slice();
     }
 
-    _evaluate_allocation(piece_targets, global_stats, piece_potentials, sec_pool, baseline_targets) {
+    _evaluate_allocation(piece_targets, global_stats, piece_potentials, sec_pool, baseline_targets, override_eff_targets_map) {
       var self = this;
       var proj_stats = this._project_global_stats_for_allocation(piece_targets, global_stats, baseline_targets);
       var effRes = this.compute_effective_piece_targets(piece_targets, proj_stats);
       var eff_targets_map = effRes[0];
       var target_details_map = effRes[1];
       var sec_needed_map = effRes[2];
+      if (override_eff_targets_map) {
+        for (var ovi = 0; ovi < PIECES.length; ovi++) {
+          var pOv = PIECES[ovi];
+          var ovMap = override_eff_targets_map[pOv] || eff_targets_map[pOv];
+          eff_targets_map[pOv] = Object.assign({}, ovMap);
+          var tdList = target_details_map[pOv] || [];
+          for (var tdi0 = 0; tdi0 < tdList.length; tdi0++) {
+            var td0 = tdList[tdi0];
+            if (td0.is_secondary) continue;
+            var ak = td0.attr;
+            if ((ak in ovMap) && ovMap[ak] !== td0.min_tier) {
+              var newT = Number(ovMap[ak]);
+              td0.min_tier = newT;
+              td0.min_value = TIER_VALUES[ak][newT - 1];
+              td0.is_asymmetric_adjusted = true;
+              if (td0.current_tier >= newT) td0.status = 'satisfied';
+              else if (td0.current_tier > 0) td0.status = 'upgrade';
+              else td0.status = 'missing';
+            }
+          }
+        }
+      }
       var floor_safe_map = this.compute_floor_safe_attrs(piece_targets, proj_stats);
       var floor_req_map = this.compute_floor_required_tiers(piece_targets, proj_stats);
       var urgencies = this._get_attr_urgencies(proj_stats);
@@ -263,12 +295,19 @@
         var gear = this.gear_set[p];
         var targets_for_p = eff_targets_map[p];
         var sec_needed_p = sec_needed_map[p];
+        // v1.4.0 smart_pinned: only pin pieces whose assigned primary lines are all
+        // permanently locked, already >= required tier, or blue/black (>= T12).
         var pri_assigned = Object.keys(piece_targets[p] || {}).filter(function (a) { return a in self.target_counts; });
-        var present_attrs = new Set();
+        var line_by_attr = {};
         gear.lines.forEach(function (l) {
-          if (l && l.attribute) present_attrs.add(l.attribute);
+          if (l && l.attribute) line_by_attr[l.attribute] = l;
         });
-        if (pri_assigned.length > 0 && pri_assigned.every(function (a) { return present_attrs.has(a); })) {
+        if (pri_assigned.length > 0 && pri_assigned.every(function (a) {
+          var ln = line_by_attr[a];
+          if (!ln) return false;
+          var reqT = (a in targets_for_p) ? targets_for_p[a] : ((piece_targets[p] && piece_targets[p][a]) || 11);
+          return ln.lock_type === 'module' || ln.tier >= reqT || ln.tier >= 12;
+        })) {
           pinned_pieces.add(p);
         }
 
@@ -418,6 +457,10 @@
 
       return {
         piece_targets: piece_targets,
+        eff_targets_map: eff_targets_map,
+        sec_needed_map: sec_needed_map,
+        floor_safe_map: floor_safe_map,
+        floor_req_map: floor_req_map,
         proj_stats: proj_stats,
         target_details_map: target_details_map,
         pieces_analysis: pieces_analysis,
@@ -430,6 +473,205 @@
         total_rem_keys: total_rem_keys,
         global_pmf_pairs: global_pmf_pairs
       };
+    }
+
+    _optimize_asymmetric_tiers_bnb(chosen_eval, orig_ev, orig_p90, global_stats, piece_potentials, sec_pool, baseline_targets) {
+      var cfg = ASYMMETRIC_BNB_CFG || {};
+      var max_rounds = cfg.max_rounds !== undefined ? cfg.max_rounds : 2;
+      var max_tier_cap = cfg.max_tier_cap !== undefined ? cfg.max_tier_cap : 14;
+      var tier_bump_cap = cfg.tier_bump_cap !== undefined ? cfg.tier_bump_cap : 2;
+      var min_ev_abs = cfg.min_ev_saving !== undefined ? cfg.min_ev_saving : 5.0;
+      var min_ev_ratio = cfg.min_ev_saving_ratio !== undefined ? cfg.min_ev_saving_ratio : 0.08;
+
+      var piece_targets = chosen_eval.piece_targets;
+      var proj_stats = chosen_eval.proj_stats;
+      var eff_targets_map = {};
+      for (var pi0 = 0; pi0 < PIECES.length; pi0++) {
+        eff_targets_map[PIECES[pi0]] = Object.assign({}, chosen_eval.eff_targets_map[PIECES[pi0]]);
+      }
+      var sec_needed_map = chosen_eval.sec_needed_map;
+      var floor_safe_map = chosen_eval.floor_safe_map;
+      var floor_req_map = chosen_eval.floor_req_map;
+      var urgencies = this._get_attr_urgencies(proj_stats);
+      var target_sums = proj_stats.target_sums || {};
+      var sum_deficits = proj_stats.sum_deficits || {};
+      var total_sums = proj_stats.total_sums || {};
+
+      var deficit_attrs = Object.keys(this.target_counts).filter(function (a) {
+        if ((sum_deficits[a] || 0.0) <= 1e-4) return false;
+        var cnt = 0;
+        for (var i = 0; i < PIECES.length; i++) {
+          if (a in eff_targets_map[PIECES[i]]) cnt++;
+        }
+        return cnt >= 2;
+      });
+      if (deficit_attrs.length === 0) return null;
+
+      var bnb_ev_cache = {};
+      var _bnbCacheKey = function (pName, tMap) {
+        var ks = Object.keys(tMap).sort();
+        var parts = [];
+        for (var ki = 0; ki < ks.length; ki++) parts.push(ks[ki] + ':' + tMap[ks[ki]]);
+        return pName + '|' + parts.join(',');
+      };
+      for (var _pi = 0; _pi < PIECES.length; _pi++) {
+        var _p = PIECES[_pi];
+        var _pa = chosen_eval.pieces_analysis[_p];
+        if (_pa) bnb_ev_cache[_bnbCacheKey(_p, eff_targets_map[_p])] = Number(_pa.plan.expected_modules);
+      }
+
+      var any_changed = false;
+      for (var rd = 0; rd < max_rounds; rd++) {
+        var round_changed = false;
+        for (var ai = 0; ai < deficit_attrs.length; ai++) {
+          var attr = deficit_attrs[ai];
+          var active_pieces = PIECES.filter(function (p) { return attr in eff_targets_map[p]; });
+          if (active_pieces.length < 2) continue;
+          var base_t = Number(this.min_tiers[attr] || 11);
+          var t_vals = TIER_VALUES[attr];
+
+          var active_curr_sum = 0.0;
+          var curr_tiers = {};
+          for (var api = 0; api < active_pieces.length; api++) {
+            var pA = active_pieces[api];
+            var gearA = this.gear_set[pA];
+            var ct = 0, cv = 0.0;
+            for (var li = 0; li < gearA.lines.length; li++) {
+              if (gearA.lines[li] && gearA.lines[li].attribute === attr) {
+                ct = gearA.lines[li].tier;
+                cv = gearA.lines[li].value;
+                break;
+              }
+            }
+            curr_tiers[pA] = ct;
+            active_curr_sum += cv;
+          }
+
+          var fixed_sum = (total_sums[attr] || 0.0) - active_curr_sum;
+          var need_sum = Math.max(0.0, (target_sums[attr] || 0.0) - fixed_sum);
+          if (need_sum <= 1e-4) continue;
+
+          var cost_tables = {};
+          var val_tables = {};
+          var tier_ranges = [];
+          var orig_cost_attr = 0.0;
+
+          for (var api2 = 0; api2 < active_pieces.length; api2++) {
+            var pB = active_pieces[api2];
+            var gearB = this.gear_set[pB];
+            var ctB = curr_tiers[pB];
+            var orig_t = Number(eff_targets_map[pB][attr]);
+            var lo_t = Math.max(1, ctB);
+            var hi_t = Math.max(lo_t, orig_t, Math.min(max_tier_cap, base_t + tier_bump_cap));
+            var c_map = {};
+            var v_map = {};
+            var keys = [];
+            var candTierSet = {};
+            candTierSet[lo_t] = true;
+            candTierSet[Math.max(lo_t, orig_t)] = true;
+            for (var _t = Math.max(lo_t, orig_t - 3); _t <= hi_t; _t++) candTierSet[_t] = true;
+            var candTiers = Object.keys(candTierSet).map(Number).sort(function (a, b) { return a - b; });
+            for (var cti = 0; cti < candTiers.length; cti++) {
+              var t = candTiers[cti];
+              var tmp_targets = Object.assign({}, eff_targets_map[pB]);
+              tmp_targets[attr] = t;
+              var ckey = _bnbCacheKey(pB, tmp_targets);
+              if (ckey in bnb_ev_cache) {
+                c_map[t] = bnb_ev_cache[ckey];
+              } else {
+                var solver = new SingleGearDPSolver(
+                  tmp_targets, this.lock_mode, this.strategy_mode,
+                  sec_pool, sec_needed_map[pB], this.secondary_min_tier,
+                  this.inventory_modules, this.inventory_keys,
+                  urgencies, floor_safe_map[pB], floor_req_map[pB]
+                );
+                var plan = solver.get_best_action_for_gear(gearB, true);
+                var evVal = Number(plan.expected_modules);
+                bnb_ev_cache[ckey] = evVal;
+                c_map[t] = evVal;
+              }
+              v_map[t] = Number(t_vals[Math.max(t, ctB) - 1]);
+              keys.push(t);
+            }
+            cost_tables[pB] = c_map;
+            val_tables[pB] = v_map;
+            orig_cost_attr += (c_map[Math.max(lo_t, orig_t)] || 0.0);
+            keys.sort(function (x, y) { return (c_map[x] - c_map[y]) || (x - y); });
+            tier_ranges.push(keys);
+          }
+
+          var m = active_pieces.length;
+          var suf_max_val = new Array(m + 1).fill(0.0);
+          var suf_min_cost = new Array(m + 1).fill(0.0);
+          for (var si = m - 1; si >= 0; si--) {
+            var pS = active_pieces[si];
+            var maxV = 0.0, minC = Infinity;
+            var ks = tier_ranges[si];
+            for (var ki = 0; ki < ks.length; ki++) {
+              var tk = ks[ki];
+              if (val_tables[pS][tk] > maxV) maxV = val_tables[pS][tk];
+              if (cost_tables[pS][tk] < minC) minC = cost_tables[pS][tk];
+            }
+            suf_max_val[si] = suf_max_val[si + 1] + maxV;
+            suf_min_cost[si] = suf_min_cost[si + 1] + minC;
+          }
+
+          var best_cost = orig_cost_attr;
+          var best_assign = null;
+          var cur_assign = new Array(m).fill(0);
+
+          var _dfs = function (idx, cur_c, rem_v) {
+            if (rem_v > suf_max_val[idx] + 1e-4) return;
+            if (cur_c + suf_min_cost[idx] >= best_cost - 1e-6) return;
+            if (idx === m) {
+              if (rem_v <= 1e-4 && cur_c < best_cost - 1e-6) {
+                best_cost = cur_c;
+                best_assign = cur_assign.slice();
+              }
+              return;
+            }
+            var pI = active_pieces[idx];
+            var cM = cost_tables[pI];
+            var vM = val_tables[pI];
+            var nxtMin = suf_min_cost[idx + 1];
+            var tr = tier_ranges[idx];
+            for (var ti = 0; ti < tr.length; ti++) {
+              var tCand = tr[ti];
+              var tc = cM[tCand];
+              if (cur_c + tc + nxtMin >= best_cost - 1e-6) break;
+              cur_assign[idx] = tCand;
+              _dfs(idx + 1, cur_c + tc, Math.max(0.0, rem_v - vM[tCand]));
+            }
+          };
+
+          _dfs(0, 0.0, need_sum);
+          if (best_assign && (orig_cost_attr - best_cost) >= Math.max(min_ev_abs, orig_cost_attr * min_ev_ratio)) {
+            for (var bi = 0; bi < m; bi++) {
+              var pU = active_pieces[bi];
+              if (eff_targets_map[pU][attr] !== best_assign[bi]) {
+                eff_targets_map[pU][attr] = best_assign[bi];
+                round_changed = true;
+                any_changed = true;
+              }
+            }
+          }
+        }
+        if (!round_changed) break;
+      }
+
+      if (!any_changed) return null;
+
+      var cand_eval = this._evaluate_allocation(
+        piece_targets, global_stats, piece_potentials, sec_pool,
+        baseline_targets, eff_targets_map
+      );
+      var cand_ev = Number(cand_eval.total_rem_mods.toFixed(1));
+      var ev_saving = Number((orig_ev - cand_ev).toFixed(1));
+      if (ev_saving < Math.max(min_ev_abs, orig_ev * min_ev_ratio)) return null;
+      var candQ = this._compute_global_p50_p90(cand_eval.global_pmf_pairs, cand_ev);
+      var cand_p50 = candQ[0], cand_p90 = candQ[1];
+      if (cand_p90 > orig_p90) return null;
+      return { eval: cand_eval, ev: cand_ev, p50: cand_p50, p90: cand_p90 };
     }
 
     compute_next_best_action() {
@@ -649,6 +891,21 @@
             moves: moves,
             summary: summaryStr
           };
+        }
+      }
+
+      // v1.4.0 Lightweight Per-Attribute Alternating Branch & Bound for Asymmetric Tier Allocation
+      var bnbEnabledModes = (ASYMMETRIC_BNB_CFG && ASYMMETRIC_BNB_CFG.enabled_modes) || ['speed'];
+      if (bnbEnabledModes.indexOf(this.strategy_mode) !== -1) {
+        var bnbRes = this._optimize_asymmetric_tiers_bnb(
+          chosen_eval, chosen_ev, chosen_p90, global_stats, piece_potentials, sec_pool,
+          global_reallocation.active ? baseline_targets : null
+        );
+        if (bnbRes) {
+          chosen_eval = bnbRes.eval;
+          chosen_ev = bnbRes.ev;
+          chosen_p50 = bnbRes.p50;
+          chosen_p90 = bnbRes.p90;
         }
       }
 

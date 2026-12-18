@@ -7,7 +7,7 @@ import math
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from .allocator import TargetAllocatorMixin
-from .constants import ATTRIBUTE_NAMES_CN, ATTRIBUTE_PRIORITIES, ATTRIBUTE_SHORT_CN, PIECES, PIECE_NAMES_CN, TIER_VALUES
+from .constants import ASYMMETRIC_BNB_CFG, ATTRIBUTE_NAMES_CN, ATTRIBUTE_PRIORITIES, ATTRIBUTE_SHORT_CN, PIECES, PIECE_NAMES_CN, TIER_VALUES
 from .mdp_solver import SingleGearDPSolver
 from .mechanics import GearState
 from .potential import PotentialAnalysisMixin
@@ -297,6 +297,16 @@ class OverloadOptimizer(PotentialAnalysisMixin, TargetAllocatorMixin):
                             ),
                             2,
                         )
+                    elif piece_actions[q] == "reset_attributes":
+                        t1_v = TIER_VALUES.get(attr, [0.0] * 15)[0]
+                        sim_sum += round(
+                            sum(
+                                (l.value if str(idx) in piece_lock_maps[q] else t1_v)
+                                for idx, l in enumerate(gear_q.lines)
+                                if l.attribute == attr
+                            ),
+                            2,
+                        )
                     else:
                         sim_sum += curr_v
                 if sim_sum < t_sum - 1e-4:
@@ -336,9 +346,30 @@ class OverloadOptimizer(PotentialAnalysisMixin, TargetAllocatorMixin):
         piece_potentials: Dict[str, Any],
         sec_pool: List[str],
         baseline_targets: Optional[Dict[str, Dict[str, int]]] = None,
+        override_eff_targets_map: Optional[Dict[str, Dict[str, int]]] = None,
     ) -> Dict[str, Any]:
         proj_stats = self._project_global_stats_for_allocation(piece_targets, global_stats, baseline_targets)
         eff_targets_map, target_details_map, sec_needed_map = self.compute_effective_piece_targets(piece_targets, proj_stats)
+        if override_eff_targets_map is not None:
+            for p_ov in PIECES:
+                orig_map = eff_targets_map[p_ov]
+                ov_map = override_eff_targets_map.get(p_ov, orig_map)
+                eff_targets_map[p_ov] = dict(ov_map)
+                for td in target_details_map[p_ov]:
+                    if td.get("is_secondary"):
+                        continue
+                    a_k = td["attr"]
+                    if a_k in ov_map and ov_map[a_k] != td["min_tier"]:
+                        new_t = int(ov_map[a_k])
+                        td["min_tier"] = new_t
+                        td["min_value"] = TIER_VALUES[a_k][new_t - 1]
+                        td["is_asymmetric_adjusted"] = True
+                        if td["current_tier"] >= new_t:
+                            td["status"] = "satisfied"
+                        elif td["current_tier"] > 0:
+                            td["status"] = "upgrade"
+                        else:
+                            td["status"] = "missing"
         floor_safe_map = self.compute_floor_safe_attrs(piece_targets, proj_stats)
         floor_req_map = self.compute_floor_required_tiers(piece_targets, proj_stats)
         urgencies = self._get_attr_urgencies(proj_stats)
@@ -354,9 +385,19 @@ class OverloadOptimizer(PotentialAnalysisMixin, TargetAllocatorMixin):
 
         for p in PIECES:
             gear, targets_for_p, sec_needed_p = self.gear_set[p], eff_targets_map[p], sec_needed_map[p]
+            # v1.4.0 smart_pinned: only pin pieces whose assigned primary lines are all
+            # permanently locked, already >= required tier, or blue/black (>= T12).
             pri_assigned = {a for a in piece_targets.get(p, {}) if a in self.target_counts}
-            present_attrs = {l.attribute for l in gear.lines if l.attribute}
-            if pri_assigned and all(a in present_attrs for a in pri_assigned):
+            line_by_attr = {l.attribute: l for l in gear.lines if l.attribute}
+            if pri_assigned and all(
+                (a in line_by_attr)
+                and (
+                    line_by_attr[a].lock_type == "module"
+                    or line_by_attr[a].tier >= targets_for_p.get(a, piece_targets[p].get(a, 11))
+                    or line_by_attr[a].tier >= 12
+                )
+                for a in pri_assigned
+            ):
                 pinned_pieces.add(p)
 
             solver = SingleGearDPSolver(
@@ -451,6 +492,10 @@ class OverloadOptimizer(PotentialAnalysisMixin, TargetAllocatorMixin):
 
         return {
             "piece_targets": piece_targets,
+            "eff_targets_map": eff_targets_map,
+            "sec_needed_map": sec_needed_map,
+            "floor_safe_map": floor_safe_map,
+            "floor_req_map": floor_req_map,
             "proj_stats": proj_stats,
             "target_details_map": target_details_map,
             "pieces_analysis": pieces_analysis,
@@ -463,6 +508,179 @@ class OverloadOptimizer(PotentialAnalysisMixin, TargetAllocatorMixin):
             "total_rem_keys": total_rem_keys,
             "global_pmf_pairs": global_pmf_pairs,
         }
+
+    def _optimize_asymmetric_tiers_bnb(
+        self,
+        chosen_eval: Dict[str, Any],
+        orig_ev: float,
+        orig_p90: int,
+        global_stats: Dict[str, Any],
+        piece_potentials: Dict[str, Any],
+        sec_pool: List[str],
+        baseline_targets: Optional[Dict[str, Dict[str, int]]] = None,
+    ) -> Optional[Tuple[Dict[str, Any], float, int, int]]:
+        cfg = ASYMMETRIC_BNB_CFG or {}
+        max_rounds = int(cfg.get("max_rounds", 2))
+        max_tier_cap = int(cfg.get("max_tier_cap", 14))
+        tier_bump_cap = int(cfg.get("tier_bump_cap", 2))
+        min_ev_abs = float(cfg.get("min_ev_saving", 5.0))
+        min_ev_ratio = float(cfg.get("min_ev_saving_ratio", 0.08))
+
+        piece_targets = chosen_eval["piece_targets"]
+        proj_stats = chosen_eval["proj_stats"]
+        eff_targets_map = {p: dict(chosen_eval["eff_targets_map"][p]) for p in PIECES}
+        sec_needed_map = chosen_eval["sec_needed_map"]
+        floor_safe_map = chosen_eval["floor_safe_map"]
+        floor_req_map = chosen_eval["floor_req_map"]
+        urgencies = self._get_attr_urgencies(proj_stats)
+        target_sums = proj_stats.get("target_sums", {})
+        sum_deficits = proj_stats.get("sum_deficits", {})
+        total_sums = proj_stats.get("total_sums", {})
+
+        deficit_attrs = [
+            a for a in self.target_counts
+            if sum_deficits.get(a, 0.0) > 1e-4
+            and sum(1 for p in PIECES if a in eff_targets_map[p]) >= 2
+        ]
+        if not deficit_attrs:
+            return None
+
+        bnb_ev_cache: Dict[Tuple[str, Tuple[Tuple[str, int], ...]], float] = {}
+        for _p in PIECES:
+            _pa = chosen_eval["pieces_analysis"].get(_p)
+            if _pa:
+                bnb_ev_cache[(_p, tuple(sorted(eff_targets_map[_p].items())))] = float(_pa["plan"]["expected_modules"])
+
+        any_changed = False
+        for _ in range(max_rounds):
+            round_changed = False
+            for attr in deficit_attrs:
+                active_pieces = [p for p in PIECES if attr in eff_targets_map[p]]
+                if len(active_pieces) < 2:
+                    continue
+                base_t = int(self.min_tiers.get(attr, 11))
+                t_vals = TIER_VALUES[attr]
+
+                active_curr_vals = []
+                curr_tiers = {}
+                for p in active_pieces:
+                    gear = self.gear_set[p]
+                    ct = 0
+                    cv = 0.0
+                    for ln in gear.lines:
+                        if ln.attribute == attr:
+                            ct = ln.tier
+                            cv = ln.value
+                            break
+                    curr_tiers[p] = ct
+                    active_curr_vals.append(cv)
+
+                fixed_sum = total_sums.get(attr, 0.0) - sum(active_curr_vals)
+                need_sum = max(0.0, target_sums.get(attr, 0.0) - fixed_sum)
+                if need_sum <= 1e-4:
+                    continue
+
+                cost_tables: Dict[str, Dict[int, float]] = {}
+                val_tables: Dict[str, Dict[int, float]] = {}
+                tier_ranges: List[List[int]] = []
+                orig_cost_attr = 0.0
+                orig_tiers = {}
+
+                for p in active_pieces:
+                    gear = self.gear_set[p]
+                    ct = curr_tiers[p]
+                    orig_t = int(eff_targets_map[p][attr])
+                    orig_tiers[p] = orig_t
+                    lo_t = max(1, ct)
+                    hi_t = max(lo_t, orig_t, min(max_tier_cap, base_t + tier_bump_cap))
+                    c_map: Dict[int, float] = {}
+                    v_map: Dict[int, float] = {}
+                    cand_tiers = sorted({lo_t, max(lo_t, orig_t)} | set(range(max(lo_t, orig_t - 3), hi_t + 1)))
+                    for t in cand_tiers:
+                        tmp_targets = dict(eff_targets_map[p])
+                        tmp_targets[attr] = t
+                        ckey = (p, tuple(sorted(tmp_targets.items())))
+                        if ckey in bnb_ev_cache:
+                            c_map[t] = bnb_ev_cache[ckey]
+                        else:
+                            solver = SingleGearDPSolver(
+                                tmp_targets, lock_mode=self.lock_mode, strategy_mode=self.strategy_mode,
+                                secondary_pool=sec_pool, secondary_needed=sec_needed_map[p],
+                                secondary_min_tier=self.secondary_min_tier,
+                                inventory_modules=self.inventory_modules, inventory_keys=self.inventory_keys,
+                                attr_urgencies=urgencies, floor_safe_attrs=floor_safe_map[p],
+                                floor_required_tiers=floor_req_map[p],
+                            )
+                            plan = solver.get_best_action_for_gear(gear, skip_pmf=True)
+                            ev_val = float(plan["expected_modules"])
+                            bnb_ev_cache[ckey] = ev_val
+                            c_map[t] = ev_val
+                        v_map[t] = float(t_vals[max(t, ct) - 1])
+                    cost_tables[p] = c_map
+                    val_tables[p] = v_map
+                    orig_cost_attr += c_map.get(max(lo_t, orig_t), 0.0)
+                    tier_ranges.append(sorted(c_map.keys(), key=lambda x, _cm=c_map: (_cm[x], x)))
+
+                m = len(active_pieces)
+                suf_max_val = [0.0] * (m + 1)
+                suf_min_cost = [0.0] * (m + 1)
+                for i in range(m - 1, -1, -1):
+                    p_i = active_pieces[i]
+                    suf_max_val[i] = suf_max_val[i + 1] + max(val_tables[p_i].values())
+                    suf_min_cost[i] = suf_min_cost[i + 1] + min(cost_tables[p_i].values())
+
+                best_cost = orig_cost_attr
+                best_assign: Optional[List[int]] = None
+                cur_assign = [0] * m
+
+                def _dfs(idx: int, cur_c: float, rem_v: float) -> None:
+                    nonlocal best_cost, best_assign
+                    if rem_v > suf_max_val[idx] + 1e-4:
+                        return
+                    if cur_c + suf_min_cost[idx] >= best_cost - 1e-6:
+                        return
+                    if idx == m:
+                        if rem_v <= 1e-4 and cur_c < best_cost - 1e-6:
+                            best_cost = cur_c
+                            best_assign = list(cur_assign)
+                        return
+                    p_i = active_pieces[idx]
+                    c_m = cost_tables[p_i]
+                    v_m = val_tables[p_i]
+                    nxt_min = suf_min_cost[idx + 1]
+                    for t_cand in tier_ranges[idx]:
+                        tc = c_m[t_cand]
+                        if cur_c + tc + nxt_min >= best_cost - 1e-6:
+                            break
+                        cur_assign[idx] = t_cand
+                        _dfs(idx + 1, cur_c + tc, max(0.0, rem_v - v_m[t_cand]))
+
+                _dfs(0, 0.0, need_sum)
+                if best_assign is not None and (orig_cost_attr - best_cost) >= max(min_ev_abs, orig_cost_attr * min_ev_ratio):
+                    for i, p_i in enumerate(active_pieces):
+                        if eff_targets_map[p_i][attr] != best_assign[i]:
+                            eff_targets_map[p_i][attr] = best_assign[i]
+                            round_changed = True
+                            any_changed = True
+            if not round_changed:
+                break
+
+        if not any_changed:
+            return None
+
+        cand_eval = self._evaluate_allocation(
+            piece_targets, global_stats, piece_potentials, sec_pool,
+            baseline_targets=baseline_targets,
+            override_eff_targets_map=eff_targets_map,
+        )
+        cand_ev = round(cand_eval["total_rem_mods"], 1)
+        ev_saving = round(orig_ev - cand_ev, 1)
+        if ev_saving < max(min_ev_abs, orig_ev * min_ev_ratio):
+            return None
+        cand_p50, cand_p90 = self._compute_global_p50_p90(cand_eval["global_pmf_pairs"], cand_ev)
+        if cand_p90 > orig_p90:
+            return None
+        return cand_eval, cand_ev, cand_p50, cand_p90
 
     def compute_next_best_action(self) -> Dict[str, Any]:
         """Find globally optimal next piece, action, per-slot locks, cost budgets, and decision tree."""
@@ -548,6 +766,16 @@ class OverloadOptimizer(PotentialAnalysisMixin, TargetAllocatorMixin):
                     "moves": moves,
                     "summary": summary,
                 }
+
+        # v1.4.0 Lightweight Per-Attribute Alternating Branch & Bound for Asymmetric Tier Allocation
+        bnb_cfg = ASYMMETRIC_BNB_CFG or {}
+        if self.strategy_mode in (bnb_cfg.get("enabled_modes") or ["speed"]):
+            bnb_res = self._optimize_asymmetric_tiers_bnb(
+                chosen_eval, chosen_ev, chosen_p90, global_stats, piece_potentials, sec_pool,
+                baseline_targets if global_reallocation["active"] else None,
+            )
+            if bnb_res is not None:
+                chosen_eval, chosen_ev, chosen_p50, chosen_p90 = bnb_res
 
         pieces_analysis = chosen_eval["pieces_analysis"]
         piece_cost_budgets = chosen_eval["piece_cost_budgets"]

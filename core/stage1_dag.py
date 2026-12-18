@@ -7,9 +7,11 @@ from typing import Any, Dict, List, Set, Tuple
 from .constants import (
     ATTRIBUTE_WEIGHTS,
     CUSTOM_LOCK_KEY_COST,
+    CUSTOM_MODULE_PERM_LOCK_COST,
     REROLL_MODULE_COST,
     SLOT_CHANCES,
     TIER_WEIGHTS,
+    compute_effective_exchange_rate,
 )
 from .mechanics import GearState
 
@@ -38,6 +40,8 @@ def _build_slot_configs() -> Tuple[Tuple[Tuple[Tuple[int, ...], float], ...], ..
         num_u = len(unlocked)
         rows: List[Tuple[Tuple[int, ...], float]] = []
         for s_mask in range(1 << num_u):
+            # IMPORTANT: Keep reverse=True ([2, 1, 0]) so slot_id=0 is evaluated last and sees next_pri_m == 0
+            # when rear slots complete the final missing targets on the same roll (avoids +15%-21% false discard).
             active = tuple(sorted((unlocked[i] for i in range(num_u) if (s_mask & (1 << i))), reverse=True))
             cfg_p = 1.0
             for i in range(num_u):
@@ -256,7 +260,7 @@ class Stage1DAGMixin:
         for i in initial_locks:
             init_lock_mask |= 1 << i
 
-        prob_blue_black = sum(TIER_WEIGHTS[11:])
+        prob_keep_s1 = [sum(TIER_WEIGHTS[max(int(self.target_attrs.get(attr, 12)), 12) - 1:]) for attr in missing_pri_list]
         sec_set = set(self.secondary_pool)
         pri_set = set(missing_pri_list)
         pri_items = [(b, ATTRIBUTE_WEIGHTS[attr]) for b, attr in enumerate(missing_pri_list)]
@@ -393,8 +397,9 @@ class Stage1DAGMixin:
                     elif next_pri_m == 0 and rem_sec == 0:
                         enum_draws(nxt_idx, active_slots, n_active, cur_total_w - w, 0, 0, cs10, cs12, cj10, cj12, cur_prob * p_draw, next_lk_set, cur_us10, cur_us12)
                     else:
-                        enum_draws(nxt_idx, active_slots, n_active, cur_total_w - w, next_pri_m, rem_sec, cs10, cs12, cj10, cj12, cur_prob * p_draw * prob_blue_black, next_lk_set, cur_us10, cur_us12)
-                        enum_draws(nxt_idx, active_slots, n_active, cur_total_w - w, rem_pri_mask, rem_sec, cs10, cs12, cj10, cj12, cur_prob * p_draw * (1.0 - prob_blue_black), cur_lock_mask, cur_us10, cur_us12)
+                        p_s1_keep = prob_keep_s1[b_idx]
+                        enum_draws(nxt_idx, active_slots, n_active, cur_total_w - w, next_pri_m, rem_sec, cs10, cs12, cj10, cj12, cur_prob * p_draw * p_s1_keep, next_lk_set, cur_us10, cur_us12)
+                        enum_draws(nxt_idx, active_slots, n_active, cur_total_w - w, rem_pri_mask, rem_sec, cs10, cs12, cj10, cj12, cur_prob * p_draw * (1.0 - p_s1_keep), cur_lock_mask, cur_us10, cur_us12)
 
                 if rem_sec > 0:
                     can_keep_sec = (slot_id == 2) or (slot_id == 1 and rem_pri_mask == 0)
@@ -453,13 +458,59 @@ class Stage1DAGMixin:
             return res
 
         dp_res = solve_state(init_lock_mask, init_pri_mask, init_sec_left, 0, 0)
+        init_key = (init_lock_mask << 9) | (init_pri_mask << 6) | (init_sec_left << 4)
+        roll_mods_out = dp_res["roll_mods"]
+        roll_keys_out = dp_res["roll_keys"]
+        smart_perm_fees: Dict[Tuple[int, int], Tuple[int, int]] = {}
+
+        if self.lock_mode == "smart" and state_graph:
+            lambda_eff = compute_effective_exchange_rate(
+                self.inventory_modules, self.inventory_keys, expected_rolls=max(1.0, dp_res["rolls"])
+            )
+            smart_memo: Dict[Tuple[int, int], Tuple[float, float]] = {}
+
+            def _solve_smart_billing(k: int, perm_cnt: int) -> Tuple[float, float]:
+                if ((k >> 4) & 31) == 0 or k not in state_graph:
+                    return 0.0, 0.0
+                sid = (k, perm_cnt)
+                if sid in smart_memo:
+                    return smart_memo[sid]
+                non_stay_norm, p_stay, c_mod_i = state_graph[k]
+                cur_locks = min(2, _POPCNT3[k >> 9])
+                exp_stay = 1.0 / max(1e-6, 1.0 - p_stay)
+                r_rem = memo[k]["rolls"] if k in memo else exp_stay
+                add_perm_fee = 0
+                new_perm_cnt = perm_cnt
+                key_per_roll = 0.0
+                for pos in range(perm_cnt + 1, cur_locks + 1):
+                    k_rate = float(CUSTOM_LOCK_KEY_COST[pos])
+                    f_mod = int(CUSTOM_MODULE_PERM_LOCK_COST[pos])
+                    if r_rem * k_rate > f_mod * lambda_eff:
+                        add_perm_fee += f_mod
+                        new_perm_cnt = pos
+                    else:
+                        key_per_roll += k_rate
+                smart_perm_fees[sid] = (add_perm_fee, new_perm_cnt)
+                tot_m = float(add_perm_fee) + exp_stay * float(c_mod_i)
+                tot_k = exp_stay * key_per_roll
+                for nk, cp in non_stay_norm:
+                    cm, ck = _solve_smart_billing(nk, new_perm_cnt)
+                    tot_m += cp * cm
+                    tot_k += cp * ck
+                smart_memo[sid] = (tot_m, tot_k)
+                return tot_m, tot_k
+
+            roll_mods_out, roll_keys_out = _solve_smart_billing(init_key, init_lock_count)
+
         return {
             "expected_rolls": dp_res["rolls"],
             "first_step_hit_prob": dp_res["hit_prob"],
             "first_lock_hold_rolls": dp_res["hold_rolls"],
-            "roll_modules_total": dp_res["roll_mods"],
-            "roll_keys_extra": dp_res["roll_keys"],
-            "init_key": (init_lock_mask << 9) | (init_pri_mask << 6) | (init_sec_left << 4),
+            "roll_modules_total": roll_mods_out,
+            "roll_keys_extra": roll_keys_out,
+            "init_key": init_key,
+            "init_lock_count": init_lock_count,
+            "smart_perm_fees": smart_perm_fees,
             "state_graph": state_graph,
             "is_empty": False,
         }
@@ -489,13 +540,33 @@ class Stage1DAGMixin:
             return term_vec1, term_vec2
 
         state_graph = graph_info["state_graph"]
+        smart_perm_fees = graph_info.get("smart_perm_fees") or {}
+        init_lock_cnt = int(graph_info.get("init_lock_count", 0))
         p_fb_default = max(0.01, min(1.0, float(graph_info.get("first_step_hit_prob", 0.1))))
-        pmf_memo: Dict[int, Tuple[List[float], int, int, List[float], int, int]] = {}
+        pmf_memo: Dict[Tuple[int, int], Tuple[List[float], int, int, List[float], int, int]] = {}
 
-        def _dag_dual(key: int) -> Tuple[List[float], int, int, List[float], int, int]:
+        def _shift_vec(vec: List[float], lo: int, hi: int, shift_i: int) -> Tuple[List[float], int, int]:
+            if shift_i <= 0 or lo > hi:
+                return vec, lo, hi
+            out = [0.0] * (cap + 1)
+            n_lo, n_hi = cap + 1, -1
+            end = min(hi, cap - shift_i)
+            for m in range(lo, end + 1):
+                v = vec[m]
+                if v > 0.0:
+                    nm = m + shift_i
+                    out[nm] = v
+                    if nm < n_lo:
+                        n_lo = nm
+                    if nm > n_hi:
+                        n_hi = nm
+            return out, n_lo, n_hi
+
+        def _dag_dual(key: int, perm_cnt: int) -> Tuple[List[float], int, int, List[float], int, int]:
             if ((key >> 4) & 31) == 0:
                 return term_vec1, 0, 0, term_vec2, lo2, hi2
-            cached = pmf_memo.get(key)
+            memo_k = (key, perm_cnt)
+            cached = pmf_memo.get(memo_k)
             if cached is not None:
                 return cached
             node = state_graph.get(key)
@@ -505,21 +576,23 @@ class Stage1DAGMixin:
                 arr1, l1, h1 = _advance_recurrence_sparse(term_vec1, 0, 0, c_fb, p_fb_default, 1.0 - p_fb_default, cap)
                 arr2, l2, h2 = _advance_recurrence_sparse(term_vec2, lo2, hi2, c_fb, p_fb_default, 1.0 - p_fb_default, cap)
                 entry = (arr1, l1, h1, arr2, l2, h2)
-                pmf_memo[key] = entry
+                pmf_memo[memo_k] = entry
                 return entry
 
             non_stay_norm, p_stay, c_mod_i = node
             if not non_stay_norm:
                 entry = (term_vec1, 0, 0, term_vec2, lo2, hi2)
-                pmf_memo[key] = entry
+                pmf_memo[memo_k] = entry
                 return entry
+
+            add_perm_fee, next_perm_cnt = smart_perm_fees.get(memo_k, (0, perm_cnt))
 
             child1 = [0.0] * (cap + 1)
             child2 = [0.0] * (cap + 1)
             c_lo1, c_hi1 = cap + 1, -1
             c_lo2, c_hi2 = cap + 1, -1
             for nk, w_c in non_stay_norm:
-                s1, l1, h1, s2, l2, h2 = _dag_dual(nk)
+                s1, l1, h1, s2, l2, h2 = _dag_dual(nk, next_perm_cnt)
                 if l1 <= h1:
                     end1 = cap if h1 > cap else h1
                     if l1 < c_lo1:
@@ -544,11 +617,14 @@ class Stage1DAGMixin:
             p_adv_eff = max(1e-6, 1.0 - p_stay)
             arr1, al1, ah1 = _advance_recurrence_sparse(child1, c_lo1, c_hi1, c_mod_i, p_adv_eff, p_stay, cap)
             arr2, al2, ah2 = _advance_recurrence_sparse(child2, c_lo2, c_hi2, c_mod_i, p_adv_eff, p_stay, cap)
+            if add_perm_fee > 0:
+                arr1, al1, ah1 = _shift_vec(arr1, al1, ah1, add_perm_fee)
+                arr2, al2, ah2 = _shift_vec(arr2, al2, ah2, add_perm_fee)
             entry = (arr1, al1, ah1, arr2, al2, ah2)
-            pmf_memo[key] = entry
+            pmf_memo[memo_k] = entry
             return entry
 
-        arr1, _, _, arr2, _, _ = _dag_dual(graph_info["init_key"])
+        arr1, _, _, arr2, _, _ = _dag_dual(graph_info["init_key"], init_lock_cnt)
         return arr1, arr2
 
     def _eval_stage1_pmf(

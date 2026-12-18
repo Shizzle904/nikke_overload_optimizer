@@ -13,7 +13,9 @@
   var TIER_WEIGHTS = C.TIER_WEIGHTS;
   var REROLL_MODULE_COST = C.REROLL_MODULE_COST;
   var CUSTOM_LOCK_KEY_COST = C.CUSTOM_LOCK_KEY_COST;
+  var CUSTOM_MODULE_PERM_LOCK_COST = C.CUSTOM_MODULE_PERM_LOCK_COST;
   var compute_slot_potential_score = PMF.compute_slot_potential_score;
+  var compute_effective_exchange_rate = PMF.compute_effective_exchange_rate;
 
   var _POPCNT3 = [0, 1, 1, 2, 1, 2, 2, 3];
 
@@ -52,6 +54,8 @@
             cfg_p *= (1.0 - ps);
           }
         }
+        // IMPORTANT: Keep descending [2, 1, 0] so slot_id=0 is evaluated last and sees next_pri_m === 0
+        // when rear slots complete the final missing targets on the same roll (avoids +15%-21% false discard).
         active.sort(function (a, b) { return b - a; });
         rows.push({ active: active, cfg_p: cfg_p });
       }
@@ -346,8 +350,12 @@
       var init_lock_mask = 0;
       initLockSet.forEach(function (i) { init_lock_mask |= (1 << i); });
 
-      var prob_blue_black = 0.0;
-      for (var ti = 11; ti < TIER_WEIGHTS.length; ti++) prob_blue_black += TIER_WEIGHTS[ti];
+      var prob_keep_s1 = missing_pri_list.map(function (attr) {
+        var req_t = Math.max(Number(self.target_attrs[attr]) || 12, 12);
+        var s = 0.0;
+        for (var t = req_t - 1; t < TIER_WEIGHTS.length; t++) s += TIER_WEIGHTS[t];
+        return s;
+      });
 
       var secSet = new Set(this.secondary_pool);
       var priSet = new Set(missing_pri_list);
@@ -484,8 +492,9 @@
             } else if (next_pri_m === 0 && rem_sec === 0) {
               enum_draws(nxt_idx, active_slots, n_active, cur_total_w - w, 0, 0, cs10, cs12, cj10, cj12, cur_prob * p_draw, next_lk_set, cur_us10, cur_us12);
             } else {
-              enum_draws(nxt_idx, active_slots, n_active, cur_total_w - w, next_pri_m, rem_sec, cs10, cs12, cj10, cj12, cur_prob * p_draw * prob_blue_black, next_lk_set, cur_us10, cur_us12);
-              enum_draws(nxt_idx, active_slots, n_active, cur_total_w - w, rem_pri_mask, rem_sec, cs10, cs12, cj10, cj12, cur_prob * p_draw * (1.0 - prob_blue_black), cur_lock_mask, cur_us10, cur_us12);
+              var p_s1_keep = prob_keep_s1[b_idx];
+              enum_draws(nxt_idx, active_slots, n_active, cur_total_w - w, next_pri_m, rem_sec, cs10, cs12, cj10, cj12, cur_prob * p_draw * p_s1_keep, next_lk_set, cur_us10, cur_us12);
+              enum_draws(nxt_idx, active_slots, n_active, cur_total_w - w, rem_pri_mask, rem_sec, cs10, cs12, cj10, cj12, cur_prob * p_draw * (1.0 - p_s1_keep), cur_lock_mask, cur_us10, cur_us12);
             }
           }
 
@@ -569,13 +578,63 @@
       };
 
       var dp_res = solve_state(init_lock_mask, init_pri_mask, init_sec_left, 0, 0);
+      var init_key = (init_lock_mask << 9) | (init_pri_mask << 6) | (init_sec_left << 4);
+      var roll_mods_out = dp_res.roll_mods;
+      var roll_keys_out = dp_res.roll_keys;
+      var smart_perm_fees = new Map();
+
+      if (this.lock_mode === 'smart' && state_graph.size > 0) {
+        var lambda_eff = compute_effective_exchange_rate(
+          this.inventory_modules, this.inventory_keys, Math.max(1.0, dp_res.rolls)
+        );
+        var smart_memo = new Map();
+        var _solve_smart_billing = function (k, perm_cnt) {
+          if (((k >> 4) & 31) === 0 || !state_graph.has(k)) return { m: 0.0, k: 0.0 };
+          var sid = (k << 2) | perm_cnt;
+          if (smart_memo.has(sid)) return smart_memo.get(sid);
+          var nd = state_graph.get(k);
+          var c_locks = Math.min(2, _POPCNT3[k >> 9]);
+          var exp_stay = 1.0 / Math.max(1e-6, 1.0 - nd.p_stay);
+          var r_rem = memo.has(k) ? memo.get(k).rolls : exp_stay;
+          var add_perm_fee = 0;
+          var new_perm_cnt = perm_cnt;
+          var key_per_roll = 0.0;
+          for (var pos = perm_cnt + 1; pos <= c_locks; pos++) {
+            var k_rate = CUSTOM_LOCK_KEY_COST[pos];
+            var f_mod = CUSTOM_MODULE_PERM_LOCK_COST[pos];
+            if (r_rem * k_rate > f_mod * lambda_eff) {
+              add_perm_fee += f_mod;
+              new_perm_cnt = pos;
+            } else {
+              key_per_roll += k_rate;
+            }
+          }
+          smart_perm_fees.set(sid, { fee: add_perm_fee, next_perm: new_perm_cnt });
+          var tot_m = add_perm_fee + exp_stay * nd.c_mod_i;
+          var tot_k = exp_stay * key_per_roll;
+          for (var nsi = 0; nsi < nd.non_stay_norm.length; nsi++) {
+            var ch = _solve_smart_billing(nd.non_stay_norm[nsi][0], new_perm_cnt);
+            tot_m += nd.non_stay_norm[nsi][1] * ch.m;
+            tot_k += nd.non_stay_norm[nsi][1] * ch.k;
+          }
+          var sres = { m: tot_m, k: tot_k };
+          smart_memo.set(sid, sres);
+          return sres;
+        };
+        var smart_out = _solve_smart_billing(init_key, init_lock_count);
+        roll_mods_out = smart_out.m;
+        roll_keys_out = smart_out.k;
+      }
+
       return {
         expected_rolls: dp_res.rolls,
         first_step_hit_prob: dp_res.hit_prob,
         first_lock_hold_rolls: dp_res.hold_rolls,
-        roll_modules_total: dp_res.roll_mods,
-        roll_keys_extra: dp_res.roll_keys,
-        init_key: (init_lock_mask << 9) | (init_pri_mask << 6) | (init_sec_left << 4),
+        roll_modules_total: roll_mods_out,
+        roll_keys_extra: roll_keys_out,
+        init_key: init_key,
+        init_lock_count: init_lock_count,
+        smart_perm_fees: smart_perm_fees,
         state_graph: state_graph,
         is_empty: false
       };
@@ -603,14 +662,34 @@
       }
 
       var state_graph = graph_info.state_graph;
+      var smart_perm_fees = graph_info.smart_perm_fees || new Map();
+      var init_lock_cnt = graph_info.init_lock_count || 0;
       var p_fb_default = Math.max(0.01, Math.min(1.0, graph_info.first_step_hit_prob || 0.1));
       var pmf_memo = new Map();
 
-      var _dag_dual = function (key) {
+      var _shift_vec = function (vec, lo, hi, shift_i) {
+        if (shift_i <= 0 || lo > hi) return { arr: vec, lo: lo, hi: hi };
+        var outV = new Float64Array(cap + 1);
+        var n_lo = cap + 1, n_hi = -1;
+        var end = Math.min(hi, cap - shift_i);
+        for (var m = lo; m <= end; m++) {
+          var v = vec[m];
+          if (v > 0.0) {
+            var nm = m + shift_i;
+            outV[nm] = v;
+            if (nm < n_lo) n_lo = nm;
+            if (nm > n_hi) n_hi = nm;
+          }
+        }
+        return { arr: outV, lo: n_lo, hi: n_hi };
+      };
+
+      var _dag_dual = function (key, perm_cnt) {
         if (((key >> 4) & 31) === 0) {
           return { a1: term_vec1, l1: 0, h1: 0, a2: term_vec2, l2: lo2, h2: hi2 };
         }
-        if (pmf_memo.has(key)) return pmf_memo.get(key);
+        var memo_k = (key << 2) | perm_cnt;
+        if (pmf_memo.has(memo_k)) return pmf_memo.get(memo_k);
 
         if (!state_graph.has(key)) {
           var lc = Math.min(2, _POPCNT3[key >> 9]);
@@ -618,7 +697,7 @@
           var r1_fb = _advance_recurrence_sparse(term_vec1, 0, 0, c_fb, p_fb_default, 1.0 - p_fb_default, cap);
           var r2_fb = _advance_recurrence_sparse(term_vec2, lo2, hi2, c_fb, p_fb_default, 1.0 - p_fb_default, cap);
           var entry_fb = { a1: r1_fb.arr, l1: r1_fb.lo, h1: r1_fb.hi, a2: r2_fb.arr, l2: r2_fb.lo, h2: r2_fb.hi };
-          pmf_memo.set(key, entry_fb);
+          pmf_memo.set(memo_k, entry_fb);
           return entry_fb;
         }
 
@@ -626,9 +705,13 @@
         var non_stay = node.non_stay_norm;
         if (!non_stay || non_stay.length === 0) {
           var entry_term = { a1: term_vec1, l1: 0, h1: 0, a2: term_vec2, l2: lo2, h2: hi2 };
-          pmf_memo.set(key, entry_term);
+          pmf_memo.set(memo_k, entry_term);
           return entry_term;
         }
+
+        var feeInfo = smart_perm_fees.get(memo_k);
+        var add_perm_fee = feeInfo ? feeInfo.fee : 0;
+        var next_perm_cnt = feeInfo ? feeInfo.next_perm : perm_cnt;
 
         var child1 = new Float64Array(cap + 1);
         var child2 = new Float64Array(cap + 1);
@@ -638,7 +721,7 @@
         for (var ni = 0; ni < non_stay.length; ni++) {
           var nk = non_stay[ni][0];
           var w_c = non_stay[ni][1];
-          var src = _dag_dual(nk);
+          var src = _dag_dual(nk, next_perm_cnt);
           if (src.l1 <= src.h1) {
             var end1 = src.h1 > cap ? cap : src.h1;
             if (src.l1 < c_lo1) c_lo1 = src.l1;
@@ -664,12 +747,16 @@
         var p_adv_eff = Math.max(1e-6, 1.0 - node.p_stay);
         var res1 = _advance_recurrence_sparse(child1, c_lo1, c_hi1, node.c_mod_i, p_adv_eff, node.p_stay, cap);
         var res2 = _advance_recurrence_sparse(child2, c_lo2, c_hi2, node.c_mod_i, p_adv_eff, node.p_stay, cap);
+        if (add_perm_fee > 0) {
+          res1 = _shift_vec(res1.arr, res1.lo, res1.hi, add_perm_fee);
+          res2 = _shift_vec(res2.arr, res2.lo, res2.hi, add_perm_fee);
+        }
         var entry = { a1: res1.arr, l1: res1.lo, h1: res1.hi, a2: res2.arr, l2: res2.lo, h2: res2.hi };
-        pmf_memo.set(key, entry);
+        pmf_memo.set(memo_k, entry);
         return entry;
       };
 
-      var out = _dag_dual(graph_info.init_key);
+      var out = _dag_dual(graph_info.init_key, init_lock_cnt);
       return { s1_pmf: out.a1, grad_pmf: out.a2 };
     },
 

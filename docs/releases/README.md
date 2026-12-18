@@ -8,6 +8,7 @@
 
 | 版本 | 发布日期 | 核心主题 | 详细文档 |
 | :--- | :--- | :--- | :--- |
+| **v1.4.0** | 2026-12-18 | 条件化 `smart_pinned` 与词条级保护、四件套非对称配阶轻量 BnB、Stage-2 联合马尔可夫、`smart` 未来步永锁与目标感知潜分上限分析 | [RELEASE_NOTES_v1.4.0.md](RELEASE_NOTES_v1.4.0.md) |
 | **v1.3.3** | 2026-11-27 | 副词条补充死锁、鸽巢永锁、跨件最小子集计费、Stage-1 副池无放回扣减等 7 项双端算法缺陷修复与 63 项全量回归 | [RELEASE_NOTES_v1.3.3.md](RELEASE_NOTES_v1.3.3.md) |
 | **v1.3.2** | 2026-11-24 | 两阶段智能降锁、滞回全局跨件改派（去幽灵总和）、BlablaLink 延时防漏读与 46 组全阶段双端回归矩阵 | [RELEASE_NOTES_v1.3.2.md](RELEASE_NOTES_v1.3.2.md) |
 | **v1.3.0** | 2026-11-24 | 单一数据源 (SSoT) 配置、Python/扩展双端模块化架构、`4.5x~4.9x` 算力与 DOM 性能优化及 8 项 Bug 修复 | [RELEASE_NOTES_v1.3.md](RELEASE_NOTES_v1.3.md) |

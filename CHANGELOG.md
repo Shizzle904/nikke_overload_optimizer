@@ -6,6 +6,7 @@
 
 | 版本 | 发布日期 | 核心主题 | 详细更新文档 |
 | :--- | :--- | :--- | :--- |
+| **v1.4.0** | 2026-12-18 | 条件化 `smart_pinned`、四件套非对称配阶轻量 BnB、Stage-2 联合马尔可夫、`smart` 未来步永锁 PMF 同步与目标感知潜分分析 | [RELEASE_NOTES_v1.4.0.md](docs/releases/RELEASE_NOTES_v1.4.0.md) |
 | **v1.3.3** | 2026-11-27 | 副词条死锁、鸽巢永锁、跨件最小子集计费、Stage-1 副池扣减等 7 项双端算法修复与全量 63 项测试 | [RELEASE_NOTES_v1.3.3.md](docs/releases/RELEASE_NOTES_v1.3.3.md) |
 | **v1.3.2** | 2026-11-24 | 两阶段智能降锁、去幽灵总和滞回跨件改派、BlablaLink 延时防漏读与 46 组全阶段双端回归矩阵 | [RELEASE_NOTES_v1.3.2.md](docs/releases/RELEASE_NOTES_v1.3.2.md) |
 | **v1.3.0** | 2026-11-24 | 工程模块化拆分、单一数据源配置、`4.5x~4.9x` 算力与 DOM 性能优化及 8 项 Bug 修复 | [RELEASE_NOTES_v1.3.md](docs/releases/RELEASE_NOTES_v1.3.md) |
@@ -16,6 +17,14 @@
 ---
 
 ## 版本变更精简记录
+
+### [v1.4.0] — 2026-12-18
+**跨件调度升级、非对称配阶 BnB、Stage-2 联合马尔可夫与 `smart` 未来步永锁同步**
+- **条件化 `smart_pinned` & 词条级保护**：未达标部位不再因非目标永锁或高阶词条被整件锁死；新增 `(piece, attr)` 保护确保 `T12+` / 已达标 / 永锁目标词条不被迁离，仅迁移低阶未达标词条。
+- **四件套非对称配阶轻量 BnB**：新增 `config/game_rules.json` (`schema_version 1.3.0`) `v3_strategy.asymmetric_bnb` 参数组与 `_optimize_asymmetric_tiers_bnb`，带 6 重工程护栏（仅 `speed` 模式、`max_tier_cap=14`、`tier_bump_cap=2`、`min_ev_saving=max(5.0,8%)`、`new_p90<=orig_p90` 与 `proj_stats` 一致性）。
+- **Stage-2 联合马尔可夫**：将未锁已达标目标槽纳入 `_compute_stage2_markov` 联合状态空间并移除旧版串联恢复补丁，50,000 次蒙特卡洛误差收敛至 `0.16~0.38` 石。
+- **`smart` 模式未来步永锁切换 + PMF 平移**：Stage-1/Stage-2 未来步按 EV 自动切换永久锁并精确平移 PMF，保持期望与 P50/P90/P95 同步。
+- **目标感知潜分上限 & Stage-1 1 槽对齐**：`compute_ceiling_analysis` 改按 `target_counts` 判定主词条；Stage-1 按属性计算 `max(min_t, 12)` 保留概率并固化 `[2,1,0]` 降序防护注释。
 
 ### [v1.3.3] — 2026-11-27
 **算法审计修复、蒙特卡洛校准与全量 63 项回归**
