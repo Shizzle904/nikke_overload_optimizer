@@ -225,3 +225,30 @@ flowchart TD
 | 5. 2 目标 1 槽白字“幽灵总和”未扣除 | `legs` 1 槽白字 `攻击 T11` 被 0 锁洗掉却仍使全局 `atk` 假达标 | 剔除必洗掉的 1 槽白字，跨件改派将 `max_ammo` 挪至 `legs`（`ev_saving=61.1`） | `core/allocator.py` 及对应 JS |
 | 6. Stage-1 DAG 副池未递减 | 2 副词条 2 选 DP 报 `44.45` 石（MC `70.39`，偏差 `-36.8%`）；1 选需 2 报 `98.97` 石 | 12-bit 状态跟踪已用副词条：DP 报 **`70.98` 石**（偏差 `+0.8%`），无解置为不可行 | `core/stage1_dag.py` 及对应 JS |
 | 7. Stage-2 降锁多算永锁钥匙 / 速成 `[1,2]` 反转 / 汇率死代码 | 多算至 `41` 把钥匙；`[1,2]` 仅加 `+35` 低于 `[2]` 的 `+50`；`rate(50,80,20)=30.0` | 钥匙降为 `24`；速成 `[1,2]` 锁位加分修正为 `+50`（消除倒挂）；`rate=21.2` | `core/ev_locks.py`, `core/optimizer.py`, `core/prob_math.py` 及对应 JS |
+
+---
+
+## 五、v1.4.0 / v1.4.1 闭环追记（2026-12-18）
+
+> 追记对象：本审计遗留的"待后续演进/待后续迭代"条目在 v1.4.0 与 v1.4.1（v1.4.0 发布后的审计收尾修复）中的实际闭环状态，全部经实测探针与回归测试验证。
+
+### 5.1 已闭环条目
+
+| 审计条目 | 闭环版本 | 实测验证 |
+| :--- | :--- | :--- |
+| **B.6** `pinned_pieces` 过度锁死（"3 件 T1 装弹互锁"） | v1.4.0 | 条件化 `smart_pinned`（`optimizer.py`）+ 词条级 `(piece, attr)` 保护（`allocator.py`）；复查报告 Case 3 实测 `94.7 → 54.9` 石（省 `39.8`，P90 降 `72`），已沉淀 `test_p0_smart_pinned_case3/8` |
+| **B.6** 48 候选分支定界储备 | v1.4.0 | 非对称配阶轻量 BnB（`speed` 专属，6 重护栏 + `bnb_ev_cache` 记忆化/阶数收窄/`skip_pmf` 延迟护栏）；Case 4 speed 实测 `87.8`（改派 `99.8` 之上再省 `11.0`），沉淀 `test_p0_asymmetric_bnb_s1/s5` + `case4_speed_and_case5_ceiling` + `case6_charge_template` |
+| **B.6** 部位顺序偏置（tiebreak 无视潜能） | v1.4.1 | `_select_sufficient_unmet_subset` 的 `rank_key` 在成本平局时加入潜分总和升序（先洗低潜件、保高潜胚子），部位索引序退为最终稳定 tiebreak；双端同步（`optimizer.py` / `optimizer.js`） |
+| **4.2#9.2** 未来永锁首付未混入卷石 PMF | v1.4.0 | `smart` 模式未来步 EV 切永锁 + `_shift_vec/_shift_arr` PMF 精确平移；空白胚子 3 主钥匙虚高 `629.3 → 0`（`test_p1_smart_mode_future_perm_lock_eliminates_key_bloat`） |
+| **D.11** 1 槽硬编码 T12+（4%）保留概率 | v1.4.0 | `prob_keep_s1` 按属性 `max(min_t, 12)` 查表；3 主 T15 实测省 `2.37` 石（`-4.78%` 虚高消除），沉淀 `test_p3_stage1_slot1_high_tier_t15` |
+| **D.11** `[2,1,0]` 逆序枚举 | v1.4.0（接受现状） | 复核报告 Item 6a 实测正序暴涨 `+14.6%~+21.0%`，逆序为正确设计；`stage1_dag.py` L43 已固化防御注释。不均匀权重下 ~1–2% Wallenius 固有偏差保留为已知 Minor |
+| **D.12** `ceiling_analysis` 硬编码 `prio >= 60` | v1.4.0 | 改为 `line.attribute in target_counts` 目标感知判定；沉淀 `test_p2_potential_ceiling_target_aware_parity` |
+| **D.12a** 副词条认领（任意槽）与保护（仅 3 槽）口径脱节 | v1.4.1 | `compute_effective_piece_targets` 的未达标主词条分支改为任意槽（1/2/3）达标副词条均保护；实测探针：同一 `crit_damage T11` 置槽 1 时 `sec_needed` 由 `0 → 1`、副详情行不再消失，沉淀 `test_audit_d12a_secondary_protection_any_slot` |
+| **D.12b** 副详情 `min_value` 硬取 `secondary_attrs[0]` | v1.4.1 | 改为按当前持有最佳副词条属性取值（无持有回退首属性）；实测探针：持 `crit_rate T11` 时 `min_value` 由 `16.44 → 5.7`，沉淀 `test_audit_d12b_secondary_min_value_matches_held_attr` |
+
+### 5.2 仓库与发布状态（取代 4.1 节旧核查结论）
+
+- **Gitea**（NAS `10.0.0.2:30085`）：`antigravity/nikke_overload_optimizer` main = `2121e06`（v1.4.0 并入 + README 口径修正）；Release `v1.4.0`（id 38）附 `nikke_overload_optimizer_extension_v1.4.0.zip`（247,120 B，Manifest V3）。
+- **GitHub**：`Shizzle904/nikke_overload_optimizer` main = `2121e06`（平行历史已强推对齐）；Release `v1.4.0`（id 487807914）附同名 zip（247,120 B）。
+- **测试口径**：全量 **76 项**（63 既有回归 + 9 项 v1.4.0 专项 + 4 项 v1.4.1 审计收尾回归），Chrome + Node 全启用环境 0 失败 0 错误；SSoT `build_extension.py --check` 零漂移。
+- v1.4.1 收尾修复（B.6 tiebreak / D.12a / D.12b）为 v1.4.0 发布后补丁，已发布 zip 为发布时点快照，未回填。

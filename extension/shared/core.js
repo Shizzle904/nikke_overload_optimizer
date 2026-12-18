@@ -4656,25 +4656,25 @@
           } else if (
             !is_primary_satisfied &&
             pri_count <= 2 &&
-            gear.lines[2] &&
-            gear.lines[2].attribute &&
-            this.secondary_attrs.includes(gear.lines[2].attribute) &&
-            !(gear.lines[2].attribute in this.target_counts) &&
-            gear.lines[2].tier >= this.secondary_min_tier
+            gear.lines.some(function (l) {
+              return l.attribute && self.secondary_attrs.includes(l.attribute) && !(l.attribute in self.target_counts) && l.tier >= self.secondary_min_tier;
+            })
           ) {
+            // D.12a: protect met secondary on ANY slot (1/2/3), aligned with allocate_targets_to_pieces any-slot claiming
             need_sec_cnt = 1;
           }
 
           secondary_needed_by_piece[p] = need_sec_cnt;
           if (need_sec_cnt > 0) {
             var sec_names = this.secondary_attrs.slice(0, 3).map(function (a) { return ATTRIBUTE_SHORT_CN[a] || a; }).join('/');
-            var sec_min_v = (TIER_VALUES[this.secondary_attrs[0]] || Array(15).fill(0.0))[this.secondary_min_tier - 1];
             var matching_sec = gear.lines.filter(function (l) {
               return l.attribute && self.secondary_attrs.includes(l.attribute) && !(l.attribute in self.target_counts);
             });
             var best_sec = matching_sec.length > 0
               ? matching_sec.reduce(function (best, cur) { return (cur.tier > best.tier ? cur : best); }, matching_sec[0])
               : null;
+            // D.12b: min_value follows the held best secondary's attribute (fallback to first secondary attr when none held)
+            var sec_min_v = (TIER_VALUES[(best_sec && best_sec.attribute) || this.secondary_attrs[0]] || Array(15).fill(0.0))[this.secondary_min_tier - 1];
             var sec_status = 'missing';
             if (present_sec_met >= need_sec_cnt) sec_status = 'satisfied';
             else if (present_sec_any >= need_sec_cnt) sec_status = 'upgrade';
@@ -5306,7 +5306,9 @@
         if (!valid) continue;
         var sum_mods = sub.reduce(function (s, p) { return s + pieces_analysis[p].plan.expected_modules; }, 0.0);
         var sum_keys = sub.reduce(function (s, p) { return s + pieces_analysis[p].plan.expected_keys; }, 0);
-        var rank_key = [Number(sum_mods.toFixed(4)), sum_keys, sub.length].concat(
+        // B.6 piece-order bias: on exact cost ties, prefer subsets with lower total potential; piece index order remains the final stable tiebreak
+        var pot_sum = sub.reduce(function (s, p) { var po = pieces_analysis[p].potential; return s + Number((po && po.score) || 0); }, 0.0);
+        var rank_key = [Number(sum_mods.toFixed(4)), sum_keys, sub.length, Number(pot_sum.toFixed(4))].concat(
           sub.map(function (p) { return PIECES.indexOf(p); })
         );
         if (best_rank === null || _cmpRank(rank_key, best_rank) < 0) {

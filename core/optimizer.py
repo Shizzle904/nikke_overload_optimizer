@@ -332,7 +332,9 @@ class OverloadOptimizer(PotentialAnalysisMixin, TargetAllocatorMixin):
 
             sum_mods = sum(pieces_analysis[p]["plan"]["expected_modules"] for p in sub)
             sum_keys = sum(pieces_analysis[p]["plan"]["expected_keys"] for p in sub)
-            rank_key = (round(sum_mods, 4), sum_keys, len(sub), tuple(PIECES.index(p) for p in sub))
+            # B.6 piece-order bias: on exact cost ties, prefer subsets with lower total potential (wash worse pieces, keep high-potential embryos); piece index order remains the final stable tiebreak
+            pot_sum = sum(float((pieces_analysis[p].get("potential") or {}).get("score", 0.0)) for p in sub)
+            rank_key = (round(sum_mods, 4), sum_keys, len(sub), round(pot_sum, 4), tuple(PIECES.index(p) for p in sub))
             if best_rank is None or rank_key < best_rank:
                 best_rank = rank_key
                 best_sub = sub

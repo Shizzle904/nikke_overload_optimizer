@@ -236,7 +236,9 @@
         if (!valid) continue;
         var sum_mods = sub.reduce(function (s, p) { return s + pieces_analysis[p].plan.expected_modules; }, 0.0);
         var sum_keys = sub.reduce(function (s, p) { return s + pieces_analysis[p].plan.expected_keys; }, 0);
-        var rank_key = [Number(sum_mods.toFixed(4)), sum_keys, sub.length].concat(
+        // B.6 piece-order bias: on exact cost ties, prefer subsets with lower total potential; piece index order remains the final stable tiebreak
+        var pot_sum = sub.reduce(function (s, p) { var po = pieces_analysis[p].potential; return s + Number((po && po.score) || 0); }, 0.0);
+        var rank_key = [Number(sum_mods.toFixed(4)), sum_keys, sub.length, Number(pot_sum.toFixed(4))].concat(
           sub.map(function (p) { return PIECES.indexOf(p); })
         );
         if (best_rank === null || _cmpRank(rank_key, best_rank) < 0) {

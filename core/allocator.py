@@ -333,17 +333,22 @@ class TargetAllocatorMixin:
                         need_sec_cnt = min(max_sec_on_piece, max(len(sec_assigned_on_p), present_sec_met + 1))
                 elif (
                     not is_primary_satisfied and len(pri_targets_on_p) <= 2
-                    and gear.lines[2].attribute and gear.lines[2].attribute in self.secondary_attrs
-                    and gear.lines[2].attribute not in self.target_counts and gear.lines[2].tier >= self.secondary_min_tier
+                    and any(
+                        l.attribute and l.attribute in self.secondary_attrs
+                        and l.attribute not in self.target_counts and l.tier >= self.secondary_min_tier
+                        for l in gear.lines
+                    )
                 ):
+                    # D.12a: protect met secondary on ANY slot (1/2/3), aligned with allocate_targets_to_pieces claiming any-slot secondaries
                     need_sec_cnt = 1
 
                 secondary_needed_by_piece[p] = need_sec_cnt
                 if need_sec_cnt > 0:
                     sec_names = "/".join(ATTRIBUTE_SHORT_CN.get(a, a) for a in self.secondary_attrs[:3])
-                    sec_min_v = TIER_VALUES.get(self.secondary_attrs[0], [0.0] * 15)[self.secondary_min_tier - 1]
                     matching_sec = [l for l in gear.lines if l.attribute in self.secondary_attrs and l.attribute not in self.target_counts]
                     best_sec = max(matching_sec, key=lambda x: x.tier, default=None)
+                    # D.12b: min_value follows the held best secondary's attribute (fallback to first secondary attr when none held)
+                    sec_min_v = TIER_VALUES.get(best_sec.attribute if best_sec else self.secondary_attrs[0], [0.0] * 15)[self.secondary_min_tier - 1]
                     sec_status = "satisfied" if present_sec_met >= need_sec_cnt else ("upgrade" if present_sec_any >= need_sec_cnt else "missing")
                     target_details[p].append({
                         "attr": "secondary_pool", "attr_short": f"副({sec_names})", "attr_name": f"副词条池 ({sec_names})",

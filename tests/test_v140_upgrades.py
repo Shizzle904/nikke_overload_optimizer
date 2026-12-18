@@ -124,6 +124,72 @@ class TestV140UpgradesAndParity(unittest.TestCase):
         py_res, _ = self._assert_py_js_parity(raw, {"elemental_damage": 4, "crit_damage": 2}, {"elemental_damage": 11, "crit_damage": 11})
         self.assertFalse(py_res["global_reallocation"]["active"])
 
+    def test_p0_smart_pinned_case4_speed_and_case5_ceiling(self):
+        # 复查报告 Case 4/5：S1 atk T2 白字倒挂 + S2 非目标永锁；基线 113.6(96/213) -> ceiling 99.8(90/170) 省 13.8 石 / P90 降 43
+        raw = {
+            "head": _gear([("atk", 2, "none"), ("def", 13, "module"), ("elemental_damage", 11, "none")]),
+            "torso": _gear([("atk", 2, "none"), ("hit_rate", 13, "module"), ("elemental_damage", 11, "none")]),
+            "arms": _gear([(None, 0, "none"), ("elemental_damage", 12, "none"), (None, 0, "none")]),
+            "legs": _gear([(None, 0, "none"), ("elemental_damage", 12, "none"), (None, 0, "none")]),
+        }
+        py_speed, _ = self._assert_py_js_parity(raw, {"elemental_damage": 4, "atk": 2}, {"elemental_damage": 11, "atk": 11}, strategy_mode="speed")
+        py_ceil, _ = self._assert_py_js_parity(raw, {"elemental_damage": 4, "atk": 2}, {"elemental_damage": 11, "atk": 11}, strategy_mode="ceiling")
+        self.assertTrue(py_speed["global_reallocation"]["active"])
+        self.assertTrue(py_ceil["global_reallocation"]["active"])
+        # speed 在改派之上叠加非对称 BnB（实测 87.8 < ceiling 99.8）
+        self.assertLess(py_speed["total_remaining_modules"], py_ceil["total_remaining_modules"])
+        self.assertLess(py_ceil["total_remaining_modules"], 100.0)
+        self.assertGreaterEqual(py_ceil["global_reallocation"]["ev_saving"], 13.0)
+        self.assertLessEqual(py_ceil["total_remaining_p90_modules"], 175)
+
+    def test_p0_smart_pinned_case6_charge_template(self):
+        # 复查报告 Case 6：蓄速模板 3优+2攻+2蓄速；基线 76.7(62/149) -> 47.7(38/96) 省 29.0 石 / P90 降 53
+        raw = {
+            "head": _gear([("charge_speed", 2, "none"), ("atk", 12, "none"), ("elemental_damage", 12, "none")]),
+            "torso": _gear([("charge_speed", 2, "none"), ("atk", 12, "none"), ("elemental_damage", 12, "none")]),
+            "arms": _gear([(None, 0, "none"), ("elemental_damage", 12, "none"), (None, 0, "none")]),
+            "legs": _gear([(None, 0, "none"), ("charge_speed", 2, "none"), (None, 0, "none")]),
+        }
+        py_res, _ = self._assert_py_js_parity(raw, {"elemental_damage": 3, "atk": 2, "charge_speed": 2}, {"elemental_damage": 11, "atk": 11, "charge_speed": 11}, strategy_mode="speed")
+        self.assertTrue(py_res["global_reallocation"]["active"])
+        self.assertGreaterEqual(py_res["global_reallocation"]["ev_saving"], 28.0)
+        self.assertLess(py_res["total_remaining_modules"], 50.0)
+        self.assertLessEqual(py_res["total_remaining_p90_modules"], 100)
+
+    def test_audit_d12a_secondary_protection_any_slot(self):
+        # D.12a 修复回归：槽1 与槽3 的已达标副词条同等保护（sec_needed=1），对齐 allocate 的任意槽认领
+        base_kw = dict(target_counts={"atk": 1}, min_tiers={"atk": 11}, lock_mode="smart", strategy_mode="speed",
+                       secondary_attrs=["crit_damage"], secondary_min_tier=11)
+        g_slot3 = {
+            "head": GearState([LineState("atk", 5, "none"), LineState(None, 0, "none"), LineState("crit_damage", 11, "none")]),
+            "torso": GearState([LineState(None, 0, "none")] * 3), "arms": GearState([LineState(None, 0, "none")] * 3), "legs": GearState([LineState(None, 0, "none")] * 3),
+        }
+        g_slot1 = {
+            "head": GearState([LineState("crit_damage", 11, "none"), LineState("atk", 5, "none"), LineState(None, 0, "none")]),
+            "torso": GearState([LineState(None, 0, "none")] * 3), "arms": GearState([LineState(None, 0, "none")] * 3), "legs": GearState([LineState(None, 0, "none")] * 3),
+        }
+        for tag, gs in (("slot3", g_slot3), ("slot1", g_slot1)):
+            opt = OverloadOptimizer(gear_set=gs, **base_kw)
+            pt = opt.allocate_targets_to_pieces()
+            proj = opt._project_global_stats_for_allocation(pt, opt.get_global_stats(), None)
+            _, _, sec_needed = opt.compute_effective_piece_targets(pt, proj)
+            self.assertEqual(pt["head"].get("crit_damage"), 11, f"{tag}: allocate did not claim secondary")
+            self.assertEqual(sec_needed["head"], 1, f"{tag}: secondary protection missing")
+
+    def test_audit_d12b_secondary_min_value_matches_held_attr(self):
+        # D.12b 修复回归：持 crit_rate T11(5.7) 时副详情 min_value 取 crit_rate 口径，不再硬编码 crit_damage 的 16.44
+        gs = {
+            "head": GearState([LineState("atk", 5, "none"), LineState(None, 0, "none"), LineState("crit_rate", 11, "none")]),
+            "torso": GearState([LineState(None, 0, "none")] * 3), "arms": GearState([LineState(None, 0, "none")] * 3), "legs": GearState([LineState(None, 0, "none")] * 3),
+        }
+        opt = OverloadOptimizer(gear_set=gs, target_counts={"atk": 1}, min_tiers={"atk": 11}, lock_mode="smart", strategy_mode="speed",
+                                secondary_attrs=["crit_damage", "crit_rate"], secondary_min_tier=11)
+        r = opt.compute_next_best_action()
+        rows = [d for d in r["piece_targets_details"]["head"] if d.get("is_secondary")]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["current_tier"], 11)
+        self.assertAlmostEqual(rows[0]["min_value"], 5.7, places=2)
+
     def test_p0_asymmetric_bnb_s1_speed_and_ceiling_isolation(self):
         # S1: 2 pieces satisfied (elem T12), 1 cheap 0-lock piece (arms: elem T5), 1 expensive 2-lock piece (legs: elem T5 + atk T13 + ammo T13)
         raw = {
