@@ -62,7 +62,13 @@
         if (card) card.style.display = (tab === "all" || tab === p) ? "" : "none";
       });
 
-      if (state.optimizationResult) renderGearCards();
+      if (state.optimizationResult) {
+        const res = state.optimizationResult;
+        state.pieces.forEach((p) => {
+          const card = document.getElementById(`gear-card-${p}`);
+          if (card) renderSinglePieceCostDetail(card, p, (res.piece_cost_budgets || {})[p], res);
+        });
+      }
     }
 
     function renderGearCards() {

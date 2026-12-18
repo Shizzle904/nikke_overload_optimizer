@@ -332,12 +332,60 @@
   }
 
   /** Convolve independent shifted PMFs over sparse nonzero support up to max_cap. */
+  /** Precompute roots of unity for iterative radix-2 FFT. */
+  function fft_make_twiddle(n) {
+    var wr = new Float64Array(n), wi = new Float64Array(n);
+    for (var k = 0; k < n; k++) { var ang = -2 * Math.PI * k / n; wr[k] = Math.cos(ang); wi[k] = Math.sin(ang); }
+    return { wr: wr, wi: wi };
+  }
+
+  /** In-place iterative radix-2 Cooley-Tukey FFT on real/imag Float64Arrays (length power of two). */
+  function fft_transform(re, im, inv, tw) {
+    var n = re.length;
+    for (var i = 1, j = 0; i < n; i++) {
+      var bit = n >> 1;
+      for (; j & bit; bit >>= 1) j ^= bit;
+      j ^= bit;
+      if (i < j) { var tr = re[i]; re[i] = re[j]; re[j] = tr; var ti = im[i]; im[i] = im[j]; im[j] = ti; }
+    }
+    for (var len = 2; len <= n; len <<= 1) {
+      var half = len >> 1, step = n / len;
+      for (var i2 = 0; i2 < n; i2 += len) {
+        for (var j2 = 0, k2 = 0; j2 < half; j2++, k2 += step) {
+          var wr = tw.wr[k2], wim = inv ? -tw.wi[k2] : tw.wi[k2];
+          var oe = re[i2 + j2 + half], oi = im[i2 + j2 + half];
+          var tre = oe * wr - oi * wim, tim = oe * wim + oi * wr;
+          re[i2 + j2 + half] = re[i2 + j2] - tre; im[i2 + j2 + half] = im[i2 + j2] - tim;
+          re[i2 + j2] += tre; im[i2 + j2] += tim;
+        }
+      }
+    }
+    if (inv) { for (var i3 = 0; i3 < n; i3++) { re[i3] /= n; im[i3] /= n; } }
+  }
+
+  /** Convolve two dense Float64Arrays via FFT, returning first `out_len` samples. */
+  function fft_convolve(a, b, out_len) {
+    var n = a.length + b.length - 1;
+    var sz = 1; while (sz < n) sz <<= 1;
+    var tw = fft_make_twiddle(sz);
+    var ar = new Float64Array(sz), ai = new Float64Array(sz), br = new Float64Array(sz), bi = new Float64Array(sz);
+    ar.set(a); br.set(b);
+    fft_transform(ar, ai, false, tw);
+    fft_transform(br, bi, false, tw);
+    for (var i = 0; i < sz; i++) { var tr = ar[i] * br[i] - ai[i] * bi[i]; ai[i] = ar[i] * bi[i] + ai[i] * br[i]; ar[i] = tr; }
+    fft_transform(ar, ai, true, tw);
+    var out = new Float64Array(Math.min(out_len, sz));
+    out.set(ar.subarray(0, out.length));
+    return out;
+  }
+
+  /** Convolve independent shifted PMFs over sparse nonzero support up to max_cap.
+   *  Wide supports (>=128) use O(n log n) FFT (exact to ~1e-14, identical quantiles); narrow keep scalar sparse. */
   function convolve_sparse_pmfs(pairs, max_cap) {
     if (!pairs || pairs.length === 0) return { pmf: [1.0], shift: 0 };
     var cap = Math.max(0, (max_cap === undefined || max_cap === null) ? 4000 : (max_cap | 0));
     var total_shift = 0;
-    var cur_pmf = null;
-    var cur_lo = 0;
+    var cur = null;
     var cur_hi = 0;
 
     for (var pi = 0; pi < pairs.length; pi++) {
@@ -348,50 +396,38 @@
       if (!pmf || pmf.length === 0) continue;
 
       var limit = Math.min(cap, pmf.length - 1);
-      var nz_idx = [];
-      var nz_val = [];
-      for (var j = 0; j <= limit; j++) {
-        var v = pmf[j];
-        if (v > 1e-12) {
-          nz_idx.push(j);
-          nz_val.push(v);
-        }
-      }
-      if (nz_idx.length === 0) continue;
+      var last_nz = -1;
+      for (var j = limit; j >= 0; j--) { if (pmf[j] > 1e-12) { last_nz = j; break; } }
+      if (last_nz < 0) continue;
+      var hi_b = last_nz;
+      var b = new Float64Array(hi_b + 1);
+      for (var j2 = 0; j2 <= limit; j2++) { var v = pmf[j2]; if (v > 1e-12) b[j2] = v; }
 
-      if (cur_pmf === null) {
-        var hi0 = nz_idx[nz_idx.length - 1];
-        cur_pmf = new Float64Array(hi0 + 1);
-        for (var k = 0; k < nz_idx.length; k++) {
-          cur_pmf[nz_idx[k]] = nz_val[k];
-        }
-        cur_lo = nz_idx[0];
-        cur_hi = hi0;
-        continue;
-      }
+      if (cur === null) { cur = b; cur_hi = hi_b; continue; }
 
-      var hi_b = nz_idx[nz_idx.length - 1];
       var next_hi = Math.min(cap, cur_hi + hi_b);
-      var nxt = new Float64Array(next_hi + 1);
-      var iMax = Math.min(cur_hi, cap);
-      var nzLen = nz_idx.length;
-      for (var i = cur_lo; i <= iMax; i++) {
-        var va = cur_pmf[i];
-        if (va <= 1e-12) continue;
-        var rem = cap - i;
-        for (var nj = 0; nj < nzLen; nj++) {
-          var jb = nz_idx[nj];
-          if (jb > rem) break;
-          nxt[i + jb] += va * nz_val[nj];
+      if (cur.length + b.length - 1 >= 128) {
+        cur = fft_convolve(cur, b, next_hi + 1);
+      } else {
+        var nxt = new Float64Array(next_hi + 1);
+        for (var i = 0; i <= Math.min(cur_hi, cap); i++) {
+          var va = cur[i];
+          if (va <= 1e-12) continue;
+          var rem = cap - i;
+          for (var jb = 0; jb <= hi_b; jb++) {
+            if (jb > rem) break;
+            var vb = b[jb];
+            if (vb <= 1e-12) continue;
+            nxt[i + jb] += va * vb;
+          }
         }
+        cur = nxt;
       }
-      cur_pmf = nxt;
-      cur_lo = Math.min(cap, cur_lo + nz_idx[0]);
       cur_hi = next_hi;
     }
 
-    if (cur_pmf === null) return { pmf: [1.0], shift: total_shift };
-    return { pmf: cur_pmf, shift: total_shift };
+    if (cur === null) return { pmf: [1.0], shift: total_shift };
+    return { pmf: cur, shift: total_shift };
   }
 
   var pmfMath = {

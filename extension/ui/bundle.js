@@ -1044,6 +1044,12 @@
   ns.createTargetsPanel = function createTargetsPanel(ctx) {
     const { state, actions } = ctx;
 
+    let _optDebounceTimer = null;
+    function _debouncedOptimize() {
+      if (_optDebounceTimer) clearTimeout(_optDebounceTimer);
+      _optDebounceTimer = setTimeout(() => { _optDebounceTimer = null; actions.triggerOptimize(); }, 200);
+    }
+
     function renderTemplates() {
       const container = document.getElementById("template-pills-container");
       if (!container) return;
@@ -1076,7 +1082,7 @@
 
       renderTemplates();
       renderCustomTargetsList();
-      actions.triggerOptimize();
+      _debouncedOptimize();
       actions.saveCurrentCharacterData();
       actions.showToast(`已应用预设目标【${tpl.name}】！`);
     }
@@ -1204,7 +1210,7 @@
         actions.showToast(`已启用副词条【${state.attributes[attr] || attr}】`);
       }
       renderSecondaryTargetsUI();
-      actions.triggerOptimize();
+      _debouncedOptimize();
       actions.saveCurrentCharacterData();
     }
 
@@ -1293,7 +1299,7 @@
 
       renderTemplates();
       renderCustomTargetsList();
-      actions.triggerOptimize();
+      _debouncedOptimize();
       actions.saveCurrentCharacterData();
     }
 
@@ -1315,7 +1321,7 @@
       state.activeTemplateId = "custom";
       renderTemplates();
       renderCustomTargetsList();
-      actions.triggerOptimize();
+      _debouncedOptimize();
       actions.saveCurrentCharacterData();
     }
 
@@ -1324,7 +1330,7 @@
       state.activeTemplateId = "custom";
       renderTemplates();
       renderCustomTargetsList();
-      actions.triggerOptimize();
+      _debouncedOptimize();
       actions.saveCurrentCharacterData();
     }
 
@@ -1349,7 +1355,7 @@
 
       renderTemplates();
       renderCustomTargetsList();
-      actions.triggerOptimize();
+      _debouncedOptimize();
       actions.saveCurrentCharacterData();
     }
 
@@ -1360,7 +1366,7 @@
 
       renderTemplates();
       renderCustomTargetsList();
-      actions.triggerOptimize();
+      _debouncedOptimize();
       actions.saveCurrentCharacterData();
     }
 
@@ -1549,7 +1555,13 @@
         if (card) card.style.display = (tab === "all" || tab === p) ? "" : "none";
       });
 
-      if (state.optimizationResult) renderGearCards();
+      if (state.optimizationResult) {
+        const res = state.optimizationResult;
+        state.pieces.forEach((p) => {
+          const card = document.getElementById(`gear-card-${p}`);
+          if (card) renderSinglePieceCostDetail(card, p, (res.piece_cost_budgets || {})[p], res);
+        });
+      }
     }
 
     function renderGearCards() {
@@ -2693,14 +2705,21 @@
       }
     }
 
+    let _optDebounceTimer = null;
+    function triggerOptimizeDebounced() {
+      if (_optDebounceTimer) clearTimeout(_optDebounceTimer);
+      _optDebounceTimer = setTimeout(() => { _optDebounceTimer = null; triggerOptimize(); }, 200);
+    }
+
     function onInventoryInputChange(type, val) {
       state.inventory[type] = Math.max(0, parseInt(val, 10) || 0);
       actions.StorageManager.save();
-      triggerOptimize();
+      triggerOptimizeDebounced();
     }
 
     return {
       triggerOptimize,
+      triggerOptimizeDebounced,
       renderRecommendation,
       onInventoryInputChange
     };

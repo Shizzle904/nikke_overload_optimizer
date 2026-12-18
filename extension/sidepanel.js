@@ -133,6 +133,7 @@
 
   const A = ctx.actions;
   const StorageManager = A.StorageManager;
+  window.NIKKE_SP_ACTIONS = A;
 
   // Initialize UI & Event Listeners
   function init() {

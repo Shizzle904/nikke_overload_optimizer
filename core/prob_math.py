@@ -7,6 +7,11 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from .config_loader import load_game_rules
 
+try:
+    import numpy as _np
+except ImportError:  # pragma: no cover - numpy is optional; pure-Python sparse fallback used
+    _np = None
+
 _RULES = load_game_rules()
 _V3 = _RULES["v3_strategy"]
 
@@ -398,19 +403,30 @@ def convolve_sparse_pmfs(
 
         hi_b = nz[-1][0]
         next_hi = min(cap, cur_hi + hi_b)
-        nxt = [0.0] * (next_hi + 1)
-        for i in range(cur_lo, min(cur_hi, cap) + 1):
-            va = cur_pmf[i]
-            if va <= 1e-12:
-                continue
-            rem = cap - i
-            for j, vb in nz:
-                if j > rem:
-                    break
-                nxt[i + j] += va * vb
-        cur_pmf = nxt
-        cur_lo = min(cap, cur_lo + nz[0][0])
-        cur_hi = next_hi
+        if _np is not None:
+            # Dense numpy convolution: identical index arithmetic to the sparse loop below,
+            # O(cap^2) in C instead of Python. Truncation at next_hi preserves tail semantics.
+            b = [0.0] * (hi_b + 1)
+            for j, v in nz:
+                b[j] = v
+            conv = _np.convolve(_np.asarray(cur_pmf, dtype=_np.float64), _np.asarray(b, dtype=_np.float64))
+            cur_pmf = conv[: next_hi + 1].tolist()
+            cur_hi = next_hi
+            cur_lo = min(cap, cur_lo + nz[0][0])
+        else:
+            nxt = [0.0] * (next_hi + 1)
+            for i in range(cur_lo, min(cur_hi, cap) + 1):
+                va = cur_pmf[i]
+                if va <= 1e-12:
+                    continue
+                rem = cap - i
+                for j, vb in nz:
+                    if j > rem:
+                        break
+                    nxt[i + j] += va * vb
+            cur_pmf = nxt
+            cur_lo = min(cap, cur_lo + nz[0][0])
+            cur_hi = next_hi
 
     if cur_pmf is None:
         return [1.0], total_shift

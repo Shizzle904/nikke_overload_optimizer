@@ -377,14 +377,21 @@
       }
     }
 
+    let _optDebounceTimer = null;
+    function triggerOptimizeDebounced() {
+      if (_optDebounceTimer) clearTimeout(_optDebounceTimer);
+      _optDebounceTimer = setTimeout(() => { _optDebounceTimer = null; triggerOptimize(); }, 200);
+    }
+
     function onInventoryInputChange(type, val) {
       state.inventory[type] = Math.max(0, parseInt(val, 10) || 0);
       actions.StorageManager.save();
-      triggerOptimize();
+      triggerOptimizeDebounced();
     }
 
     return {
       triggerOptimize,
+      triggerOptimizeDebounced,
       renderRecommendation,
       onInventoryInputChange
     };

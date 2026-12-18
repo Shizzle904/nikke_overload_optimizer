@@ -17,6 +17,12 @@
   ns.createTargetsPanel = function createTargetsPanel(ctx) {
     const { state, actions } = ctx;
 
+    let _optDebounceTimer = null;
+    function _debouncedOptimize() {
+      if (_optDebounceTimer) clearTimeout(_optDebounceTimer);
+      _optDebounceTimer = setTimeout(() => { _optDebounceTimer = null; actions.triggerOptimize(); }, 200);
+    }
+
     function renderTemplates() {
       const container = document.getElementById("template-pills-container");
       if (!container) return;
@@ -49,7 +55,7 @@
 
       renderTemplates();
       renderCustomTargetsList();
-      actions.triggerOptimize();
+      _debouncedOptimize();
       actions.saveCurrentCharacterData();
       actions.showToast(`已应用预设目标【${tpl.name}】！`);
     }
@@ -177,7 +183,7 @@
         actions.showToast(`已启用副词条【${state.attributes[attr] || attr}】`);
       }
       renderSecondaryTargetsUI();
-      actions.triggerOptimize();
+      _debouncedOptimize();
       actions.saveCurrentCharacterData();
     }
 
@@ -266,7 +272,7 @@
 
       renderTemplates();
       renderCustomTargetsList();
-      actions.triggerOptimize();
+      _debouncedOptimize();
       actions.saveCurrentCharacterData();
     }
 
@@ -288,7 +294,7 @@
       state.activeTemplateId = "custom";
       renderTemplates();
       renderCustomTargetsList();
-      actions.triggerOptimize();
+      _debouncedOptimize();
       actions.saveCurrentCharacterData();
     }
 
@@ -297,7 +303,7 @@
       state.activeTemplateId = "custom";
       renderTemplates();
       renderCustomTargetsList();
-      actions.triggerOptimize();
+      _debouncedOptimize();
       actions.saveCurrentCharacterData();
     }
 
@@ -322,7 +328,7 @@
 
       renderTemplates();
       renderCustomTargetsList();
-      actions.triggerOptimize();
+      _debouncedOptimize();
       actions.saveCurrentCharacterData();
     }
 
@@ -333,7 +339,7 @@
 
       renderTemplates();
       renderCustomTargetsList();
-      actions.triggerOptimize();
+      _debouncedOptimize();
       actions.saveCurrentCharacterData();
     }
 
