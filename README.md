@@ -68,7 +68,7 @@ python scripts/build_extension.py --check
 # 单独运行 46 组全阶段配置矩阵与无头 Chrome Py↔JS 一致性测试
 python -m unittest tests.test_24_config_matrix -v
 
-# 运行全量 Python 算法 + 无头 Chrome 扩展端到端测试（共 63 项用例）
+# 运行全量 Python 算法 + 无头 Chrome 扩展端到端测试（共 72 项用例：63 项既有回归 + 9 项 v1.4.0 专项）
 python -m unittest discover -s tests -v
 ```
 
@@ -77,7 +77,7 @@ python -m unittest discover -s tests -v
 所有代码修改、Bug 修复与版本发布必须严格执行以下 4 项验证规矩：
 
 1. **双端同步与漂移零容忍**：凡涉及核心算法或配置规则（`config/game_rules.json`）的改动，必须同步更新 Python `core/` 与扩展前端 `extension/shared/core/`，并运行 `python scripts/build_extension.py` 及 `python scripts/build_extension.py --check` 确保零漂移通过。
-2. **静态语法与全量单测全绿**：提交前必须执行 `python -m py_compile` 及全量 `python -m unittest discover -s tests -v`（全部 63 项用例零跳过全通过）。
+2. **静态语法与全量单测全绿**：提交前必须执行 `python -m py_compile` 及全量 `python -m unittest discover -s tests -v`（全部 72 项用例零跳过全通过）。
 3. **46 组全阶段配置矩阵 Py↔JS 强一致回归**：任何调度、锁位、跨件改派或概率模型调整后，必须运行 `python -m unittest tests.test_24_config_matrix -v`，覆盖开荒期、阶段一锁位边界、阶段二混锁/低阶不锁、全局总和折算与跨件改派、副词条保护与背包 CDF 单调性等 46 组场景，验证推荐件、动作、推荐锁位、预警状态、期望消耗与分位数在 Python 与无头 Chrome JS 扩展端严格一致；每修复一类真实场景 Bug 须同步沉淀对应矩阵用例。
 4. **构建产物与敏感/压缩包隔离**：本地根目录下打包测试用的 `extension.zip`、`*.crx`、`*.pem` 与 `dist/` 构建产物仅限本地保留与测试，已写入 `.gitignore`，严禁纳入 Git 历史或推送到远端仓库。
 
