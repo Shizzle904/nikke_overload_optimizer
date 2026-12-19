@@ -6,6 +6,7 @@
 
 | 版本 | 发布日期 | 核心主题 | 详细更新文档 |
 | :--- | :--- | :--- | :--- |
+| **v1.4.1** | 2026-12-19 | v1.4.0 审计收尾（副词条任意槽保护 / `min_value` 按持有属性 / 子集 tiebreak 潜分）+ 卷积魔改（numpy dense 278× / FFT 3.5×）+ UI 输入 debounce（10×）与 tab 详情精简重绘（1.7×） | [RELEASE_NOTES_v1.4.1.md](docs/releases/RELEASE_NOTES_v1.4.1.md) |
 | **v1.4.0** | 2026-12-18 | 条件化 `smart_pinned`、四件套非对称配阶轻量 BnB、Stage-2 联合马尔可夫、`smart` 未来步永锁 PMF 同步与目标感知潜分分析 | [RELEASE_NOTES_v1.4.0.md](docs/releases/RELEASE_NOTES_v1.4.0.md) |
 | **v1.3.3** | 2026-11-27 | 副词条死锁、鸽巢永锁、跨件最小子集计费、Stage-1 副池扣减等 7 项双端算法修复与全量 63 项测试 | [RELEASE_NOTES_v1.3.3.md](docs/releases/RELEASE_NOTES_v1.3.3.md) |
 | **v1.3.2** | 2026-11-24 | 两阶段智能降锁、去幽灵总和滞回跨件改派、BlablaLink 延时防漏读与 46 组全阶段双端回归矩阵 | [RELEASE_NOTES_v1.3.2.md](docs/releases/RELEASE_NOTES_v1.3.2.md) |
@@ -17,6 +18,13 @@
 ---
 
 ## 版本变更精简记录
+
+### [v1.4.1] — 2026-12-19
+**v1.4.0 审计收尾、卷积性能魔改与 UI 交互优化**
+- **审计收尾（双端同步）**：D.12a `compute_effective_piece_targets` 未达标主词条分支改为任意槽(1/2/3)达标副词条均保护，对齐 `allocate_targets_to_pieces` 任意槽认领（实测槽1 `crit_damage T11` 的 `sec_needed` 0→1，副详情行不再消失）；D.12b 副详情 `min_value` 按当前持有最佳副词条属性取值（持 `crit_rate T11` 时 16.44→5.7）；B.6 `_select_sufficient_unmet_subset` 成本平局加入潜分总和升序 tiebreak（先洗低潜件、保高潜胚子）。沉淀 case4/5、case6、d12a、d12b 四项回归。
+- **卷积魔改**：Python `convolve_sparse_pmfs` → numpy dense O(N²) C 卷积（S4 3×T15 端到端 360.9→18.3ms，**19.7×**，保真 max_abs_diff 1.17e-14、P50/P90 分位数逐位相同）；JS → 旋转因子表 radix-2 FFT，宽支撑(≥128) O(N log N)、窄支撑保留标量稀疏（S4 端到端 7.33→3.67ms，**2.0×**，0 漂移）。Python↔JS parity 76/76 绿。
+- **UI 交互**：输入类触发（inventory / target count / tier / secondary toggle / add-remove row）200ms trailing debounce，10 次快速变更合并为 1 次 compute（**10×**）；`setGearTab` 仅刷新激活件详情面板（`renderSinglePieceCostDetail`）不重建全 4 卡 innerHTML（**1.7×**）。`onSecondaryMinTierChange` 保留同步以兼容 headless 探针同步读取。
+- 全量 **76 项**测试绿（含 neon headless Chrome 探针、UI viewport/collapse、Python↔JS parity），SSoT `build_extension.py --check` 零漂移。
 
 ### [v1.4.0] — 2026-12-18
 **跨件调度升级、非对称配阶 BnB、Stage-2 联合马尔可夫与 `smart` 未来步永锁同步**
