@@ -10,6 +10,7 @@
   var PMF = ns.pmf_math || (typeof require === 'function' ? require('./pmf_math.js') : {});
   var S1 = ns.stage1_dag || (typeof require === 'function' ? require('./stage1_dag.js') : {});
   var S2 = ns.stage2_markov || (typeof require === 'function' ? require('./stage2_markov.js') : {});
+  var S2P = ns.s2_policy || (typeof require === 'function' ? require('./s2_policy.js') : {});
 
   var REROLL_MODULE_COST = C.REROLL_MODULE_COST;
   var CUSTOM_LOCK_KEY_COST = C.CUSTOM_LOCK_KEY_COST;
@@ -25,6 +26,9 @@
 
   var _GEAR_ACTION_LRU = new Map();
   var _GEAR_ACTION_LRU_MAX = 128;
+  // Target lines at/above this tier trigger the "high-tier discard" notice (and optional protection)
+  var HIGH_TIER_PROTECT = 13;
+  var ATTRIBUTE_SHORT_CN = C.ATTRIBUTE_SHORT_CN || {};
 
   /** Evaluates optimal reroll actions, EV lock types, and exact PMF cost budgets for one gear piece. */
   class SingleGearDPSolver {
@@ -39,7 +43,8 @@
       inventory_keys = null,
       attr_urgencies = null,
       floor_safe_attrs = null,
-      floor_required_tiers = null
+      floor_required_tiers = null,
+      protect_high_tier = false
     ) {
       this.target_attrs = Object.assign({}, target_attrs || {});
       this.target_keys = Object.keys(this.target_attrs);
@@ -54,6 +59,7 @@
       this.attr_urgencies = Object.assign({}, attr_urgencies || {});
       this.floor_safe_attrs = new Set(floor_safe_attrs || []);
       this.floor_required_tiers = Object.assign({}, floor_required_tiers || {});
+      this.protect_high_tier = Boolean(protect_high_tier);
     }
 
     /** Determine lock_type ('key' vs 'module') per selected slot via EV break-even analysis. */
@@ -583,7 +589,8 @@
         safeSig,
         freqSig,
         this.inventory_modules === null || this.inventory_modules === undefined ? 'null' : String(this.inventory_modules),
-        this.inventory_keys === null || this.inventory_keys === undefined ? 'null' : String(this.inventory_keys)
+        this.inventory_keys === null || this.inventory_keys === undefined ? 'null' : String(this.inventory_keys),
+        this.protect_high_tier ? 'pht' : 'free'
       ].join('#');
     }
 
@@ -620,6 +627,7 @@
         };
       } else {
         var act = this.are_attributes_present(gear) ? 'reset_attributes' : 'change_effects';
+        var high_tier_discard = null;
         var ranked_locks = this._rank_keeper_lines(gear, act);
         var locks_set = new Set(ranked_locks);
         var allow_unlock_perm = [];
@@ -635,118 +643,120 @@
           );
         };
 
+        var cost_data;
+        var _cmpTuples = function (a, b) {
+          for (var ti = 0; ti < Math.min(a.length, b.length); ti++) {
+            if (a[ti] !== b[ti]) return a[ti] - b[ti];
+          }
+          return a.length - b.length;
+        };
+
         if (act === 'change_effects') {
           var all_perm_indices = [];
           gear.lines.forEach(function (l, idx) {
             if (l && l.lock_type === 'module') all_perm_indices.push(idx);
           });
-          all_perm_indices.forEach(function (idx) {
-            if (!locks_set.has(idx)) mandatory_unlock_perm.add(idx);
-          });
           var max_nontarget_locks = Math.max(0, 3 - (this.target_keys.length + this.secondary_needed));
-          var nontarget_locked = Array.from(locks_set)
-            .filter(function (idx) { return !_is_assigned_target(gear.lines[idx]); })
-            .sort(function (a, b) {
-              return (gear.lines[a].tier - gear.lines[b].tier) || (a - b);
+
+          var candidate_slots = [];
+          gear.lines.forEach(function (l, idx) {
+            if (l && l.attribute && (_is_assigned_target(l) || l.lock_type === 'module')) {
+              candidate_slots.push(idx);
+            }
+          });
+          if (this.strategy_mode === 'ceiling') {
+            candidate_slots = candidate_slots.filter(function (idx) {
+              return !(idx === 0 && gear.lines[idx].lock_type !== 'module' && gear.lines[idx].tier < 12);
             });
-          while (nontarget_locked.length > max_nontarget_locks) {
-            var drop_idx = nontarget_locked.shift();
-            locks_set.delete(drop_idx);
-            if (gear.lines[drop_idx] && gear.lines[drop_idx].lock_type === 'module') {
-              mandatory_unlock_perm.add(drop_idx);
-            }
           }
-          allow_unlock_perm = Array.from(mandatory_unlock_perm).sort(function (a, b) { return a - b; });
-        }
 
-        var cost_data = this.evaluate_lock_candidate_cost(gear, locks_set, act, null, skip_pmf);
-
-        if (act === 'change_effects' && locks_set.size >= 1) {
-          var orig_locks = new Set(locks_set);
-          var _cmpTuples = function (a, b) {
-            for (var ti = 0; ti < Math.min(a.length, b.length); ti++) {
-              if (a[ti] !== b[ti]) return a[ti] - b[ti];
+          var legal_subsets = [];
+          var n_c = candidate_slots.length;
+          for (var m = 0; m < (1 << n_c); m++) {
+            var subArr = [];
+            for (var b = 0; b < n_c; b++) {
+              if ((m >> b) & 1) subArr.push(candidate_slots[b]);
             }
-            return a.length - b.length;
+            if (subArr.length > 2) continue;
+            var nt_cnt = 0;
+            for (var ni = 0; ni < subArr.length; ni++) {
+              if (!_is_assigned_target(gear.lines[subArr[ni]])) nt_cnt += 1;
+            }
+            if (nt_cnt > max_nontarget_locks) continue;
+            subArr.sort(function (a, b) { return a - b; });
+            legal_subsets.push({ arr: subArr, set: new Set(subArr) });
+          }
+          if (legal_subsets.length === 0) {
+            legal_subsets.push({ arr: [], set: new Set() });
+          }
+
+          var lambda_eff = compute_effective_exchange_rate(this.inventory_modules, this.inventory_keys, 20.0);
+          var high_idx = candidate_slots.filter(function (idx) {
+            return _is_assigned_target(gear.lines[idx]) && gear.lines[idx].tier >= HIGH_TIER_PROTECT;
+          }).sort(function (a, b) { return a - b; });
+          var _keptHigh = function (set) {
+            var c = 0;
+            for (var hi = 0; hi < high_idx.length; hi++) if (set.has(high_idx[hi])) c += 1;
+            return c;
           };
-
-          var cand_by_key = {};
-          var orig_arr = Array.from(orig_locks).sort(function (a, b) { return a - b; });
-          var non_target_droppable = orig_arr.filter(function (idx) {
-            return !_is_assigned_target(gear.lines[idx]) && gear.lines[idx].tier < 12;
-          });
-          if (non_target_droppable.length > 0) {
-            var nt_drop_set = new Set(non_target_droppable);
-            var sub_nt = new Set(orig_arr.filter(function (idx) { return !nt_drop_set.has(idx); }));
-            var nt_key = Array.from(sub_nt).sort(function (a, b) { return a - b; });
-            cand_by_key[nt_key.join(',')] = { keyArr: nt_key, set: sub_nt };
-          }
-
-          var s3_is_target = Boolean(gear.lines.length > 2 && _is_assigned_target(gear.lines[2]));
-          if (
-            (this.target_keys.length + this.secondary_needed) >= 3 &&
-            !orig_locks.has(2) &&
-            !s3_is_target
-          ) {
-            var maxMask = (1 << orig_arr.length) - 1;
-            for (var mask = 0; mask < maxMask; mask++) {
-              var subArr = [];
-              for (var bit = 0; bit < orig_arr.length; bit++) {
-                if ((mask >> bit) & 1) subArr.push(orig_arr[bit]);
-              }
-              var subSet = new Set(subArr);
-              var allDroppable = orig_arr.every(function (d) {
-                return subSet.has(d) || gear.lines[d].tier < 12;
-              });
-              if (allDroppable) {
-                cand_by_key[subArr.join(',')] = { keyArr: subArr, set: subSet };
-              }
-            }
-          }
-
-          var candEntries = Object.values(cand_by_key).sort(function (a, b) {
-            return (a.keyArr.length - b.keyArr.length) || _cmpTuples(a.keyArr, b.keyArr);
-          });
-
+          var max_kept_high = 0;
+          for (var mk = 0; mk < legal_subsets.length; mk++) max_kept_high = Math.max(max_kept_high, _keptHigh(legal_subsets[mk].set));
           var best_choice = null;
-          for (var ci = 0; ci < candEntries.length; ci++) {
-            var entry = candEntries[ci];
-            var cand_set = entry.set;
-            var cand_cost = this.evaluate_lock_candidate_cost(gear, cand_set, 'change_effects', null, skip_pmf);
-            var dropped = orig_arr.filter(function (idx) { return !cand_set.has(idx); });
-            var dropped_perm_cnt = dropped.filter(function (idx) {
-              return gear.lines[idx].lock_type === 'module';
-            }).length;
-            var margin = dropped_perm_cnt > 0 ? (1.5 * dropped_perm_cnt) : 0.5;
-            if (
-              cand_cost.stage1_modules < cost_data.stage1_modules &&
-              cand_cost.expected_modules + margin < cost_data.expected_modules
-            ) {
-              var candP90 = cand_cost.cost_budget && cand_cost.cost_budget.graduation
-                ? cand_cost.cost_budget.graduation.p90_modules
-                : 0;
-              var rank_key = [
-                cand_cost.expected_modules,
-                candP90,
-                dropped_perm_cnt,
-                cand_set.size
-              ].concat(entry.keyArr);
-              if (best_choice === null || _cmpTuples(rank_key, best_choice.rank_key) < 0) {
-                best_choice = { rank_key: rank_key, set: cand_set, cost: cand_cost };
+          var best_keep_choice = null;
+          for (var ci = 0; ci < legal_subsets.length; ci++) {
+            var subObj = legal_subsets[ci];
+            var cand_cost = this.evaluate_lock_candidate_cost(gear, subObj.set, 'change_effects', null, skip_pmf);
+            var dropped_perm_cnt = 0;
+            for (var pi = 0; pi < all_perm_indices.length; pi++) {
+              if (!subObj.set.has(all_perm_indices[pi])) dropped_perm_cnt += 1;
+            }
+            var eff_score = cand_cost.expected_modules + (cand_cost.expected_keys / Math.max(1.0, lambda_eff)) + 1.5 * dropped_perm_cnt;
+            var candP90 = cand_cost.cost_budget && cand_cost.cost_budget.graduation
+              ? cand_cost.cost_budget.graduation.p90_modules
+              : 0;
+            var rank_key = [
+              Math.round(eff_score * 10000) / 10000,
+              cand_cost.expected_modules,
+              candP90,
+              dropped_perm_cnt,
+              subObj.arr.length
+            ].concat(subObj.arr);
+            if (best_choice === null || _cmpTuples(rank_key, best_choice.rank_key) < 0) {
+              best_choice = { rank_key: rank_key, set: subObj.set, arr: subObj.arr, cost: cand_cost };
+            }
+            if (high_idx.length > 0 && _keptHigh(subObj.set) === max_kept_high) {
+              if (best_keep_choice === null || _cmpTuples(rank_key, best_keep_choice.rank_key) < 0) {
+                best_keep_choice = { rank_key: rank_key, set: subObj.set, arr: subObj.arr, cost: cand_cost };
               }
             }
           }
-
-          if (best_choice !== null) {
-            locks_set = best_choice.set;
-            cost_data = best_choice.cost;
-            var unlockSet = new Set(mandatory_unlock_perm);
-            orig_arr.forEach(function (idx) {
-              if (!locks_set.has(idx) && gear.lines[idx].lock_type === 'module') unlockSet.add(idx);
-            });
-            allow_unlock_perm = Array.from(unlockSet).sort(function (a, b) { return a - b; });
+          var free_choice = best_choice;
+          var dropped_high = high_idx.filter(function (idx) { return !free_choice.set.has(idx); });
+          var protectedHT = Boolean(this.protect_high_tier && dropped_high.length > 0 && best_keep_choice !== null);
+          if (protectedHT) best_choice = best_keep_choice;
+          if (dropped_high.length > 0 && best_keep_choice !== null && best_keep_choice.arr.join(',') !== free_choice.arr.join(',')) {
+            high_tier_discard = {
+              active: true,
+              protected: protectedHT,
+              slots: dropped_high.map(function (idx) {
+                var at = gear.lines[idx].attribute;
+                return { slot: idx, attr: at, attr_short: ATTRIBUTE_SHORT_CN[at] || at, tier: parseInt(gear.lines[idx].tier, 10) };
+              }),
+              free_locks: free_choice.arr.slice(),
+              keep_locks: best_keep_choice.arr.slice(),
+              free_expected_modules: free_choice.cost.expected_modules,
+              keep_expected_modules: best_keep_choice.cost.expected_modules,
+              saving_modules: Math.round((best_keep_choice.cost.expected_modules - free_choice.cost.expected_modules) * 10) / 10
+            };
           }
-        } else if (act === 'reset_attributes' && locks_set.size >= 1) {
+          locks_set = best_choice.set;
+          cost_data = best_choice.cost;
+          allow_unlock_perm = all_perm_indices
+            .filter(function (idx) { return !locks_set.has(idx); })
+            .sort(function (a, b) { return a - b; });
+        } else {
+          cost_data = this.evaluate_lock_candidate_cost(gear, locks_set, act, null, skip_pmf);
+          if (locks_set.size >= 1) {
           var orig_locks_r = new Set(locks_set);
           var orig_arr_r = Array.from(orig_locks_r).sort(function (a, b) { return a - b; });
           var droppableSet = new Set(orig_arr_r.filter(function (idx) {
@@ -806,6 +816,7 @@
               cost_data = best_choice_r.cost;
             }
           }
+          }
         }
 
         var lock_details = cost_data.lock_details || {};
@@ -837,8 +848,12 @@
           cost_budget: cost_data.cost_budget,
           exact_cdf_prob: cost_data.exact_cdf_prob,
           _grad_pmf: cost_data._grad_pmf,
-          _grad_shift: cost_data._grad_shift || 0
+          _grad_shift: cost_data._grad_shift || 0,
+          high_tier_discard: high_tier_discard
         };
+        if (act === 'reset_attributes' && !skip_pmf) {
+          result.s2_policy_hints = this.build_s2_policy_hints(gear, new Set(locks_set));
+        }
       }
 
       if (!skip_pmf) {
@@ -852,7 +867,7 @@
     }
   }
 
-  Object.assign(SingleGearDPSolver.prototype, S1.methods || {}, S2.methods || {});
+  Object.assign(SingleGearDPSolver.prototype, S1.methods || {}, S2.methods || {}, S2P.methods || {});
 
   var evLocks = { SingleGearDPSolver: SingleGearDPSolver };
   ns.ev_locks = evLocks;

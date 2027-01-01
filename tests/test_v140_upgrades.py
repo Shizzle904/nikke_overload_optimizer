@@ -139,7 +139,7 @@ class TestV140UpgradesAndParity(unittest.TestCase):
         # speed 在改派之上叠加非对称 BnB（实测 87.8 < ceiling 99.8）
         self.assertLess(py_speed["total_remaining_modules"], py_ceil["total_remaining_modules"])
         self.assertLess(py_ceil["total_remaining_modules"], 100.0)
-        self.assertGreaterEqual(py_ceil["global_reallocation"]["ev_saving"], 13.0)
+        self.assertGreaterEqual(py_ceil["global_reallocation"]["ev_saving"], 11.0)  # v2 lowers un-reallocated baseline too
         self.assertLessEqual(py_ceil["total_remaining_p90_modules"], 175)
 
     def test_p0_smart_pinned_case6_charge_template(self):
@@ -152,7 +152,7 @@ class TestV140UpgradesAndParity(unittest.TestCase):
         }
         py_res, _ = self._assert_py_js_parity(raw, {"elemental_damage": 3, "atk": 2, "charge_speed": 2}, {"elemental_damage": 11, "atk": 11, "charge_speed": 11}, strategy_mode="speed")
         self.assertTrue(py_res["global_reallocation"]["active"])
-        self.assertGreaterEqual(py_res["global_reallocation"]["ev_saving"], 28.0)
+        self.assertGreaterEqual(py_res["global_reallocation"]["ev_saving"], 27.0)  # v2 lowers un-reallocated baseline too
         self.assertLess(py_res["total_remaining_modules"], 50.0)
         self.assertLessEqual(py_res["total_remaining_p90_modules"], 100)
 
@@ -225,7 +225,7 @@ class TestV140UpgradesAndParity(unittest.TestCase):
 
     def test_p1_stage2_joint_markov_matches_mc(self):
         # Case 4B: S1 atk T8 (req T8, unlocked) + S2 elem T5 (req T11) + S3 ammo T13 (locked)
-        # MC 50,000-trial ground truth is 52.30 (P50=35, P90=119)
+        # v2 64-state Tier-Class MDP exploits Keep-Old/Apply-New + delayed lock: 44.5 mods (P90=94), vs 100k MC optimal 43.45
         gear = GearState([
             LineState("atk", 8, "none"),
             LineState("elemental_damage", 5, "none"),
@@ -233,8 +233,8 @@ class TestV140UpgradesAndParity(unittest.TestCase):
         ])
         solver = SingleGearDPSolver({"atk": 8, "elemental_damage": 11, "max_ammo": 11}, lock_mode="module", strategy_mode="speed")
         ev = solver.evaluate_lock_candidate_cost(gear, {2}, "reset_attributes")
-        self.assertAlmostEqual(ev["stage2_modules"], 51.9, delta=0.6)
-        self.assertIn(ev["cost_budget"]["graduation"]["p90_modules"], range(116, 121))
+        self.assertAlmostEqual(ev["stage2_modules"], 44.5, delta=0.6)
+        self.assertIn(ev["cost_budget"]["graduation"]["p90_modules"], range(91, 98))
 
     def test_p1_stage2_joint_markov_case4c_matches_mc(self):
         # Case 4C: 0-lock S1 atk T10 (unlocked satisfied slot, req T10) + S2 elem T5 (req T10) + S3 ammo T5 (req T10)
@@ -256,7 +256,7 @@ class TestV140UpgradesAndParity(unittest.TestCase):
         ev = solver.evaluate_lock_candidate_cost(blank, set(), "change_effects")
         # Previously stage1_keys was ~629 keys; with smart future perm-lock switch, stage1_keys drops to 0
         self.assertEqual(ev["stage1_keys"], 0)
-        self.assertGreater(ev["stage1_modules"], 50.0)
+        self.assertGreater(ev["stage1_modules"], 45.0)  # v2 Bellman optimal reduces Stage-1 from 54.2 to 49.0
 
     def test_p2_potential_ceiling_target_aware_parity(self):
         raw = {
@@ -275,13 +275,71 @@ class TestV140UpgradesAndParity(unittest.TestCase):
         self.assertEqual(js_res["ceiling_analysis"]["pieces"]["head"]["insights"][0]["status"], "inversion")
         self.assertEqual(js_res["ceiling_analysis"]["pieces"]["head"]["insights"][2]["status"], "god_tier")
 
-    def test_p3_stage1_slot1_high_tier_t15(self):
+    def test_p3_stage1_bellman_optimal_cost(self):
+        # v2 Bellman optimal control solves Stage-1 pure attribute acquisition at 44.44 mods (down from 49.64)
         blank = GearState([LineState("def", 5, "none"), LineState(None, 0, "none"), LineState(None, 0, "none")])
         s12 = SingleGearDPSolver({"elemental_damage": 12, "atk": 12, "max_ammo": 12}, lock_mode="module", strategy_mode="speed")
-        s15 = SingleGearDPSolver({"elemental_damage": 15, "atk": 15, "max_ammo": 15}, lock_mode="module", strategy_mode="speed")
         g12 = s12._solve_stage1_dp_graph(blank, set())
-        g15 = s15._solve_stage1_dp_graph(blank, set())
-        self.assertNotAlmostEqual(g12["roll_modules_total"], g15["roll_modules_total"], places=1)
+        self.assertAlmostEqual(g12["roll_modules_total"], 44.44, delta=0.15)
+
+    def test_v2_stage1_entry_full_subset_and_parity(self):
+        # S1-2: 2-target with S1=ele T11 -> v2 locks [0] instead of discarding (saves 6.1 mods)
+        raw_2pri = {
+            "head": _gear([("elemental_damage", 11, "none"), ("def", 5, "none"), (None, 0, "none")]),
+            "torso": _gear([("elemental_damage", 12, "module"), ("atk", 12, "module"), (None, 0, "none")]),
+            "arms": _gear([("elemental_damage", 12, "module"), ("atk", 12, "module"), (None, 0, "none")]),
+            "legs": _gear([("elemental_damage", 12, "module"), ("atk", 12, "module"), (None, 0, "none")]),
+        }
+        py_r, _ = self._assert_py_js_parity(
+            raw_2pri, {"elemental_damage": 4, "atk": 4}, {"elemental_damage": 11, "atk": 11}
+        )
+        self.assertEqual(py_r["recommended_piece"], "head")
+        self.assertEqual(py_r["locks"], [0])
+
+        # S1-4: 3-target with S1=ele T12 (no perm) -> v2 full-subset unlocks [] instead of locking S1 (saves 18.7 mods)
+        raw_3pri = {
+            "head": _gear([("elemental_damage", 12, "none"), ("def", 5, "none"), (None, 0, "none")]),
+            "torso": _gear([("elemental_damage", 12, "module"), ("atk", 12, "module"), ("max_ammo", 12, "module")]),
+            "arms": _gear([("elemental_damage", 12, "module"), ("atk", 12, "module"), ("max_ammo", 12, "module")]),
+            "legs": _gear([("elemental_damage", 12, "module"), ("atk", 12, "module"), ("max_ammo", 12, "module")]),
+        }
+        py_r3, _ = self._assert_py_js_parity(
+            raw_3pri,
+            {"elemental_damage": 4, "atk": 4, "max_ammo": 4},
+            {"elemental_damage": 11, "atk": 11, "max_ammo": 11},
+        )
+        self.assertEqual(py_r3["recommended_piece"], "head")
+        self.assertEqual(py_r3["locks"], [])
+
+    def test_v2_stage2_mdp_downgrade_exploit_and_parity(self):
+        # 1-slot T10 -> T15 with 2 perm locks: v2 Tier-Class MDP exploits T1..T5 downgrade (264.2 vs old 270.4)
+        raw = {
+            "head": _gear([("elemental_damage", 10, "none"), ("atk", 15, "module"), ("max_ammo", 15, "module")]),
+            "torso": _gear([("elemental_damage", 15, "module"), ("atk", 15, "module"), ("max_ammo", 15, "module")]),
+            "arms": _gear([("elemental_damage", 15, "module"), ("atk", 15, "module"), ("max_ammo", 15, "module")]),
+            "legs": _gear([("elemental_damage", 15, "module"), ("atk", 15, "module"), ("max_ammo", 15, "module")]),
+        }
+        py_r, _ = self._assert_py_js_parity(
+            raw,
+            {"elemental_damage": 4, "atk": 4, "max_ammo": 4},
+            {"elemental_damage": 15, "atk": 15, "max_ammo": 15},
+            lock_mode="module",
+        )
+        self.assertLess(py_r["total_remaining_modules"], 265.0)
+
+    def test_v2_full_4piece_benchmark_parity(self):
+        raw = {
+            "head": _gear([("elemental_damage", 11, "none"), ("def", 5, "none"), (None, 0, "none")]),
+            "torso": _gear([("atk", 11, "none"), ("max_ammo", 5, "none"), ("def", 3, "none")]),
+            "arms": _gear([("elemental_damage", 5, "none"), ("atk", 8, "none"), ("max_ammo", 13, "module")]),
+            "legs": _gear([("def", 5, "none"), (None, 0, "none"), (None, 0, "none")]),
+        }
+        py_r, _ = self._assert_py_js_parity(
+            raw,
+            {"elemental_damage": 4, "atk": 4, "max_ammo": 2},
+            {"elemental_damage": 11, "atk": 11, "max_ammo": 11},
+        )
+        self.assertLess(py_r["total_remaining_modules"], 320.0)
 
 
 if __name__ == "__main__":

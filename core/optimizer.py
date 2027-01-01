@@ -28,7 +28,9 @@ class OverloadOptimizer(PotentialAnalysisMixin, TargetAllocatorMixin):
         secondary_min_tier: int = 11,
         inventory_modules: Optional[int] = None,
         inventory_keys: Optional[int] = None,
+        protect_high_tier: bool = False,
     ):
+        self.protect_high_tier = bool(protect_high_tier)
         self.gear_set = {p: gear_set.get(p, GearState()) for p in PIECES}
         raw_target_counts = {k: v for k, v in target_counts.items() if v > 0}
         if sum(raw_target_counts.values()) > 12:
@@ -90,7 +92,8 @@ class OverloadOptimizer(PotentialAnalysisMixin, TargetAllocatorMixin):
                 "恭喜！您设定的所有装备词条目标均已全部达成，无需继续消耗模块与钥匙。"
                 if is_completed else "请先在【洗练目标】区域选择一个或多个主词条与条数，系统将立即为您推演最优路径。"
             ),
-            "decision_tree": [], "global_stats": global_stats,
+            "decision_tree": [], "s2_policy_hints": None, "high_tier_discard": None,
+            "protect_high_tier": self.protect_high_tier, "global_stats": global_stats,
             "ceiling_analysis": ceiling_analysis, "pieces_analysis": {},
         }
 
@@ -408,6 +411,7 @@ class OverloadOptimizer(PotentialAnalysisMixin, TargetAllocatorMixin):
                 inventory_modules=self.inventory_modules, inventory_keys=self.inventory_keys,
                 attr_urgencies=urgencies, floor_safe_attrs=floor_safe_map[p],
                 floor_required_tiers=floor_req_map[p],
+                protect_high_tier=self.protect_high_tier,
             )
             plan = solver.get_best_action_for_gear(gear)
             curr_sat, target_sat = solver.count_satisfied_targets(gear), len(targets_for_p) + sec_needed_p
@@ -612,6 +616,7 @@ class OverloadOptimizer(PotentialAnalysisMixin, TargetAllocatorMixin):
                                 inventory_modules=self.inventory_modules, inventory_keys=self.inventory_keys,
                                 attr_urgencies=urgencies, floor_safe_attrs=floor_safe_map[p],
                                 floor_required_tiers=floor_req_map[p],
+                                protect_high_tier=self.protect_high_tier,
                             )
                             plan = solver.get_best_action_for_gear(gear, skip_pmf=True)
                             ev_val = float(plan["expected_modules"])
@@ -862,7 +867,9 @@ class OverloadOptimizer(PotentialAnalysisMixin, TargetAllocatorMixin):
         else:
             global_exact_cdf_prob = 1.0
         rationale = self._build_rationale(best_p, chosen_gear, best_analysis, best_plan, global_stats, recommended_unlocks, recommended_lock_details, grad_p90, grad_p95, speed_warning, global_reallocation=global_reallocation)
-        decision_tree = self._build_decision_tree(best_p, chosen_gear, best_plan, best_analysis["target_details"], recommended_locks)
+        s2_hints = best_plan.get("s2_policy_hints") if best_plan["recommended_action"] == "reset_attributes" else None
+        high_tier_discard = best_plan.get("high_tier_discard") if best_plan["recommended_action"] == "change_effects" else None
+        decision_tree = self._build_decision_tree(best_p, chosen_gear, best_plan, best_analysis["target_details"], recommended_locks, s2_hints)
 
         return {
             "status": "ready", "recommended_piece": best_p, "recommended_piece_name": PIECE_NAMES_CN[best_p],
@@ -893,29 +900,51 @@ class OverloadOptimizer(PotentialAnalysisMixin, TargetAllocatorMixin):
             "formula_modules": best_plan["formula_modules"], "formula_keys": best_plan["formula_keys"],
             "lock_mode": self.lock_mode, "strategy_mode": self.strategy_mode,
             "rationale": rationale, "decision_tree": decision_tree,
+            "s2_policy_hints": s2_hints, "high_tier_discard": high_tier_discard,
+            "protect_high_tier": self.protect_high_tier,
             "global_stats": global_stats, "ceiling_analysis": ceiling_analysis, "pieces_analysis": pieces_analysis,
         }
 
     def _build_decision_tree(
         self, piece: str, gear: GearState, plan: Dict[str, Any],
         target_details: List[Dict[str, Any]], recommended_locks: List[int],
+        s2_hints: Optional[Dict[str, Any]] = None,
     ) -> List[Dict[str, str]]:
         """Generate compact 3-row dynamic If-Then branches referencing dynamic remaining thresholds."""
         tree: List[Dict[str, str]] = []
         if plan["recommended_action"] == "reset_attributes":
             unmet_td = [td for td in target_details if td["status"] != "satisfied"]
-            if unmet_td:
+            hints = s2_hints or {}
+            h_slots = hints.get("slots") or []
+            unmet_slots = [hs for hs in h_slots if hs.get("tier_class") != "S"]
+            if unmet_slots:
+                hit_txt = " / ".join(f"#{hs['slot'] + 1} {hs['attr_short']} T{hs['req_tier']}+" for hs in unmet_slots[:2])
+                cond_hit = f"洗出 {hit_txt}"
+            elif unmet_td:
                 req_strs = [
                     f"{td['attr_short']} ≥{td['min_value']:.1f}% (T{td['min_tier']}+)" if td["is_reduced_by_sum"] else f"{td['attr_short']} T{td['min_tier']}+"
                     for td in unmet_td[:2]
                 ]
-                cond_hit = f"若洗出 {' / '.join(req_strs)}"
+                cond_hit = f"洗出 {' / '.join(req_strs)}"
             else:
-                cond_hit = "若待提阶词条跃迁至达标线"
+                cond_hit = "待提阶词条洗到达标线"
+            if hints.get("active"):
+                seek = [hs for hs in h_slots if hs["status"] == "seek_downgrade"]
+                hold = [hs for hs in h_slots if hs["status"] == "hold_low"]
+                delayed = [hs for hs in h_slots if hs["status"] == "delayed_unlock"]
+                tree.append({"tag": "命中", "condition": cond_hit, "action": "点【应用】，达标槽按提示上锁", "type": "success"})
+                if seek:
+                    names = "、".join(f"#{hs['slot'] + 1}" for hs in seek)
+                    tree.append({"tag": "降阶", "condition": f"没中，但 {names} 掉到 T1~T5", "action": "点【应用】降到低档，下抽更易中", "type": "downgrade"})
+                if hold or seek:
+                    tree.append({"tag": "维持", "condition": "没中，且落在 T6 以上", "action": "点【保留】守住低档", "type": "retry"})
+                if delayed:
+                    names = "、".join(f"#{hs['slot'] + 1}" for hs in delayed)
+                    tree.append({"tag": "缓锁", "condition": f"{names} 已达标但先不锁", "action": "只看难槽决定【应用】/【保留】", "type": "pivot"})
+                return tree[:4]
             tree.extend([
-                {"tag": "达标", "condition": cond_hit, "action": "【应用新数值】，达标位转锁/毕业", "type": "success"},
-                {"tag": "小涨", "condition": "若主力槽升阶但未满当前线", "action": "应用保底不重阶阶位再续洗", "type": "pivot"},
-                {"tag": "未升", "condition": "若总阶降低或无效持平", "action": "【维持原数值】绝不覆盖", "type": "retry"},
+                {"tag": "命中", "condition": cond_hit, "action": "点【应用】，达标后上锁", "type": "success"},
+                {"tag": "未中", "condition": "没洗到达标线", "action": "一般点【保留】；拿不准就用判定器", "type": "retry"},
             ])
         else:
             pri_missing = [td for td in target_details if td["status"] == "missing" and not td["is_secondary"]]

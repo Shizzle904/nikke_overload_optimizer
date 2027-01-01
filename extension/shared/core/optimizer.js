@@ -39,8 +39,10 @@
       secondary_attrs = null,
       secondary_min_tier = 11,
       inventory_modules = null,
-      inventory_keys = null
+      inventory_keys = null,
+      protect_high_tier = false
     ) {
+      var protectHT = protect_high_tier;
       var targets = target_counts;
       var minT = min_tiers;
       var lockM = lock_mode;
@@ -64,6 +66,7 @@
           if ('inventory_modules' in target_counts) invMods = target_counts.inventory_modules;
           if ('inventory_keys' in target_counts) invKeys = target_counts.inventory_keys;
         }
+        if ('protect_high_tier' in target_counts) protectHT = target_counts.protect_high_tier;
       }
 
       this.gear_set = {};
@@ -124,6 +127,7 @@
       this.strategy_mode = stratM || 'speed';
       this.inventory_modules = invMods;
       this.inventory_keys = invKeys;
+      this.protect_high_tier = Boolean(protectHT);
 
       var totalPrimary = Object.values(this.target_counts).reduce(function (a, b) { return a + b; }, 0);
       var self = this;
@@ -324,7 +328,8 @@
           this.inventory_keys,
           urgencies,
           floor_safe_map[p],
-          floor_req_map[p]
+          floor_req_map[p],
+          this.protect_high_tier
         );
         var plan = solver.get_best_action_for_gear(gear);
 
@@ -585,7 +590,8 @@
                   tmp_targets, this.lock_mode, this.strategy_mode,
                   sec_pool, sec_needed_map[pB], this.secondary_min_tier,
                   this.inventory_modules, this.inventory_keys,
-                  urgencies, floor_safe_map[pB], floor_req_map[pB]
+                  urgencies, floor_safe_map[pB], floor_req_map[pB],
+                  this.protect_high_tier
                 );
                 var plan = solver.get_best_action_for_gear(gearB, true);
                 var evVal = Number(plan.expected_modules);
@@ -731,6 +737,9 @@
           strategy_mode: this.strategy_mode,
           rationale: '请先在【洗练目标】区域选择一个或多个主词条与条数，系统将立即为您推演最优路径。',
           decision_tree: [],
+          s2_policy_hints: null,
+          high_tier_discard: null,
+          protect_high_tier: this.protect_high_tier,
           global_stats: global_stats,
           ceiling_analysis: ceiling_analysis,
           pieces_analysis: {}
@@ -786,6 +795,9 @@
           strategy_mode: this.strategy_mode,
           rationale: '恭喜！您设定的所有装备词条目标均已全部达成，无需继续消耗模块与钥匙。',
           decision_tree: [],
+          s2_policy_hints: null,
+          high_tier_discard: null,
+          protect_high_tier: this.protect_high_tier,
           global_stats: global_stats,
           ceiling_analysis: ceiling_analysis,
           pieces_analysis: {}
@@ -1234,7 +1246,9 @@
         );
       }
 
-      var decision_tree = this._build_decision_tree(best_p, chosen_gear, best_plan, best_analysis.target_details, recommended_locks);
+      var s2_hints = best_plan.recommended_action === 'reset_attributes' ? (best_plan.s2_policy_hints || null) : null;
+      var high_tier_discard = best_plan.recommended_action === 'change_effects' ? (best_plan.high_tier_discard || null) : null;
+      var decision_tree = this._build_decision_tree(best_p, chosen_gear, best_plan, best_analysis.target_details, recommended_locks, s2_hints);
 
       return {
         status: 'ready',
@@ -1280,28 +1294,48 @@
         strategy_mode: this.strategy_mode,
         rationale: rationale_lines.join('\n\n'),
         decision_tree: decision_tree,
+        s2_policy_hints: s2_hints,
+        high_tier_discard: high_tier_discard,
+        protect_high_tier: this.protect_high_tier,
         global_stats: global_stats,
         ceiling_analysis: ceiling_analysis,
         pieces_analysis: pieces_analysis
       };
     }
 
-    _build_decision_tree(piece, gear, plan, target_details, recommended_locks) {
+    _build_decision_tree(piece, gear, plan, target_details, recommended_locks, s2_hints) {
       var tree = [];
       if (plan.recommended_action === 'reset_attributes') {
         var unmet_td = target_details.filter(function (td) { return td.status !== 'satisfied'; });
-        var cond_hit = '若待提阶词条跃迁至达标线';
-        if (unmet_td.length > 0) {
+        var hints = s2_hints || {};
+        var h_slots = hints.slots || [];
+        var unmet_slots = h_slots.filter(function (hs) { return hs.tier_class !== 'S'; });
+        var cond_hit = '待提阶词条洗到达标线';
+        if (unmet_slots.length > 0) {
+          cond_hit = '洗出 ' + unmet_slots.slice(0, 2).map(function (hs) {
+            return '#' + (hs.slot + 1) + ' ' + hs.attr_short + ' T' + hs.req_tier + '+';
+          }).join(' / ');
+        } else if (unmet_td.length > 0) {
           var req_strs = unmet_td.slice(0, 2).map(function (td) {
             return td.is_reduced_by_sum
               ? (td.attr_short + ' ≥' + td.min_value.toFixed(1) + '% (T' + td.min_tier + '+)')
               : (td.attr_short + ' T' + td.min_tier + '+');
           });
-          cond_hit = '若洗出 ' + req_strs.join(' / ');
+          cond_hit = '洗出 ' + req_strs.join(' / ');
         }
-        tree.push({ tag: '达标', condition: cond_hit, action: '【应用新数值】，达标位转锁/毕业', type: 'success' });
-        tree.push({ tag: '小涨', condition: '若主力槽升阶但未满当前线', action: '应用保底不重阶阶位再续洗', type: 'pivot' });
-        tree.push({ tag: '未升', condition: '若总阶降低或无效持平', action: '【维持原数值】绝不覆盖', type: 'retry' });
+        if (hints.active) {
+          var nmj = function (arr) { return arr.map(function (hs) { return '#' + (hs.slot + 1); }).join('、'); };
+          var seek = h_slots.filter(function (hs) { return hs.status === 'seek_downgrade'; });
+          var hold = h_slots.filter(function (hs) { return hs.status === 'hold_low'; });
+          var delayed = h_slots.filter(function (hs) { return hs.status === 'delayed_unlock'; });
+          tree.push({ tag: '命中', condition: cond_hit, action: '点【应用】，达标槽按提示上锁', type: 'success' });
+          if (seek.length) tree.push({ tag: '降阶', condition: '没中，但 ' + nmj(seek) + ' 掉到 T1~T5', action: '点【应用】降到低档，下抽更易中', type: 'downgrade' });
+          if (hold.length || seek.length) tree.push({ tag: '维持', condition: '没中，且落在 T6 以上', action: '点【保留】守住低档', type: 'retry' });
+          if (delayed.length) tree.push({ tag: '缓锁', condition: nmj(delayed) + ' 已达标但先不锁', action: '只看难槽决定【应用】/【保留】', type: 'pivot' });
+          return tree.slice(0, 4);
+        }
+        tree.push({ tag: '命中', condition: cond_hit, action: '点【应用】，达标后上锁', type: 'success' });
+        tree.push({ tag: '未中', condition: '没洗到达标线', action: '一般点【保留】；拿不准就用判定器', type: 'retry' });
       } else {
         var missing_td = target_details.filter(function (td) { return td.status === 'missing'; });
         var pri_missing = missing_td.filter(function (td) { return !td.is_secondary; });

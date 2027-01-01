@@ -1613,20 +1613,7 @@
 
   var _POPCNT3 = [0, 1, 1, 2, 1, 2, 2, 3];
 
-  var _EVICT_3_MASK = (function () {
-    var out = [];
-    for (var lm = 0; lm < 8; lm++) {
-      var keep_bits = [0, 1, 2].sort(function (a, b) {
-        return (((lm & (1 << b)) ? 1 : 0) - ((lm & (1 << a)) ? 1 : 0)) || (b - a);
-      }).slice(0, 2);
-      var m = 0;
-      for (var i = 0; i < keep_bits.length; i++) m |= (1 << keep_bits[i]);
-      out.push(m);
-    }
-    return out;
-  })();
-
-  var _SLOT_CONFIGS = (function () {
+  var _SLOT_CONFIGS_FWD = (function () {
     var configs = [];
     for (var lm = 0; lm < 8; lm++) {
       var unlocked = [];
@@ -1648,9 +1635,7 @@
             cfg_p *= (1.0 - ps);
           }
         }
-        // IMPORTANT: Keep descending [2, 1, 0] so slot_id=0 is evaluated last and sees next_pri_m === 0
-        // when rear slots complete the final missing targets on the same roll (avoids +15%-21% false discard).
-        active.sort(function (a, b) { return b - a; });
+        // True forward draw order 0 -> 1 -> 2 (eliminates Wallenius order bias)
         rows.push({ active: active, cfg_p: cfg_p });
       }
       configs.push(rows);
@@ -1944,12 +1929,7 @@
       var init_lock_mask = 0;
       initLockSet.forEach(function (i) { init_lock_mask |= (1 << i); });
 
-      var prob_keep_s1 = missing_pri_list.map(function (attr) {
-        var req_t = Math.max(Number(self.target_attrs[attr]) || 12, 12);
-        var s = 0.0;
-        for (var t = req_t - 1; t < TIER_WEIGHTS.length; t++) s += TIER_WEIGHTS[t];
-        return s;
-      });
+
 
       var secSet = new Set(this.secondary_pool);
       var priSet = new Set(missing_pri_list);
@@ -2014,7 +1994,7 @@
         var key = (lock_mask << 9) | (pri_mask << 6) | (sec_left << 4) | (used_s10 << 2) | used_s12;
         if (memo.has(key)) return memo.get(key);
 
-        if (memo.size >= 128) {
+        if (memo.size >= 256) {
           var unlocked = [0, 1, 2].filter(function (s) { return !(lock_mask & (1 << s)); });
           var locked_excl = new Set();
           var need_set = new Set();
@@ -2030,8 +2010,9 @@
           return { rolls: r, roll_mods: r * c_mod, roll_keys: 0.0, hit_prob: p_h, hold_rolls: r };
         }
 
-        if (lock_mask === 7) {
-          return { rolls: 0.0, roll_mods: 0.0, roll_keys: 0.0, hit_prob: 1.0, hold_rolls: 0.0 };
+        var cur_lcnt = _POPCNT3[lock_mask];
+        if (cur_lcnt >= 3 || (cur_lcnt + _POPCNT3[pri_mask] + sec_left > 3)) {
+          return { rolls: 1e6, roll_mods: 1e6, roll_keys: 0.0, hit_prob: 1e-6, hold_rolls: 1e6 };
         }
 
         var rem_s10 = Math.max(0, pool_s10 - used_s10);
@@ -2049,88 +2030,146 @@
         var j10 = sec_left > 0 ? pool_j10 : (rem_s10 + pool_j10);
         var j12 = sec_left > 0 ? pool_j12 : (rem_s12 + pool_j12);
 
-        var transitions = new Map();
-        var _add_trans = function (t_key, pr) {
-          if (pr > 0.0) transitions.set(t_key, (transitions.get(t_key) || 0.0) + pr);
+        var best_child_probs = new Map();
+        var forced_stay_p = 0.0;
+        var child_cache_local = new Map();
+
+        var _get_child = function (nk) {
+          if (((nk >> 4) & 31) === 0) {
+            return { rolls: 0.0, roll_mods: 0.0, roll_keys: 0.0, hit_prob: 1.0, hold_rolls: 0.0 };
+          }
+          var c = child_cache_local.get(nk);
+          if (c === undefined) {
+            c = solve_state(nk >> 9, (nk >> 6) & 7, (nk >> 4) & 3, (nk >> 2) & 3, nk & 3);
+            child_cache_local.set(nk, c);
+          }
+          return c;
         };
 
-        var enum_draws = function (idx_slot, active_slots, n_active, cur_total_w, rem_pri_mask, rem_sec, cs10, cs12, cj10, cj12, cur_prob, cur_lock_mask, cur_us10, cur_us12) {
+        var enum_draws = function (idx_slot, active_slots, n_active, cur_total_w, rem_pri_mask, cs10, cs12, cj10, cj12, cur_prob, hits) {
           if (cur_prob <= 1e-12) return;
           if (idx_slot === n_active) {
-            if (rem_pri_mask === 0 && rem_sec === 0) {
-              _add_trans(cur_lock_mask << 9, cur_prob);
+            if (hits.length === 0) {
+              forced_stay_p += cur_prob;
               return;
             }
-            var final_l = cur_lock_mask === 7 ? _EVICT_3_MASK[lock_mask] : cur_lock_mask;
-            _add_trans((final_l << 9) | (rem_pri_mask << 6) | (rem_sec << 4) | (cur_us10 << 2) | cur_us12, cur_prob);
+            var hit_pri_m = 0;
+            var hit_sec_c = 0;
+            for (var hi = 0; hi < hits.length; hi++) {
+              if (hits[hi][1] === 0) hit_pri_m |= (1 << hits[hi][2]);
+              else hit_sec_c += 1;
+            }
+            if (hit_pri_m === pri_mask && hit_sec_c >= sec_left) {
+              var term_k = (lock_mask << 9);
+              best_child_probs.set(term_k, (best_child_probs.get(term_k) || 0.0) + cur_prob);
+              return;
+            }
+
+            var nh = hits.length;
+            var best_nk = -1;
+            var best_mods = 1e18;
+            var maxHm = (1 << nh);
+            for (var hm = 1; hm < maxHm; hm++) {
+              var add_l = hm < 8 ? _POPCNT3[hm] : 3;
+              if (cur_lcnt + add_l > 2) continue;
+              var nlm = lock_mask;
+              var npm = pri_mask;
+              var nsl = sec_left;
+              var nu10 = used_s10;
+              var nu12 = used_s12;
+              var valid = true;
+              for (var bi = 0; bi < nh; bi++) {
+                if (!((hm >> bi) & 1)) continue;
+                var h = hits[bi];
+                nlm |= (1 << h[0]);
+                if (h[1] === 0) {
+                  npm &= ~(1 << h[2]);
+                } else {
+                  if (nsl <= 0) {
+                    valid = false;
+                    break;
+                  }
+                  nsl -= 1;
+                  if (h[2] === 10) nu10 += 1;
+                  else nu12 += 1;
+                }
+              }
+              if (!valid) continue;
+              var nk = (nlm << 9) | (npm << 6) | (nsl << 4) | (nu10 << 2) | nu12;
+              var cm = _get_child(nk).roll_mods;
+              if (cm < best_mods - 1e-12) {
+                best_mods = cm;
+                best_nk = nk;
+              }
+            }
+            if (best_nk === -1) {
+              forced_stay_p += cur_prob;
+            } else {
+              best_child_probs.set(best_nk, (best_child_probs.get(best_nk) || 0.0) + cur_prob);
+            }
             return;
           }
 
           var slot_id = active_slots[idx_slot];
           var nxt_idx = idx_slot + 1;
           if (cur_total_w <= 0) {
-            enum_draws(nxt_idx, active_slots, n_active, cur_total_w, rem_pri_mask, rem_sec, cs10, cs12, cj10, cj12, cur_prob, cur_lock_mask, cur_us10, cur_us12);
+            enum_draws(nxt_idx, active_slots, n_active, cur_total_w, rem_pri_mask, cs10, cs12, cj10, cj12, cur_prob, hits);
             return;
           }
 
-          var next_lk_set = cur_lock_mask | (1 << slot_id);
           for (var pii = 0; pii < pri_items.length; pii++) {
             var b_idx = pri_items[pii].b;
-            if (!(rem_pri_mask & (1 << b_idx))) continue;
-            var w = pri_items[pii].w;
-            var p_draw = w / cur_total_w;
-            var next_pri_m = rem_pri_mask & ~(1 << b_idx);
-
-            if (slot_id > 0) {
-              enum_draws(nxt_idx, active_slots, n_active, cur_total_w - w, next_pri_m, rem_sec, cs10, cs12, cj10, cj12, cur_prob * p_draw, next_lk_set, cur_us10, cur_us12);
-            } else if (next_pri_m === 0 && rem_sec === 0) {
-              enum_draws(nxt_idx, active_slots, n_active, cur_total_w - w, 0, 0, cs10, cs12, cj10, cj12, cur_prob * p_draw, next_lk_set, cur_us10, cur_us12);
-            } else {
-              var p_s1_keep = prob_keep_s1[b_idx];
-              enum_draws(nxt_idx, active_slots, n_active, cur_total_w - w, next_pri_m, rem_sec, cs10, cs12, cj10, cj12, cur_prob * p_draw * p_s1_keep, next_lk_set, cur_us10, cur_us12);
-              enum_draws(nxt_idx, active_slots, n_active, cur_total_w - w, rem_pri_mask, rem_sec, cs10, cs12, cj10, cj12, cur_prob * p_draw * (1.0 - p_s1_keep), cur_lock_mask, cur_us10, cur_us12);
+            if (rem_pri_mask & (1 << b_idx)) {
+              var w = pri_items[pii].w;
+              enum_draws(
+                nxt_idx, active_slots, n_active, cur_total_w - w,
+                rem_pri_mask & ~(1 << b_idx), cs10, cs12, cj10, cj12,
+                cur_prob * (w / cur_total_w), hits.concat([[slot_id, 0, b_idx]])
+              );
             }
           }
-
-          if (rem_sec > 0) {
-            var can_keep_sec = (slot_id === 2) || (slot_id === 1 && rem_pri_mask === 0);
-            var keep_hit = can_keep_sec || (rem_pri_mask === 0 && rem_sec - 1 === 0);
-            var nxt_sec = keep_hit ? (rem_sec - 1) : rem_sec;
-            var nxt_lk_s = keep_hit ? next_lk_set : cur_lock_mask;
-            var nxt_us10 = keep_hit ? (cur_us10 + 1) : cur_us10;
-            var nxt_us12 = keep_hit ? (cur_us12 + 1) : cur_us12;
-            if (cs10 > 0) {
-              enum_draws(nxt_idx, active_slots, n_active, cur_total_w - 10, rem_pri_mask, nxt_sec, cs10 - 1, cs12, cj10, cj12, cur_prob * ((10 * cs10) / cur_total_w), nxt_lk_s, nxt_us10, cur_us12);
-            }
-            if (cs12 > 0) {
-              enum_draws(nxt_idx, active_slots, n_active, cur_total_w - 12, rem_pri_mask, nxt_sec, cs10, cs12 - 1, cj10, cj12, cur_prob * ((12 * cs12) / cur_total_w), nxt_lk_s, cur_us10, nxt_us12);
-            }
+          if (cs10 > 0) {
+            enum_draws(
+              nxt_idx, active_slots, n_active, cur_total_w - 10,
+              rem_pri_mask, cs10 - 1, cs12, cj10, cj12,
+              cur_prob * ((10 * cs10) / cur_total_w), hits.concat([[slot_id, 1, 10]])
+            );
           }
-
+          if (cs12 > 0) {
+            enum_draws(
+              nxt_idx, active_slots, n_active, cur_total_w - 12,
+              rem_pri_mask, cs10, cs12 - 1, cj10, cj12,
+              cur_prob * ((12 * cs12) / cur_total_w), hits.concat([[slot_id, 1, 12]])
+            );
+          }
           if (cj10 > 0) {
-            enum_draws(nxt_idx, active_slots, n_active, cur_total_w - 10, rem_pri_mask, rem_sec, cs10, cs12, cj10 - 1, cj12, cur_prob * ((10 * cj10) / cur_total_w), cur_lock_mask, cur_us10, cur_us12);
+            enum_draws(
+              nxt_idx, active_slots, n_active, cur_total_w - 10,
+              rem_pri_mask, cs10, cs12, cj10 - 1, cj12,
+              cur_prob * ((10 * cj10) / cur_total_w), hits
+            );
           }
           if (cj12 > 0) {
-            enum_draws(nxt_idx, active_slots, n_active, cur_total_w - 12, rem_pri_mask, rem_sec, cs10, cs12, cj10, cj12 - 1, cur_prob * ((12 * cj12) / cur_total_w), cur_lock_mask, cur_us10, cur_us12);
+            enum_draws(
+              nxt_idx, active_slots, n_active, cur_total_w - 12,
+              rem_pri_mask, cs10, cs12, cj10, cj12 - 1,
+              cur_prob * ((12 * cj12) / cur_total_w), hits
+            );
           }
         };
 
-        var slotConfigs = _SLOT_CONFIGS[lock_mask];
+        var slotConfigs = _SLOT_CONFIGS_FWD[lock_mask];
         for (var ci = 0; ci < slotConfigs.length; ci++) {
           var cfg = slotConfigs[ci];
           var n_act = cfg.active.length;
           if (n_act === 0) {
-            _add_trans(key, cfg.cfg_p);
+            forced_stay_p += cfg.cfg_p;
           } else {
-            enum_draws(0, cfg.active, n_act, avail_total_w, pri_mask, sec_left, s10, s12, j10, j12, cfg.cfg_p, lock_mask, used_s10, used_s12);
+            enum_draws(0, cfg.active, n_act, avail_total_w, pri_mask, s10, s12, j10, j12, cfg.cfg_p, []);
           }
         }
 
-        var p_stay = transitions.get(key) || 0.0;
-        var p_advance = Math.max(1e-6, 1.0 - p_stay);
-        var exp_stay_rolls = 1.0 / p_advance;
-
-        var cur_locks = Math.min(2, _POPCNT3[lock_mask]);
+        var cur_locks = Math.min(2, cur_lcnt);
         var roll_mod_cost = REROLL_MODULE_COST[cur_locks] || 1;
         var roll_key_cost = 0.0;
         if (self.lock_mode !== 'module' && cur_locks > init_lock_count) {
@@ -2139,22 +2178,55 @@
           }
         }
 
+        // Howard Policy Iteration to decide which child outcomes to accept (V(child) < V(self)) vs discard (stay)
+        var v_mods = 1e9;
+        for (var iter = 0; iter < 25; iter++) {
+          var p_stay_it = forced_stay_p;
+          var sum_c_mods = 0.0;
+          best_child_probs.forEach(function (pr, nk) {
+            var cm = _get_child(nk).roll_mods;
+            if (cm < v_mods - 1e-12) {
+              sum_c_mods += pr * cm;
+            } else {
+              p_stay_it += pr;
+            }
+          });
+          var p_adv_it = Math.max(1e-9, 1.0 - p_stay_it);
+          var v_new = (roll_mod_cost + sum_c_mods) / p_adv_it;
+          if (Math.abs(v_new - v_mods) < 1e-11) {
+            v_mods = v_new;
+            break;
+          }
+          v_mods = v_new;
+        }
+
+        var p_stay = forced_stay_p;
+        var non_stay_raw = [];
+        var sum_ns = 0.0;
+        best_child_probs.forEach(function (pr, nk) {
+          if (_get_child(nk).roll_mods < v_mods - 1e-12) {
+            non_stay_raw.push([nk, pr]);
+            sum_ns += pr;
+          } else {
+            p_stay += pr;
+          }
+        });
+
+        var p_advance = Math.max(1e-6, 1.0 - p_stay);
+        var exp_stay_rolls = 1.0 / p_advance;
         var total_rolls = exp_stay_rolls;
         var total_mods = exp_stay_rolls * roll_mod_cost;
         var total_keys = exp_stay_rolls * roll_key_cost;
-        var non_stay_raw = [];
-        var sum_ns = 0.0;
 
-        transitions.forEach(function (tr_prob, next_key) {
-          if (next_key === key) return;
-          sum_ns += tr_prob;
-          non_stay_raw.push([next_key, tr_prob]);
-          var cond_prob = tr_prob / p_advance;
-          var child = solve_state(next_key >> 9, (next_key >> 6) & 7, (next_key >> 4) & 3, (next_key >> 2) & 3, next_key & 3);
-          total_rolls += cond_prob * child.rolls;
-          total_mods += cond_prob * child.roll_mods;
-          total_keys += cond_prob * child.roll_keys;
-        });
+        for (var nsi = 0; nsi < non_stay_raw.length; nsi++) {
+          var nk_f = non_stay_raw[nsi][0];
+          var pr_f = non_stay_raw[nsi][1];
+          var cond_p = pr_f / p_advance;
+          var ch = _get_child(nk_f);
+          total_rolls += cond_p * ch.rolls;
+          total_mods += cond_p * ch.roll_mods;
+          total_keys += cond_p * ch.roll_keys;
+        }
 
         var non_stay_norm = sum_ns > 0.0
           ? non_stay_raw.map(function (it) { return [it[0], it[1] / sum_ns]; })
@@ -2432,12 +2504,156 @@
     return out;
   })();
 
+  var PMF_CAP = C.PMF_CAP || { min: 240, max: 3000, mult: 3.6, pad: 80 };
+
+  function _tier_to_class(tier, req_t) {
+    if (tier >= req_t) return 3;
+    if (tier <= 5) return 0;
+    if (tier <= 10) return 1;
+    return 2;
+  }
+
+  function _class_transition_probs(cur_tier, req_t) {
+    var cp = get_conditional_tier_probs(cur_tier);
+    var acc = [0.0, 0.0, 0.0, 0.0];
+    for (var nxt_t = 1; nxt_t <= 15; nxt_t++) {
+      var p = cp[nxt_t - 1];
+      if (p > 0.0) acc[_tier_to_class(nxt_t, req_t)] += p;
+    }
+    var out = [];
+    for (var c = 0; c < 4; c++) {
+      if (acc[c] > 1e-12) out.push([c, acc[c]]);
+    }
+    return out;
+  }
+
+  var _CLASS_REP_TIER = [1, 6, 11];
+
+  function _solve_stage2_mdp_dag_pmf(plan, cap) {
+    var dag_nodes = plan.dag_nodes;
+    var init_state = plan.init_state;
+    var term_state = plan.term_state;
+    var smart_perm_fees = plan.smart_perm_fees || new Map();
+    var base_locks = plan.base_locks || 0;
+    var zeroVec = new Float64Array(cap + 1);
+    zeroVec[0] = 1.0;
+
+    var _shift_arr = function (arr_in, hi_in, shift_i) {
+      if (shift_i <= 0 || hi_in < 0) return { arr: arr_in, hi: hi_in };
+      var outA = new Float64Array(cap + 1);
+      var end = Math.min(hi_in, cap - shift_i);
+      var n_hi = -1;
+      for (var m = 0; m <= end; m++) {
+        var v = arr_in[m];
+        if (v > 0.0) {
+          var nm = m + shift_i;
+          outA[nm] = v;
+          if (nm > n_hi) n_hi = nm;
+        }
+      }
+      return { arr: outA, hi: n_hi };
+    };
+
+    var memo = new Map();
+    var _eval = function (stKey, perm_cnt) {
+      if (stKey === term_state) return { arr: zeroVec, hi: 0 };
+      var mk = stKey + '|' + perm_cnt;
+      if (memo.has(mk)) return memo.get(mk);
+      var feeInfo = smart_perm_fees.get(mk);
+      var add_perm_fee = feeInfo ? feeInfo.fee : 0;
+      var next_perm_cnt = feeInfo ? feeInfo.next_perm : perm_cnt;
+      var nd = dag_nodes.get(stKey);
+      var c_mod_i = nd.c_mod_i;
+      var p_stay = nd.p_stay;
+      var ch_list = nd.children_list;
+      var sum_cp = 0.0;
+      for (var ci = 0; ci < ch_list.length; ci++) sum_cp += ch_list[ci][1];
+      var child_pmf = new Float64Array(cap + 1);
+      var child_hi = -1;
+      if (sum_cp > 0.0) {
+        for (var cj = 0; cj < ch_list.length; cj++) {
+          var w_c = ch_list[cj][1] / sum_cp;
+          var srcE = _eval(ch_list[cj][0], next_perm_cnt);
+          if (srcE.hi < 0) continue;
+          var end_m = srcE.hi > cap ? cap : srcE.hi;
+          if (end_m > child_hi) child_hi = end_m;
+          var src = srcE.arr;
+          for (var m = 0; m <= end_m; m++) {
+            var v = src[m];
+            if (v > 0.0) child_pmf[m] += w_c * v;
+          }
+        }
+      }
+
+      var arr = new Float64Array(cap + 1);
+      if (child_hi < 0 || c_mod_i > cap) {
+        var emptyR = { arr: arr, hi: -1 };
+        memo.set(mk, emptyR);
+        return emptyR;
+      }
+      var p_adv_eff = Math.max(1e-6, 1.0 - p_stay);
+      var main_end = Math.min(cap, child_hi + c_mod_i);
+      var hi = -1;
+      for (var m2 = c_mod_i; m2 <= main_end; m2++) {
+        var val = p_adv_eff * child_pmf[m2 - c_mod_i] + p_stay * arr[m2 - c_mod_i];
+        arr[m2] = val;
+        if (val > 1e-15) hi = m2;
+      }
+      if (p_stay > 0.0 && main_end < cap) {
+        var zero_run = 0;
+        for (var m3 = main_end + 1; m3 <= cap; m3++) {
+          var val3 = p_stay * arr[m3 - c_mod_i];
+          if (val3 <= 1e-15) {
+            zero_run += 1;
+            if (zero_run >= c_mod_i) break;
+          } else {
+            zero_run = 0;
+            arr[m3] = val3;
+            hi = m3;
+          }
+        }
+      }
+      var outObj = add_perm_fee > 0 ? _shift_arr(arr, hi, add_perm_fee) : { arr: arr, hi: hi };
+      memo.set(mk, outObj);
+      return outObj;
+    };
+
+    if (init_state !== null && dag_nodes.has(init_state)) {
+      var res0 = _eval(init_state, base_locks);
+      return { pmf: res0.arr, hi: res0.hi };
+    }
+    var c_mod_0 = plan.c_mod_0;
+    var init_children = plan.init_children;
+    var s2_pmf = new Float64Array(cap + 1);
+    var s2_hi = -1;
+    if (c_mod_0 <= cap) {
+      for (var ii = 0; ii < init_children.length; ii++) {
+        var n_st = init_children[ii][0];
+        var tp = init_children[ii][1];
+        var src0 = _eval(n_st, base_locks);
+        if (src0.hi < 0) continue;
+        var end0 = Math.min(cap, src0.hi + c_mod_0);
+        for (var m0 = c_mod_0; m0 <= end0; m0++) {
+          var v0 = src0.arr[m0 - c_mod_0];
+          if (v0 > 0.0) {
+            s2_pmf[m0] += tp * v0;
+            if (m0 > s2_hi) s2_hi = m0;
+          }
+        }
+      }
+    }
+    return { pmf: s2_pmf, hi: s2_hi };
+  }
+
   function _solve_stage2_plan_pmf(plan, cap) {
     var n_unmet = plan.n_unmet;
     if (n_unmet === 0) {
       var zeroOut = new Float64Array(cap + 1);
       zeroOut[0] = 1.0;
       return { pmf: zeroOut, hi: 0 };
+    }
+    if (plan.is_mdp_dag) {
+      return _solve_stage2_mdp_dag_pmf(plan, cap);
     }
 
     var trans_cache = plan.trans_cache;
@@ -2781,13 +2997,359 @@
       return out;
     },
 
+    _solve_stage2_tier_mdp: function (slot_specs, base_locks, compute_pmf, max_cost) {
+      if (compute_pmf === undefined) compute_pmf = true;
+      if (max_cost === undefined) max_cost = null;
+
+      var n = slot_specs.length;
+      if (n === 0) {
+        var cap0 = (max_cost !== null && max_cost !== undefined) ? parseInt(max_cost, 10) : 0;
+        var p0 = [];
+        if (compute_pmf) {
+          p0 = new Float64Array(cap0 + 1);
+          p0[0] = 1.0;
+        }
+        return {
+          n_unmet: 0,
+          expected_rolls: 0.0,
+          expected_modules_rolls: 0.0,
+          extra_keys_rolls: 0.0,
+          next_hit_rolls: 0.0,
+          next_hit_modules: 0.0,
+          next_hit_p50_modules: 0,
+          next_hit_p90_modules: 0,
+          next_hit_p95_modules: 0,
+          pmf: p0
+        };
+      }
+
+      var self = this;
+      base_locks = Math.min(2, Math.max(0, parseInt(base_locks || 0, 10)));
+      var req_ts = slot_specs.map(function (sp) { return sp[1]; });
+      var termVec = [];
+      for (var ti = 0; ti < n; ti++) termVec.push(3);
+      var term_state = termVec.join(',');
+
+      var _extra_lock_key_cost = function (num_l) {
+        if (self.lock_mode === 'module' || num_l <= base_locks) return 0.0;
+        var s = 0.0;
+        var lim = Math.min(2, num_l);
+        for (var lk_pos = base_locks + 1; lk_pos <= lim; lk_pos++) {
+          s += CUSTOM_LOCK_KEY_COST[lk_pos] || 0.0;
+        }
+        return s;
+      };
+
+      var slot_trans = [];
+      var valid_unmet_classes = [];
+      for (var si = 0; si < n; si++) {
+        var rt = req_ts[si];
+        var tmap = {};
+        var vc = [];
+        if (rt > 1) { vc.push(0); tmap[0] = _class_transition_probs(_CLASS_REP_TIER[0], rt); }
+        if (rt > 6) { vc.push(1); tmap[1] = _class_transition_probs(_CLASS_REP_TIER[1], rt); }
+        if (rt > 11) { vc.push(2); tmap[2] = _class_transition_probs(_CLASS_REP_TIER[2], rt); }
+        slot_trans.push(tmap);
+        valid_unmet_classes.push(vc);
+      }
+
+      var v_mods = new Map();
+      var v_rolls = new Map();
+      var v_keys = new Map();
+      v_mods.set(term_state, 0.0);
+      v_rolls.set(term_state, 0.0);
+      v_keys.set(term_state, 0.0);
+      var dag_nodes = new Map();
+
+      var popcnt = function (x) {
+        var c = 0;
+        while (x) { c += (x & 1); x >>= 1; }
+        return c;
+      };
+      var masks_by_k = [];
+      for (var m = 1; m < (1 << n); m++) masks_by_k.push(m);
+      masks_by_k.sort(function (a, b) { return (popcnt(a) - popcnt(b)) || (a - b); });
+
+      for (var mi = 0; mi < masks_by_k.length; mi++) {
+        var mask = masks_by_k[mi];
+        var active_idxs = [];
+        for (var bit = 0; bit < n; bit++) {
+          if (mask & (1 << bit)) active_idxs.push(bit);
+        }
+        var k = active_idxs.length;
+        var cur_locks = Math.min(2, base_locks + (n - k));
+        var c_mod_i = REROLL_MODULE_COST[cur_locks] || 1;
+        var c_mod = Number(c_mod_i);
+        var c_key = _extra_lock_key_cost(cur_locks);
+
+        var states_vec = [termVec.slice()];
+        for (var ai_i = 0; ai_i < active_idxs.length; ai_i++) {
+          var ai = active_idxs[ai_i];
+          var vcList = valid_unmet_classes[ai];
+          var next_list = [];
+          for (var sv_i = 0; sv_i < states_vec.length; sv_i++) {
+            for (var cvi = 0; cvi < vcList.length; cvi++) {
+              var cpv = states_vec[sv_i].slice();
+              cpv[ai] = vcList[cvi];
+              next_list.push(cpv);
+            }
+          }
+          states_vec = next_list;
+        }
+
+        var states_keys = states_vec.map(function (v) { return v.join(','); });
+        var raw_trans = new Map();
+        for (var si2 = 0; si2 < states_vec.length; si2++) {
+          var stV = states_vec[si2];
+          var stK = states_keys[si2];
+          var outcomes = [[stV.slice(), 1.0]];
+          for (var ai_j = 0; ai_j < active_idxs.length; ai_j++) {
+            var aIdx = active_idxs[ai_j];
+            var t_list = slot_trans[aIdx][stV[aIdx]];
+            var next_out = [];
+            for (var oi = 0; oi < outcomes.length; oi++) {
+              var cur_vec = outcomes[oi][0];
+              var cur_p = outcomes[oi][1];
+              for (var tli = 0; tli < t_list.length; tli++) {
+                var nv = cur_vec.slice();
+                nv[aIdx] = t_list[tli][0];
+                next_out.push([nv, cur_p * t_list[tli][1]]);
+              }
+            }
+            outcomes = next_out;
+          }
+          raw_trans.set(stK, outcomes.map(function (o) { return [o[0].join(','), o[1]]; }));
+          v_mods.set(stK, 1e6);
+        }
+
+        for (var it = 0; it < 40; it++) {
+          var max_diff = 0.0;
+          for (var sk_i = 0; sk_i < states_keys.length; sk_i++) {
+            var stK2 = states_keys[sk_i];
+            var p_stay = 0.0;
+            var sum_cm = 0.0;
+            var v_cur = v_mods.get(stK2);
+            var rts = raw_trans.get(stK2);
+            for (var ri = 0; ri < rts.length; ri++) {
+              var n_st = rts[ri][0];
+              var pr = rts[ri][1];
+              if (n_st === stK2) {
+                p_stay += pr;
+              } else {
+                var vn = v_mods.get(n_st);
+                if (vn < v_cur - 1e-12) sum_cm += pr * vn;
+                else p_stay += pr;
+              }
+            }
+            var denom = Math.max(1e-9, 1.0 - p_stay);
+            var v_new = (c_mod + sum_cm) / denom;
+            var diff = Math.abs(v_new - v_cur);
+            if (diff > max_diff) max_diff = diff;
+            v_mods.set(stK2, v_new);
+          }
+          if (max_diff < 1e-11) break;
+        }
+
+        var sorted_keys = states_keys.slice().sort(function (a, b) {
+          return v_mods.get(a) - v_mods.get(b);
+        });
+        for (var ssi = 0; ssi < sorted_keys.length; ssi++) {
+          var stK3 = sorted_keys[ssi];
+          var p_stay3 = 0.0;
+          var children_list = [];
+          var sum_r = 0.0;
+          var sum_m = 0.0;
+          var sum_k = 0.0;
+          var v_cur3 = v_mods.get(stK3);
+          var rts3 = raw_trans.get(stK3);
+          for (var ri3 = 0; ri3 < rts3.length; ri3++) {
+            var n_st3 = rts3[ri3][0];
+            var pr3 = rts3[ri3][1];
+            if (n_st3 !== stK3 && v_mods.get(n_st3) < v_cur3 - 1e-12) {
+              children_list.push([n_st3, pr3]);
+              sum_r += pr3 * v_rolls.get(n_st3);
+              sum_m += pr3 * v_mods.get(n_st3);
+              sum_k += pr3 * v_keys.get(n_st3);
+            } else {
+              p_stay3 += pr3;
+            }
+          }
+          var denom3 = Math.max(1e-9, 1.0 - p_stay3);
+          v_rolls.set(stK3, (1.0 + sum_r) / denom3);
+          v_mods.set(stK3, (c_mod + sum_m) / denom3);
+          v_keys.set(stK3, (c_key + sum_k) / denom3);
+          dag_nodes.set(stK3, { c_mod_i: c_mod_i, p_stay: p_stay3, children_list: children_list });
+        }
+      }
+
+      var all_unmet_init = slot_specs.every(function (sp) { return sp[0] < sp[1]; });
+      var c_mod_0_i = REROLL_MODULE_COST[base_locks] || 1;
+      var init_children = [];
+      var init_state = null;
+      var exp_r, exp_m, exp_extra_k;
+
+      if (all_unmet_init) {
+        init_state = slot_specs.map(function (sp) { return _tier_to_class(sp[0], sp[1]); }).join(',');
+        exp_r = v_rolls.get(init_state);
+        exp_m = v_mods.get(init_state);
+        exp_extra_k = v_keys.get(init_state);
+      } else {
+        var outcomes_0 = [[termVec.slice(), 1.0]];
+        for (var i0 = 0; i0 < n; i0++) {
+          var t_list0 = _class_transition_probs(slot_specs[i0][0], slot_specs[i0][1]);
+          var nxt_o = [];
+          for (var oi0 = 0; oi0 < outcomes_0.length; oi0++) {
+            var vec0 = outcomes_0[oi0][0];
+            var pr0 = outcomes_0[oi0][1];
+            for (var tli0 = 0; tli0 < t_list0.length; tli0++) {
+              var nv0 = vec0.slice();
+              nv0[i0] = t_list0[tli0][0];
+              nxt_o.push([nv0, pr0 * t_list0[tli0][1]]);
+            }
+          }
+          outcomes_0 = nxt_o;
+        }
+        exp_r = 1.0;
+        exp_m = Number(c_mod_0_i);
+        exp_extra_k = _extra_lock_key_cost(base_locks);
+        for (var oc = 0; oc < outcomes_0.length; oc++) {
+          var n_st0 = outcomes_0[oc][0].join(',');
+          var pr_o = outcomes_0[oc][1];
+          if (pr_o > 0.0) init_children.push([n_st0, pr_o]);
+          if (n_st0 !== term_state) {
+            exp_r += pr_o * v_rolls.get(n_st0);
+            exp_m += pr_o * v_mods.get(n_st0);
+            exp_extra_k += pr_o * v_keys.get(n_st0);
+          }
+        }
+      }
+
+      var smart_perm_fees = new Map();
+      if (this.lock_mode === 'smart' && n >= 1) {
+        var lambda_eff = compute_effective_exchange_rate(
+          this.inventory_modules, this.inventory_keys, Math.max(1.0, exp_r)
+        );
+        var s2_smart_memo = new Map();
+        var _solve_s2_smart_dag = function (stK, perm_cnt) {
+          if (stK === term_state) return { m: 0.0, k: 0.0 };
+          var sid = stK + '|' + perm_cnt;
+          if (s2_smart_memo.has(sid)) return s2_smart_memo.get(sid);
+          var nd = dag_nodes.get(stK);
+          var denom_m = Math.max(1e-9, 1.0 - nd.p_stay);
+          var parts = stK.split(',');
+          var unmet_cnt = 0;
+          for (var pi = 0; pi < parts.length; pi++) {
+            if (Number(parts[pi]) < 3) unmet_cnt += 1;
+          }
+          var cur_locks_s = Math.min(2, base_locks + (n - unmet_cnt));
+          var r_rem = v_rolls.get(stK);
+          var add_perm = 0;
+          var new_perm = perm_cnt;
+          var k_roll = 0.0;
+          for (var pos = perm_cnt + 1; pos <= cur_locks_s; pos++) {
+            var k_rate = CUSTOM_LOCK_KEY_COST[pos];
+            var f_mod = CUSTOM_MODULE_PERM_LOCK_COST[pos];
+            if (r_rem * k_rate > f_mod * lambda_eff) {
+              add_perm += f_mod;
+              new_perm = pos;
+            } else {
+              k_roll += k_rate;
+            }
+          }
+          smart_perm_fees.set(sid, { fee: add_perm, next_perm: new_perm });
+          var sm = 0.0;
+          var sk = 0.0;
+          for (var ci = 0; ci < nd.children_list.length; ci++) {
+            var ch = _solve_s2_smart_dag(nd.children_list[ci][0], new_perm);
+            sm += nd.children_list[ci][1] * ch.m;
+            sk += nd.children_list[ci][1] * ch.k;
+          }
+          var res_s = { m: add_perm + (nd.c_mod_i + sm) / denom_m, k: (k_roll + sk) / denom_m };
+          s2_smart_memo.set(sid, res_s);
+          return res_s;
+        };
+
+        if (init_state !== null) {
+          var sRes = _solve_s2_smart_dag(init_state, base_locks);
+          exp_m = sRes.m;
+          exp_extra_k = sRes.k;
+        } else {
+          exp_m = Number(c_mod_0_i);
+          exp_extra_k = _extra_lock_key_cost(base_locks);
+          for (var ic = 0; ic < init_children.length; ic++) {
+            if (init_children[ic][0] !== term_state) {
+              var ch0 = _solve_s2_smart_dag(init_children[ic][0], base_locks);
+              exp_m += init_children[ic][1] * ch0.m;
+              exp_extra_k += init_children[ic][1] * ch0.k;
+            }
+          }
+        }
+      }
+
+      var prod_miss_0 = 1.0;
+      var prod_miss_r = 1.0;
+      for (var si3 = 0; si3 < n; si3++) {
+        var ct3 = slot_specs[si3][0];
+        var rt3 = slot_specs[si3][1];
+        var cp0 = get_conditional_tier_probs(ct3);
+        var cpr = get_conditional_tier_probs(1);
+        var s0 = 0.0, sr = 0.0;
+        for (var t3 = rt3 - 1; t3 < 15; t3++) { s0 += cp0[t3]; sr += cpr[t3]; }
+        prod_miss_0 *= (1.0 - Math.max(0.01, Math.min(1.0, s0)));
+        prod_miss_r *= (1.0 - Math.max(0.01, Math.min(1.0, sr)));
+      }
+      var p0_any = Math.max(1e-6, Math.min(1.0, 1.0 - prod_miss_0));
+      var pr_any = Math.max(1e-6, Math.min(1.0, 1.0 - prod_miss_r));
+      var next_hit_rolls = 1.0 + (1.0 - p0_any) / pr_any;
+      var next_hit_mods = next_hit_rolls * c_mod_0_i;
+      var next_hit_p50_mods = geometric_quantile_rolls(p0_any, pr_any, 0.50) * c_mod_0_i;
+      var next_hit_p90_mods = geometric_quantile_rolls(p0_any, pr_any, 0.90) * c_mod_0_i;
+      var next_hit_p95_mods = geometric_quantile_rolls(p0_any, pr_any, 0.95) * c_mod_0_i;
+
+      var plan = {
+        is_mdp_dag: true,
+        n_unmet: n,
+        c_mod_0: c_mod_0_i,
+        base_locks: base_locks,
+        smart_perm_fees: smart_perm_fees,
+        dag_nodes: dag_nodes,
+        init_state: init_state,
+        term_state: term_state,
+        init_children: init_children
+      };
+      var s2_pmf = [];
+      if (compute_pmf) {
+        var cap_min = PMF_CAP.min || 240;
+        var cap_max = PMF_CAP.max || 3000;
+        var cap_mult = PMF_CAP.mult || 3.6;
+        var cap_pad = PMF_CAP.pad || 80;
+        var cap = (max_cost !== null && max_cost !== undefined)
+          ? parseInt(max_cost, 10)
+          : Math.min(cap_max, Math.max(cap_min, Math.ceil(cap_mult * exp_m + cap_pad)));
+        s2_pmf = _solve_stage2_plan_pmf(plan, cap).pmf;
+      }
+
+      return {
+        n_unmet: n,
+        expected_rolls: exp_r,
+        expected_modules_rolls: exp_m,
+        extra_keys_rolls: exp_extra_k,
+        next_hit_rolls: next_hit_rolls,
+        next_hit_modules: next_hit_mods,
+        next_hit_p50_modules: next_hit_p50_mods,
+        next_hit_p90_modules: next_hit_p90_mods,
+        next_hit_p95_modules: next_hit_p95_mods,
+        pmf: s2_pmf
+      };
+    },
+
     _compute_stage2_markov: function (gear, fixed_locks, compute_pmf, max_cost) {
       if (compute_pmf === undefined) compute_pmf = true;
       if (max_cost === undefined) max_cost = null;
 
       var self = this;
       var fixedSet = fixed_locks instanceof Set ? fixed_locks : new Set(fixed_locks || []);
-      var unmet_specs = [];
+      var slot_specs = [];
 
       gear.lines.forEach(function (line, idx) {
         if (fixedSet.has(idx)) return;
@@ -2806,17 +3368,12 @@
 
         if (line.tier < min_t || eff_req_t >= 2) {
           var req_t = line.tier < min_t ? min_t : eff_req_t;
-          var cond_init = get_conditional_tier_probs(line.tier);
-          var sumInit = 0.0;
-          for (var j = req_t - 1; j < cond_init.length; j++) sumInit += cond_init[j];
-          var p_init = Math.max(0.01, Math.min(1.0, sumInit));
-          var p_retry = self._average_retry_prob_for_tier(req_t);
-          unmet_specs.push([p_init, p_retry]);
+          slot_specs.push([line.tier, req_t]);
         }
       });
 
       var base_locks = Math.min(2, fixedSet.size);
-      return this._solve_stage2_from_unmet_specs(unmet_specs, base_locks, compute_pmf, max_cost);
+      return this._solve_stage2_tier_mdp(slot_specs, base_locks, compute_pmf, max_cost);
     },
 
     _prepare_stage2_mixture: function (gear, lock_indices) {
@@ -3014,6 +3571,379 @@
   }
 })(typeof window !== 'undefined' ? window : globalThis);;
 
+// === Module: shared/core/s2_policy.js ===
+/**
+ * Stage-2 (Reset Attributes) Keep-Old vs Apply-New policy model for UI guidance (v2.1).
+ * 1:1 mirror of core/s2_policy.py.
+ */
+(function (global) {
+  'use strict';
+
+  var ns = global.__NIKKE_CORE_NS = global.__NIKKE_CORE_NS || {};
+  var C = ns.constants || (typeof require === 'function' ? require('./constants.js') : {});
+  var Mech = ns.mechanics || (typeof require === 'function' ? require('./mechanics.js') : {});
+
+  var REROLL_MODULE_COST = C.REROLL_MODULE_COST;
+  var ATTRIBUTE_SHORT_CN = C.ATTRIBUTE_SHORT_CN || {};
+  var get_conditional_tier_probs = Mech.get_conditional_tier_probs;
+
+  var REP_TIER = [1, 6, 11];
+  var EPS = 1e-9;
+  var HIGH_REQ_TIER = 11;
+  var CLASS_NAMES = ['L', 'M', 'H', 'S'];
+
+  function tier_class(tier, req_t) {
+    if (tier >= req_t) return 3;
+    if (tier <= 5) return 0;
+    if (tier <= 10) return 1;
+    return 2;
+  }
+
+  function _class_probs(cur_tier, req_t) {
+    var cp = get_conditional_tier_probs(cur_tier);
+    var acc = [0.0, 0.0, 0.0, 0.0];
+    for (var t = 1; t <= 15; t++) {
+      var p = cp[t - 1];
+      if (p > 0.0) acc[tier_class(t, req_t)] += p;
+    }
+    return acc;
+  }
+
+  function _roll_cost(num_locks) {
+    var k = Math.min(2, Math.max(0, parseInt(num_locks, 10) || 0));
+    return Number(REROLL_MODULE_COST[k] || 1);
+  }
+
+  function _key(st) { return st.join(','); }
+  function _countMet(st) { var c = 0; for (var i = 0; i < st.length; i++) if (st[i] === 3) c++; return c; }
+
+  function S2PolicyModel(req_tiers, base_locks) {
+    this.req = req_tiers.map(function (r) { return Math.max(1, Math.min(15, parseInt(r, 10) || 11)); });
+    this.n = this.req.length;
+    this.base = Math.min(2, Math.max(0, parseInt(base_locks, 10) || 0));
+    this.valid = [];
+    this.rep_probs = [];
+    for (var i = 0; i < this.n; i++) {
+      var rt = this.req[i];
+      var vc = [];
+      var pm = {};
+      var los = [1, 6, 11];
+      for (var c = 0; c < 3; c++) {
+        if (rt > los[c]) {
+          vc.push(c);
+          pm[c] = _class_probs(REP_TIER[c], rt);
+        }
+      }
+      vc.push(3);
+      this.valid.push(vc);
+      this.rep_probs.push(pm);
+    }
+    this.v_opt = {};
+    this.v_greedy = {};
+    this._solve();
+  }
+
+  S2PolicyModel.prototype._states = function () {
+    var out = [[]];
+    for (var i = 0; i < this.n; i++) {
+      var nxt = [];
+      for (var s = 0; s < out.length; s++) {
+        for (var v = 0; v < this.valid[i].length; v++) nxt.push(out[s].concat([this.valid[i][v]]));
+      }
+      out = nxt;
+    }
+    return out;
+  };
+
+  S2PolicyModel.prototype.state_cost = function (st) {
+    return _roll_cost(this.base + _countMet(st));
+  };
+
+  S2PolicyModel.prototype._outcomes = function (st) {
+    var res = [{ v: [], p: 1.0 }];
+    for (var i = 0; i < st.length; i++) {
+      var c = st[i];
+      if (c === 3) {
+        res = res.map(function (o) { return { v: o.v.concat([3]), p: o.p }; });
+        continue;
+      }
+      var probs = this.rep_probs[i][c];
+      var nxt = [];
+      for (var r = 0; r < res.length; r++) {
+        for (var c2 = 0; c2 < 4; c2++) {
+          var q = probs[c2];
+          if (q > 1e-12) nxt.push({ v: res[r].v.concat([c2]), p: res[r].p * q });
+        }
+      }
+      res = nxt;
+    }
+    return res;
+  };
+
+  S2PolicyModel.prototype._solve = function () {
+    var self = this;
+    var states = this._states();
+    var byUnmet = {};
+    var outs = {};
+    states.forEach(function (st) {
+      var k = st.length - _countMet(st);
+      (byUnmet[k] = byUnmet[k] || []).push(st);
+      outs[_key(st)] = self._outcomes(st);
+    });
+    var ks = Object.keys(byUnmet).map(Number).sort(function (a, b) { return a - b; });
+    [[this.v_opt, false], [this.v_greedy, true]].forEach(function (pair) {
+      var table = pair[0];
+      var greedy = pair[1];
+      ks.forEach(function (k) {
+        var group = byUnmet[k];
+        group.forEach(function (st) { table[_key(st)] = k === 0 ? 0.0 : 1e6; });
+        if (k === 0) return;
+        for (var it = 0; it < 80; it++) {
+          var diff = 0.0;
+          for (var g = 0; g < group.length; g++) {
+            var st = group[g];
+            var sk = _key(st);
+            var v_cur = table[sk];
+            var met_cur = _countMet(st);
+            var p_keep = 0.0;
+            var acc = 0.0;
+            var os = outs[sk];
+            for (var oi = 0; oi < os.length; oi++) {
+              var nk = _key(os[oi].v);
+              var pr = os[oi].p;
+              if (nk === sk) { p_keep += pr; continue; }
+              var vn = table[nk];
+              var take = greedy ? (_countMet(os[oi].v) > met_cur) : (vn < v_cur - 1e-12);
+              if (take) acc += pr * vn;
+              else p_keep += pr;
+            }
+            var v_new = (self.state_cost(st) + acc) / Math.max(1e-9, 1.0 - p_keep);
+            diff = Math.max(diff, Math.abs(v_new - v_cur));
+            table[sk] = v_new;
+          }
+          if (diff < 1e-10) break;
+        }
+      });
+    });
+  };
+
+  S2PolicyModel.prototype.lock_form = function (tiers) {
+    var self = this;
+    return tiers.map(function (t, i) { return tier_class(parseInt(t, 10), self.req[i]); });
+  };
+
+  S2PolicyModel.prototype.evaluate = function (tiers) {
+    var st = this.lock_form(tiers);
+    var v_lock = this.v_opt[_key(st)] || 0.0;
+    var nMet = _countMet(st);
+    if (nMet === 0 || nMet === this.n) {
+      return { value: v_lock, lock_now: true, v_lock: v_lock, v_roll: v_lock };
+    }
+    var outs = [{ v: [], p: 1.0 }];
+    for (var i = 0; i < tiers.length; i++) {
+      var probs = _class_probs(parseInt(tiers[i], 10), this.req[i]);
+      var nxt = [];
+      for (var r = 0; r < outs.length; r++) {
+        for (var c2 = 0; c2 < 4; c2++) {
+          var q = probs[c2];
+          if (q > 1e-12) nxt.push({ v: outs[r].v.concat([c2]), p: outs[r].p * q });
+        }
+      }
+      outs = nxt;
+    }
+    var c0 = _roll_cost(this.base);
+    var r_val = v_lock;
+    for (var it = 0; it < 80; it++) {
+      var acc = 0.0;
+      var p_keep = 0.0;
+      for (var oi = 0; oi < outs.length; oi++) {
+        var vn = this.v_opt[_key(outs[oi].v)] || 0.0;
+        if (vn < r_val - 1e-12) acc += outs[oi].p * vn;
+        else p_keep += outs[oi].p;
+      }
+      var r_new = (c0 + acc) / Math.max(1e-9, 1.0 - p_keep);
+      if (Math.abs(r_new - r_val) < 1e-10) { r_val = r_new; break; }
+      r_val = r_new;
+    }
+    var lock_now = v_lock <= r_val + EPS;
+    return { value: Math.min(v_lock, r_val), lock_now: lock_now, v_lock: v_lock, v_roll: r_val };
+  };
+
+  S2PolicyModel.prototype.greedy_value = function (tiers) {
+    return this.v_greedy[_key(this.lock_form(tiers))] || 0.0;
+  };
+
+  var _MODEL_CACHE = new Map();
+
+  function get_model(req_tiers, base_locks) {
+    var req = req_tiers.map(function (r) { return parseInt(r, 10); });
+    var base = Math.min(2, Math.max(0, parseInt(base_locks, 10) || 0));
+    var key = req.join(',') + '|' + base;
+    var m = _MODEL_CACHE.get(key);
+    if (!m) {
+      m = new S2PolicyModel(req, base);
+      if (_MODEL_CACHE.size > 256) _MODEL_CACHE.clear();
+      _MODEL_CACHE.set(key, m);
+    }
+    return m;
+  }
+
+  function _r2(x) { return Math.round(x * 100) / 100; }
+  function _r1(x) { return Math.round(x * 10) / 10; }
+
+  function decide_keep_or_apply(req_tiers, base_locks, old_tiers, new_tiers) {
+    var model = get_model(req_tiers, base_locks);
+    var ev_old = model.evaluate(old_tiers);
+    var ev_new = model.evaluate(new_tiers);
+    var apply_new = ev_new.value < ev_old.value - 1e-6;
+    var new_cls = model.lock_form(new_tiers);
+    var old_cls = model.lock_form(old_tiers);
+    var lock_slots = [];
+    var hold_unlocked = [];
+    if (apply_new) {
+      var met_new = [];
+      new_cls.forEach(function (c, i) { if (c === 3) met_new.push(i); });
+      if (ev_new.lock_now) lock_slots = met_new;
+      else hold_unlocked = met_new;
+    }
+    var n_met_new = _countMet(new_cls);
+    var reason;
+    var i;
+    var anyHit = false;
+    var anyDown = false;
+    for (i = 0; i < model.n; i++) {
+      if (new_cls[i] === 3 && old_cls[i] < 3) anyHit = true;
+      if (new_cls[i] === 0 && (old_cls[i] === 1 || old_cls[i] === 2)) anyDown = true;
+    }
+    if (!apply_new) reason = 'keep';
+    else if (n_met_new === model.n) reason = 'done';
+    else if (anyHit) reason = 'hit';
+    else if (anyDown) reason = 'downgrade';
+    else reason = 'improve';
+    return {
+      apply: Boolean(apply_new),
+      reason: reason,
+      lock_slots: lock_slots,
+      hold_unlocked: hold_unlocked,
+      value_old: _r2(ev_old.value),
+      value_new: _r2(ev_new.value),
+      saving: _r2(Math.max(0.0, ev_old.value - ev_new.value))
+    };
+  }
+
+  function build_s2_policy_hints(slots, base_locks) {
+    var baseInt = parseInt(base_locks, 10) || 0;
+    if (!slots || slots.length === 0) {
+      return {
+        active: false, downgrade_active: false, delayed_lock_active: false,
+        estimated_saving_modules: 0.0, slots: [], banner_text: '',
+        model: { req_tiers: [], base_locks: baseInt, cur_tiers: [], slot_indices: [] }
+      };
+    }
+    var req = slots.map(function (s) { return parseInt(s.req_tier, 10); });
+    var cur = slots.map(function (s) { return parseInt(s.cur_tier, 10); });
+    var model = get_model(req, base_locks);
+    var ev = model.evaluate(cur);
+    var greedy = model.greedy_value(cur);
+    var saving = _r1(Math.max(0.0, greedy - ev.value));
+    var st = model.lock_form(cur);
+    var any_unmet = st.some(function (c) { return c < 3; });
+    var out_slots = slots.map(function (s, i) {
+      var c = st[i];
+      var status = 'normal';
+      var tip = '';
+      if (c === 3) {
+        if (any_unmet && !ev.lock_now) {
+          status = 'delayed_unlock';
+          tip = '暂不锁：维持低单抽成本，等同件难槽达标后再补洗';
+        }
+      } else if (req[i] >= HIGH_REQ_TIER) {
+        if (c === 0) {
+          status = 'hold_low';
+          tip = '已在 T1~T5 低档：没洗到目标时点【保留】，别升到中高档';
+        } else {
+          status = 'seek_downgrade';
+          tip = '洗出 T1~T5 时点【应用】降到低档，下一抽命中率更高';
+        }
+      }
+      return {
+        slot: parseInt(s.slot, 10), attr: s.attr, attr_short: s.attr_short || '',
+        current_tier: cur[i], req_tier: req[i], tier_class: CLASS_NAMES[c],
+        status: status, tip: tip
+      };
+    });
+    var downgrade_active = out_slots.some(function (o) { return o.status === 'hold_low' || o.status === 'seek_downgrade'; });
+    var delayed_active = out_slots.some(function (o) { return o.status === 'delayed_unlock'; });
+    var active = (downgrade_active && saving >= 1.0) || delayed_active;
+    var banner = '';
+    if (active) {
+      var parts = [];
+      var nm = function (arr) { return arr.map(function (o) { return '#' + (o.slot + 1); }).join('、'); };
+      if (delayed_active) {
+        parts.push('暂不锁 ' + nm(out_slots.filter(function (o) { return o.status === 'delayed_unlock'; })) + '，先一起洗难槽');
+      }
+      var seek = out_slots.filter(function (o) { return o.status === 'seek_downgrade'; });
+      var hold = out_slots.filter(function (o) { return o.status === 'hold_low'; });
+      if (seek.length) parts.push(nm(seek) + ' 洗出 T1~T5 点【应用】');
+      if (hold.length) parts.push(nm(hold) + ' 没中就点【保留】守住低档');
+      banner = '卡低档提率：' + parts.join('；');
+      if (saving >= 1.0) banner += '，预计省 ~' + saving.toFixed(1) + ' 石';
+    }
+    return {
+      active: Boolean(active),
+      downgrade_active: Boolean(downgrade_active),
+      delayed_lock_active: Boolean(delayed_active),
+      estimated_saving_modules: saving,
+      slots: out_slots,
+      banner_text: banner,
+      model: {
+        req_tiers: req, base_locks: model.base, cur_tiers: cur,
+        slot_indices: slots.map(function (s) { return parseInt(s.slot, 10); })
+      }
+    };
+  }
+
+  /** Mixin for SingleGearDPSolver (mirror of Stage2MarkovMixin.build_s2_policy_hints). */
+  function build_s2_policy_hints_for_gear(gear, fixed_locks) {
+    var slots = [];
+    for (var idx = 0; idx < gear.lines.length; idx++) {
+      var line = gear.lines[idx];
+      if (fixed_locks.has(idx) || !line || !line.attribute) continue;
+      var attr = line.attribute;
+      var min_t;
+      var eff_req_t;
+      if (attr in this.target_attrs) {
+        min_t = this.target_attrs[attr];
+        eff_req_t = Math.max(min_t, this.floor_required_tiers[attr] || 1);
+      } else if (this.secondary_needed > 0 && this.secondary_pool.includes(attr)) {
+        min_t = eff_req_t = this.secondary_min_tier;
+      } else {
+        continue;
+      }
+      var req_t = line.tier < min_t ? min_t : eff_req_t;
+      slots.push({
+        slot: idx, attr: attr, attr_short: ATTRIBUTE_SHORT_CN[attr] || attr,
+        cur_tier: parseInt(line.tier, 10), req_tier: parseInt(req_t, 10)
+      });
+    }
+    return build_s2_policy_hints(slots, Math.min(2, fixed_locks.size));
+  }
+
+  var s2Policy = {
+    tier_class: tier_class,
+    S2PolicyModel: S2PolicyModel,
+    get_model: get_model,
+    decide_keep_or_apply: decide_keep_or_apply,
+    build_s2_policy_hints: build_s2_policy_hints,
+    methods: { build_s2_policy_hints: build_s2_policy_hints_for_gear }
+  };
+  ns.s2_policy = s2Policy;
+
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = s2Policy;
+  }
+})(typeof window !== 'undefined' ? window : globalThis);;
+
 // === Module: shared/core/ev_locks.js ===
 /**
  * SingleGearDPSolver & EV-Based Smart Hybrid Lock Evaluation.
@@ -3027,6 +3957,7 @@
   var PMF = ns.pmf_math || (typeof require === 'function' ? require('./pmf_math.js') : {});
   var S1 = ns.stage1_dag || (typeof require === 'function' ? require('./stage1_dag.js') : {});
   var S2 = ns.stage2_markov || (typeof require === 'function' ? require('./stage2_markov.js') : {});
+  var S2P = ns.s2_policy || (typeof require === 'function' ? require('./s2_policy.js') : {});
 
   var REROLL_MODULE_COST = C.REROLL_MODULE_COST;
   var CUSTOM_LOCK_KEY_COST = C.CUSTOM_LOCK_KEY_COST;
@@ -3042,6 +3973,9 @@
 
   var _GEAR_ACTION_LRU = new Map();
   var _GEAR_ACTION_LRU_MAX = 128;
+  // Target lines at/above this tier trigger the "high-tier discard" notice (and optional protection)
+  var HIGH_TIER_PROTECT = 13;
+  var ATTRIBUTE_SHORT_CN = C.ATTRIBUTE_SHORT_CN || {};
 
   /** Evaluates optimal reroll actions, EV lock types, and exact PMF cost budgets for one gear piece. */
   class SingleGearDPSolver {
@@ -3056,7 +3990,8 @@
       inventory_keys = null,
       attr_urgencies = null,
       floor_safe_attrs = null,
-      floor_required_tiers = null
+      floor_required_tiers = null,
+      protect_high_tier = false
     ) {
       this.target_attrs = Object.assign({}, target_attrs || {});
       this.target_keys = Object.keys(this.target_attrs);
@@ -3071,6 +4006,7 @@
       this.attr_urgencies = Object.assign({}, attr_urgencies || {});
       this.floor_safe_attrs = new Set(floor_safe_attrs || []);
       this.floor_required_tiers = Object.assign({}, floor_required_tiers || {});
+      this.protect_high_tier = Boolean(protect_high_tier);
     }
 
     /** Determine lock_type ('key' vs 'module') per selected slot via EV break-even analysis. */
@@ -3600,7 +4536,8 @@
         safeSig,
         freqSig,
         this.inventory_modules === null || this.inventory_modules === undefined ? 'null' : String(this.inventory_modules),
-        this.inventory_keys === null || this.inventory_keys === undefined ? 'null' : String(this.inventory_keys)
+        this.inventory_keys === null || this.inventory_keys === undefined ? 'null' : String(this.inventory_keys),
+        this.protect_high_tier ? 'pht' : 'free'
       ].join('#');
     }
 
@@ -3637,6 +4574,7 @@
         };
       } else {
         var act = this.are_attributes_present(gear) ? 'reset_attributes' : 'change_effects';
+        var high_tier_discard = null;
         var ranked_locks = this._rank_keeper_lines(gear, act);
         var locks_set = new Set(ranked_locks);
         var allow_unlock_perm = [];
@@ -3652,118 +4590,120 @@
           );
         };
 
+        var cost_data;
+        var _cmpTuples = function (a, b) {
+          for (var ti = 0; ti < Math.min(a.length, b.length); ti++) {
+            if (a[ti] !== b[ti]) return a[ti] - b[ti];
+          }
+          return a.length - b.length;
+        };
+
         if (act === 'change_effects') {
           var all_perm_indices = [];
           gear.lines.forEach(function (l, idx) {
             if (l && l.lock_type === 'module') all_perm_indices.push(idx);
           });
-          all_perm_indices.forEach(function (idx) {
-            if (!locks_set.has(idx)) mandatory_unlock_perm.add(idx);
-          });
           var max_nontarget_locks = Math.max(0, 3 - (this.target_keys.length + this.secondary_needed));
-          var nontarget_locked = Array.from(locks_set)
-            .filter(function (idx) { return !_is_assigned_target(gear.lines[idx]); })
-            .sort(function (a, b) {
-              return (gear.lines[a].tier - gear.lines[b].tier) || (a - b);
+
+          var candidate_slots = [];
+          gear.lines.forEach(function (l, idx) {
+            if (l && l.attribute && (_is_assigned_target(l) || l.lock_type === 'module')) {
+              candidate_slots.push(idx);
+            }
+          });
+          if (this.strategy_mode === 'ceiling') {
+            candidate_slots = candidate_slots.filter(function (idx) {
+              return !(idx === 0 && gear.lines[idx].lock_type !== 'module' && gear.lines[idx].tier < 12);
             });
-          while (nontarget_locked.length > max_nontarget_locks) {
-            var drop_idx = nontarget_locked.shift();
-            locks_set.delete(drop_idx);
-            if (gear.lines[drop_idx] && gear.lines[drop_idx].lock_type === 'module') {
-              mandatory_unlock_perm.add(drop_idx);
-            }
           }
-          allow_unlock_perm = Array.from(mandatory_unlock_perm).sort(function (a, b) { return a - b; });
-        }
 
-        var cost_data = this.evaluate_lock_candidate_cost(gear, locks_set, act, null, skip_pmf);
-
-        if (act === 'change_effects' && locks_set.size >= 1) {
-          var orig_locks = new Set(locks_set);
-          var _cmpTuples = function (a, b) {
-            for (var ti = 0; ti < Math.min(a.length, b.length); ti++) {
-              if (a[ti] !== b[ti]) return a[ti] - b[ti];
+          var legal_subsets = [];
+          var n_c = candidate_slots.length;
+          for (var m = 0; m < (1 << n_c); m++) {
+            var subArr = [];
+            for (var b = 0; b < n_c; b++) {
+              if ((m >> b) & 1) subArr.push(candidate_slots[b]);
             }
-            return a.length - b.length;
+            if (subArr.length > 2) continue;
+            var nt_cnt = 0;
+            for (var ni = 0; ni < subArr.length; ni++) {
+              if (!_is_assigned_target(gear.lines[subArr[ni]])) nt_cnt += 1;
+            }
+            if (nt_cnt > max_nontarget_locks) continue;
+            subArr.sort(function (a, b) { return a - b; });
+            legal_subsets.push({ arr: subArr, set: new Set(subArr) });
+          }
+          if (legal_subsets.length === 0) {
+            legal_subsets.push({ arr: [], set: new Set() });
+          }
+
+          var lambda_eff = compute_effective_exchange_rate(this.inventory_modules, this.inventory_keys, 20.0);
+          var high_idx = candidate_slots.filter(function (idx) {
+            return _is_assigned_target(gear.lines[idx]) && gear.lines[idx].tier >= HIGH_TIER_PROTECT;
+          }).sort(function (a, b) { return a - b; });
+          var _keptHigh = function (set) {
+            var c = 0;
+            for (var hi = 0; hi < high_idx.length; hi++) if (set.has(high_idx[hi])) c += 1;
+            return c;
           };
-
-          var cand_by_key = {};
-          var orig_arr = Array.from(orig_locks).sort(function (a, b) { return a - b; });
-          var non_target_droppable = orig_arr.filter(function (idx) {
-            return !_is_assigned_target(gear.lines[idx]) && gear.lines[idx].tier < 12;
-          });
-          if (non_target_droppable.length > 0) {
-            var nt_drop_set = new Set(non_target_droppable);
-            var sub_nt = new Set(orig_arr.filter(function (idx) { return !nt_drop_set.has(idx); }));
-            var nt_key = Array.from(sub_nt).sort(function (a, b) { return a - b; });
-            cand_by_key[nt_key.join(',')] = { keyArr: nt_key, set: sub_nt };
-          }
-
-          var s3_is_target = Boolean(gear.lines.length > 2 && _is_assigned_target(gear.lines[2]));
-          if (
-            (this.target_keys.length + this.secondary_needed) >= 3 &&
-            !orig_locks.has(2) &&
-            !s3_is_target
-          ) {
-            var maxMask = (1 << orig_arr.length) - 1;
-            for (var mask = 0; mask < maxMask; mask++) {
-              var subArr = [];
-              for (var bit = 0; bit < orig_arr.length; bit++) {
-                if ((mask >> bit) & 1) subArr.push(orig_arr[bit]);
-              }
-              var subSet = new Set(subArr);
-              var allDroppable = orig_arr.every(function (d) {
-                return subSet.has(d) || gear.lines[d].tier < 12;
-              });
-              if (allDroppable) {
-                cand_by_key[subArr.join(',')] = { keyArr: subArr, set: subSet };
-              }
-            }
-          }
-
-          var candEntries = Object.values(cand_by_key).sort(function (a, b) {
-            return (a.keyArr.length - b.keyArr.length) || _cmpTuples(a.keyArr, b.keyArr);
-          });
-
+          var max_kept_high = 0;
+          for (var mk = 0; mk < legal_subsets.length; mk++) max_kept_high = Math.max(max_kept_high, _keptHigh(legal_subsets[mk].set));
           var best_choice = null;
-          for (var ci = 0; ci < candEntries.length; ci++) {
-            var entry = candEntries[ci];
-            var cand_set = entry.set;
-            var cand_cost = this.evaluate_lock_candidate_cost(gear, cand_set, 'change_effects', null, skip_pmf);
-            var dropped = orig_arr.filter(function (idx) { return !cand_set.has(idx); });
-            var dropped_perm_cnt = dropped.filter(function (idx) {
-              return gear.lines[idx].lock_type === 'module';
-            }).length;
-            var margin = dropped_perm_cnt > 0 ? (1.5 * dropped_perm_cnt) : 0.5;
-            if (
-              cand_cost.stage1_modules < cost_data.stage1_modules &&
-              cand_cost.expected_modules + margin < cost_data.expected_modules
-            ) {
-              var candP90 = cand_cost.cost_budget && cand_cost.cost_budget.graduation
-                ? cand_cost.cost_budget.graduation.p90_modules
-                : 0;
-              var rank_key = [
-                cand_cost.expected_modules,
-                candP90,
-                dropped_perm_cnt,
-                cand_set.size
-              ].concat(entry.keyArr);
-              if (best_choice === null || _cmpTuples(rank_key, best_choice.rank_key) < 0) {
-                best_choice = { rank_key: rank_key, set: cand_set, cost: cand_cost };
+          var best_keep_choice = null;
+          for (var ci = 0; ci < legal_subsets.length; ci++) {
+            var subObj = legal_subsets[ci];
+            var cand_cost = this.evaluate_lock_candidate_cost(gear, subObj.set, 'change_effects', null, skip_pmf);
+            var dropped_perm_cnt = 0;
+            for (var pi = 0; pi < all_perm_indices.length; pi++) {
+              if (!subObj.set.has(all_perm_indices[pi])) dropped_perm_cnt += 1;
+            }
+            var eff_score = cand_cost.expected_modules + (cand_cost.expected_keys / Math.max(1.0, lambda_eff)) + 1.5 * dropped_perm_cnt;
+            var candP90 = cand_cost.cost_budget && cand_cost.cost_budget.graduation
+              ? cand_cost.cost_budget.graduation.p90_modules
+              : 0;
+            var rank_key = [
+              Math.round(eff_score * 10000) / 10000,
+              cand_cost.expected_modules,
+              candP90,
+              dropped_perm_cnt,
+              subObj.arr.length
+            ].concat(subObj.arr);
+            if (best_choice === null || _cmpTuples(rank_key, best_choice.rank_key) < 0) {
+              best_choice = { rank_key: rank_key, set: subObj.set, arr: subObj.arr, cost: cand_cost };
+            }
+            if (high_idx.length > 0 && _keptHigh(subObj.set) === max_kept_high) {
+              if (best_keep_choice === null || _cmpTuples(rank_key, best_keep_choice.rank_key) < 0) {
+                best_keep_choice = { rank_key: rank_key, set: subObj.set, arr: subObj.arr, cost: cand_cost };
               }
             }
           }
-
-          if (best_choice !== null) {
-            locks_set = best_choice.set;
-            cost_data = best_choice.cost;
-            var unlockSet = new Set(mandatory_unlock_perm);
-            orig_arr.forEach(function (idx) {
-              if (!locks_set.has(idx) && gear.lines[idx].lock_type === 'module') unlockSet.add(idx);
-            });
-            allow_unlock_perm = Array.from(unlockSet).sort(function (a, b) { return a - b; });
+          var free_choice = best_choice;
+          var dropped_high = high_idx.filter(function (idx) { return !free_choice.set.has(idx); });
+          var protectedHT = Boolean(this.protect_high_tier && dropped_high.length > 0 && best_keep_choice !== null);
+          if (protectedHT) best_choice = best_keep_choice;
+          if (dropped_high.length > 0 && best_keep_choice !== null && best_keep_choice.arr.join(',') !== free_choice.arr.join(',')) {
+            high_tier_discard = {
+              active: true,
+              protected: protectedHT,
+              slots: dropped_high.map(function (idx) {
+                var at = gear.lines[idx].attribute;
+                return { slot: idx, attr: at, attr_short: ATTRIBUTE_SHORT_CN[at] || at, tier: parseInt(gear.lines[idx].tier, 10) };
+              }),
+              free_locks: free_choice.arr.slice(),
+              keep_locks: best_keep_choice.arr.slice(),
+              free_expected_modules: free_choice.cost.expected_modules,
+              keep_expected_modules: best_keep_choice.cost.expected_modules,
+              saving_modules: Math.round((best_keep_choice.cost.expected_modules - free_choice.cost.expected_modules) * 10) / 10
+            };
           }
-        } else if (act === 'reset_attributes' && locks_set.size >= 1) {
+          locks_set = best_choice.set;
+          cost_data = best_choice.cost;
+          allow_unlock_perm = all_perm_indices
+            .filter(function (idx) { return !locks_set.has(idx); })
+            .sort(function (a, b) { return a - b; });
+        } else {
+          cost_data = this.evaluate_lock_candidate_cost(gear, locks_set, act, null, skip_pmf);
+          if (locks_set.size >= 1) {
           var orig_locks_r = new Set(locks_set);
           var orig_arr_r = Array.from(orig_locks_r).sort(function (a, b) { return a - b; });
           var droppableSet = new Set(orig_arr_r.filter(function (idx) {
@@ -3823,6 +4763,7 @@
               cost_data = best_choice_r.cost;
             }
           }
+          }
         }
 
         var lock_details = cost_data.lock_details || {};
@@ -3854,8 +4795,12 @@
           cost_budget: cost_data.cost_budget,
           exact_cdf_prob: cost_data.exact_cdf_prob,
           _grad_pmf: cost_data._grad_pmf,
-          _grad_shift: cost_data._grad_shift || 0
+          _grad_shift: cost_data._grad_shift || 0,
+          high_tier_discard: high_tier_discard
         };
+        if (act === 'reset_attributes' && !skip_pmf) {
+          result.s2_policy_hints = this.build_s2_policy_hints(gear, new Set(locks_set));
+        }
       }
 
       if (!skip_pmf) {
@@ -3869,7 +4814,7 @@
     }
   }
 
-  Object.assign(SingleGearDPSolver.prototype, S1.methods || {}, S2.methods || {});
+  Object.assign(SingleGearDPSolver.prototype, S1.methods || {}, S2.methods || {}, S2P.methods || {});
 
   var evLocks = { SingleGearDPSolver: SingleGearDPSolver };
   ns.ev_locks = evLocks;
@@ -5145,8 +6090,10 @@
       secondary_attrs = null,
       secondary_min_tier = 11,
       inventory_modules = null,
-      inventory_keys = null
+      inventory_keys = null,
+      protect_high_tier = false
     ) {
+      var protectHT = protect_high_tier;
       var targets = target_counts;
       var minT = min_tiers;
       var lockM = lock_mode;
@@ -5170,6 +6117,7 @@
           if ('inventory_modules' in target_counts) invMods = target_counts.inventory_modules;
           if ('inventory_keys' in target_counts) invKeys = target_counts.inventory_keys;
         }
+        if ('protect_high_tier' in target_counts) protectHT = target_counts.protect_high_tier;
       }
 
       this.gear_set = {};
@@ -5230,6 +6178,7 @@
       this.strategy_mode = stratM || 'speed';
       this.inventory_modules = invMods;
       this.inventory_keys = invKeys;
+      this.protect_high_tier = Boolean(protectHT);
 
       var totalPrimary = Object.values(this.target_counts).reduce(function (a, b) { return a + b; }, 0);
       var self = this;
@@ -5430,7 +6379,8 @@
           this.inventory_keys,
           urgencies,
           floor_safe_map[p],
-          floor_req_map[p]
+          floor_req_map[p],
+          this.protect_high_tier
         );
         var plan = solver.get_best_action_for_gear(gear);
 
@@ -5691,7 +6641,8 @@
                   tmp_targets, this.lock_mode, this.strategy_mode,
                   sec_pool, sec_needed_map[pB], this.secondary_min_tier,
                   this.inventory_modules, this.inventory_keys,
-                  urgencies, floor_safe_map[pB], floor_req_map[pB]
+                  urgencies, floor_safe_map[pB], floor_req_map[pB],
+                  this.protect_high_tier
                 );
                 var plan = solver.get_best_action_for_gear(gearB, true);
                 var evVal = Number(plan.expected_modules);
@@ -5837,6 +6788,9 @@
           strategy_mode: this.strategy_mode,
           rationale: '请先在【洗练目标】区域选择一个或多个主词条与条数，系统将立即为您推演最优路径。',
           decision_tree: [],
+          s2_policy_hints: null,
+          high_tier_discard: null,
+          protect_high_tier: this.protect_high_tier,
           global_stats: global_stats,
           ceiling_analysis: ceiling_analysis,
           pieces_analysis: {}
@@ -5892,6 +6846,9 @@
           strategy_mode: this.strategy_mode,
           rationale: '恭喜！您设定的所有装备词条目标均已全部达成，无需继续消耗模块与钥匙。',
           decision_tree: [],
+          s2_policy_hints: null,
+          high_tier_discard: null,
+          protect_high_tier: this.protect_high_tier,
           global_stats: global_stats,
           ceiling_analysis: ceiling_analysis,
           pieces_analysis: {}
@@ -6340,7 +7297,9 @@
         );
       }
 
-      var decision_tree = this._build_decision_tree(best_p, chosen_gear, best_plan, best_analysis.target_details, recommended_locks);
+      var s2_hints = best_plan.recommended_action === 'reset_attributes' ? (best_plan.s2_policy_hints || null) : null;
+      var high_tier_discard = best_plan.recommended_action === 'change_effects' ? (best_plan.high_tier_discard || null) : null;
+      var decision_tree = this._build_decision_tree(best_p, chosen_gear, best_plan, best_analysis.target_details, recommended_locks, s2_hints);
 
       return {
         status: 'ready',
@@ -6386,28 +7345,48 @@
         strategy_mode: this.strategy_mode,
         rationale: rationale_lines.join('\n\n'),
         decision_tree: decision_tree,
+        s2_policy_hints: s2_hints,
+        high_tier_discard: high_tier_discard,
+        protect_high_tier: this.protect_high_tier,
         global_stats: global_stats,
         ceiling_analysis: ceiling_analysis,
         pieces_analysis: pieces_analysis
       };
     }
 
-    _build_decision_tree(piece, gear, plan, target_details, recommended_locks) {
+    _build_decision_tree(piece, gear, plan, target_details, recommended_locks, s2_hints) {
       var tree = [];
       if (plan.recommended_action === 'reset_attributes') {
         var unmet_td = target_details.filter(function (td) { return td.status !== 'satisfied'; });
-        var cond_hit = '若待提阶词条跃迁至达标线';
-        if (unmet_td.length > 0) {
+        var hints = s2_hints || {};
+        var h_slots = hints.slots || [];
+        var unmet_slots = h_slots.filter(function (hs) { return hs.tier_class !== 'S'; });
+        var cond_hit = '待提阶词条洗到达标线';
+        if (unmet_slots.length > 0) {
+          cond_hit = '洗出 ' + unmet_slots.slice(0, 2).map(function (hs) {
+            return '#' + (hs.slot + 1) + ' ' + hs.attr_short + ' T' + hs.req_tier + '+';
+          }).join(' / ');
+        } else if (unmet_td.length > 0) {
           var req_strs = unmet_td.slice(0, 2).map(function (td) {
             return td.is_reduced_by_sum
               ? (td.attr_short + ' ≥' + td.min_value.toFixed(1) + '% (T' + td.min_tier + '+)')
               : (td.attr_short + ' T' + td.min_tier + '+');
           });
-          cond_hit = '若洗出 ' + req_strs.join(' / ');
+          cond_hit = '洗出 ' + req_strs.join(' / ');
         }
-        tree.push({ tag: '达标', condition: cond_hit, action: '【应用新数值】，达标位转锁/毕业', type: 'success' });
-        tree.push({ tag: '小涨', condition: '若主力槽升阶但未满当前线', action: '应用保底不重阶阶位再续洗', type: 'pivot' });
-        tree.push({ tag: '未升', condition: '若总阶降低或无效持平', action: '【维持原数值】绝不覆盖', type: 'retry' });
+        if (hints.active) {
+          var nmj = function (arr) { return arr.map(function (hs) { return '#' + (hs.slot + 1); }).join('、'); };
+          var seek = h_slots.filter(function (hs) { return hs.status === 'seek_downgrade'; });
+          var hold = h_slots.filter(function (hs) { return hs.status === 'hold_low'; });
+          var delayed = h_slots.filter(function (hs) { return hs.status === 'delayed_unlock'; });
+          tree.push({ tag: '命中', condition: cond_hit, action: '点【应用】，达标槽按提示上锁', type: 'success' });
+          if (seek.length) tree.push({ tag: '降阶', condition: '没中，但 ' + nmj(seek) + ' 掉到 T1~T5', action: '点【应用】降到低档，下抽更易中', type: 'downgrade' });
+          if (hold.length || seek.length) tree.push({ tag: '维持', condition: '没中，且落在 T6 以上', action: '点【保留】守住低档', type: 'retry' });
+          if (delayed.length) tree.push({ tag: '缓锁', condition: nmj(delayed) + ' 已达标但先不锁', action: '只看难槽决定【应用】/【保留】', type: 'pivot' });
+          return tree.slice(0, 4);
+        }
+        tree.push({ tag: '命中', condition: cond_hit, action: '点【应用】，达标后上锁', type: 'success' });
+        tree.push({ tag: '未中', condition: '没洗到达标线', action: '一般点【保留】；拿不准就用判定器', type: 'retry' });
       } else {
         var missing_td = target_details.filter(function (td) { return td.status === 'missing'; });
         var pri_missing = missing_td.filter(function (td) { return !td.is_secondary; });
@@ -6761,6 +7740,8 @@
 
     compute_prob_hitting_any_target: S1.compute_prob_hitting_any_target,
     SingleGearDPSolver: EV.SingleGearDPSolver,
+    S2Policy: ns.s2_policy || {},
+    s2_decide_keep_or_apply: (ns.s2_policy || {}).decide_keep_or_apply,
     OverloadOptimizer: Opt.OverloadOptimizer,
 
     parse_nikke_option_id: BP.parse_nikke_option_id,

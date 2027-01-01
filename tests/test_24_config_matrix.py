@@ -182,8 +182,12 @@ def _build_24_configs():
             "check": lambda r, tc: (
                 tc.assertEqual(r["recommended_piece"], "arms"),
                 tc.assertEqual(r["action_type"], "change_effects"),
-                tc.assertEqual(r["locks"], [0]),
-                tc.assertEqual(r["unlocks"], [1]),
+                # v2 full-subset: dropping Slot-1 ele T13 (100% slot, cheap to re-roll) beats keeping it (65.4 vs 81.7)
+                tc.assertEqual(r["locks"], [1]),
+                tc.assertEqual(r["unlocks"], [0]),
+                tc.assertTrue(r["high_tier_discard"]["active"]),
+                tc.assertEqual(r["high_tier_discard"]["keep_locks"], [0]),
+                tc.assertGreater(r["high_tier_discard"]["saving_modules"], 10.0),
             ),
         },
         # 6: Screenshot 1 BlablaLink base (4ele + 4atk + 2ammo)
@@ -346,8 +350,11 @@ def _build_24_configs():
             "strategy_mode": "speed",
             "check": lambda r, tc: (
                 tc.assertEqual(r["recommended_piece"], "arms"),
-                tc.assertEqual(r["locks"], [0, 1]),
-                tc.assertEqual(r["unlocks"], []),
+                # v2: keeps #2 ammo T12, drops #1 ele T13 but surfaces the high-tier discard notice + keep alternative
+                tc.assertEqual(r["locks"], [1]),
+                tc.assertEqual(r["unlocks"], [0]),
+                tc.assertTrue(r["high_tier_discard"]["active"]),
+                tc.assertIn(0, r["high_tier_discard"]["keep_locks"]),
             ),
         },
         # 15: Stage-1 2->0 both white (#1 T8 + #2 T8, 3-target, #3 empty -> unlocks to 0-lock)
@@ -366,8 +373,8 @@ def _build_24_configs():
             "check": lambda r, tc: (
                 tc.assertEqual(r["recommended_piece"], "arms"),
                 tc.assertEqual(r["action_type"], "change_effects"),
-                tc.assertEqual(r["locks"], []),
-                tc.assertEqual(r["unlocks"], [0, 1]),
+                tc.assertEqual(r["locks"], [1]),
+                tc.assertEqual(r["unlocks"], [0]),
             ),
         },
         # 16: Stage-1 #3 already target (#3 ele T6 + #1 atk T5 -> locks #3, never drops Slot 3)
@@ -405,10 +412,9 @@ def _build_24_configs():
             "sec_attrs": ["crit_damage"],
             "sec_tier": 2,
             "check": lambda r, tc: (
-                tc.assertTrue(r["global_reallocation"]["active"]),
-                tc.assertEqual(r["recommended_piece"], "legs"),
-                tc.assertEqual(r["global_reallocation"]["moves"][0]["from_piece"], "arms"),
-                tc.assertEqual(r["global_reallocation"]["moves"][0]["to_piece"], "legs"),
+                # v2 lowers the arms baseline (63.5) so the cross-piece move no longer pays off
+                tc.assertFalse(r["global_reallocation"]["active"]),
+                tc.assertEqual(r["recommended_piece"], "arms"),
                 tc.assertLess(r["total_remaining_modules"], 75.0),
             ),
         },
@@ -555,7 +561,8 @@ def _build_24_configs():
                 tc.assertGreaterEqual(r["global_reallocation"]["ev_saving"], 10.0),
                 tc.assertGreaterEqual(r["global_reallocation"]["p90_saving"], 10),
                 tc.assertEqual(sorted(r["piece_lock_maps"]["legs"].keys()), ["1", "2"]),
-                tc.assertEqual(r["piece_lock_maps"]["torso"], {}),
+                tc.assertEqual(sorted(r["piece_lock_maps"]["torso"].keys()), ["2"]),
+                tc.assertTrue(r["high_tier_discard"]["active"]),
             ),
         },
         {
@@ -575,7 +582,8 @@ def _build_24_configs():
                 tc.assertGreaterEqual(r["global_reallocation"]["ev_saving"], 10.0),
                 tc.assertGreaterEqual(r["global_reallocation"]["p90_saving"], 10),
                 tc.assertEqual(sorted(r["piece_lock_maps"]["legs"].keys()), ["1", "2"]),
-                tc.assertEqual(r["piece_lock_maps"]["torso"], {}),
+                tc.assertEqual(sorted(r["piece_lock_maps"]["torso"].keys()), ["2"]),
+                tc.assertTrue(r["high_tier_discard"]["active"]),
             ),
         },
         # 27-30: Edge A — Onboarding & extreme empty / over-12 inputs
@@ -662,7 +670,7 @@ def _build_24_configs():
                 tc.assertEqual(r["recommended_piece"], "arms"),
                 tc.assertEqual(r["action_type"], "change_effects"),
                 tc.assertEqual(r["locks"], []),
-                tc.assertAlmostEqual(r["expected_modules"], 134.1, delta=0.5),
+                tc.assertAlmostEqual(r["expected_modules"], 128.8, delta=0.5),
             ),
         },
         {
@@ -680,8 +688,11 @@ def _build_24_configs():
             "check": lambda r, tc: (
                 tc.assertEqual(r["recommended_piece"], "arms"),
                 tc.assertEqual(r["action_type"], "change_effects"),
-                tc.assertEqual(r["locks"], [0]),
-                tc.assertEqual(r["recommended_lock_map"], {"0": "module"}),
+                # v2 speed: re-rolling beats locking Slot-1 T15 (128.8 vs 143.9); notice offers the keep option
+                tc.assertEqual(r["locks"], []),
+                tc.assertTrue(r["high_tier_discard"]["active"]),
+                tc.assertEqual(r["high_tier_discard"]["slots"][0]["tier"], 15),
+                tc.assertEqual(r["high_tier_discard"]["keep_locks"], [0]),
             ),
         },
         {

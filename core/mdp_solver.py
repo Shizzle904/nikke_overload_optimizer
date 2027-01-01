@@ -31,6 +31,7 @@ class SingleGearDPSolver(Stage1DAGMixin, Stage2MarkovMixin, EVLocksMixin):
         attr_urgencies: Optional[Dict[str, float]] = None,
         floor_safe_attrs: Optional[Set[str]] = None,
         floor_required_tiers: Optional[Dict[str, int]] = None,
+        protect_high_tier: bool = False,
     ):
         self.target_attrs = dict(target_attrs)
         self.target_keys = list(self.target_attrs.keys())
@@ -46,6 +47,7 @@ class SingleGearDPSolver(Stage1DAGMixin, Stage2MarkovMixin, EVLocksMixin):
         self.attr_urgencies = dict(attr_urgencies or {})
         self.floor_safe_attrs: Set[str] = set(floor_safe_attrs or ())
         self.floor_required_tiers: Dict[str, int] = dict(floor_required_tiers or {})
+        self.protect_high_tier: bool = bool(protect_high_tier)
 
     def _present_secondary_hits(self, gear: GearState, require_tier: bool = False) -> int:
         if self.secondary_needed <= 0 or not self.secondary_pool:

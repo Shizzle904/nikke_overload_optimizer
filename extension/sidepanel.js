@@ -58,6 +58,7 @@
     lockMode: "smart",
     calcScope: "piece",
     rationaleOpen: false,
+    protectHighTier: false,
     simStats: { rolls: 0, modules: 0, keys: 0 },
     activeGearTab: "all",
     detailCurveScope: "graduation",
@@ -124,6 +125,8 @@
   Object.assign(ctx.actions, targetsMod);
   const gearMod = sp.createGearCards ? sp.createGearCards(ctx) : {};
   Object.assign(ctx.actions, gearMod);
+  const guidanceMod = sp.createGuidance ? sp.createGuidance(ctx) : {};
+  Object.assign(ctx.actions, guidanceMod);
   const decisionMod = sp.createDecisionPanel ? sp.createDecisionPanel(ctx) : {};
   Object.assign(ctx.actions, decisionMod);
   const simMod = sp.createSimulator ? sp.createSimulator(ctx) : {};
@@ -149,6 +152,7 @@
       state.lockMode = saved.lockMode || "smart";
       state.calcScope = saved.calcScope === "global" ? "global" : "piece";
       state.rationaleOpen = Boolean(saved.rationaleOpen);
+      state.protectHighTier = Boolean(saved.protectHighTier);
       if (saved.inventory) state.inventory = saved.inventory;
       A.loadCharacter(state.activeCharacterId, false);
     } else {
@@ -184,6 +188,7 @@
 
     A.setupExtensionListeners();
     A.setupKeyboardShortcuts();
+    if (A.setupInputEnhancements) A.setupInputEnhancements();
   }
 
   function bindStaticEventListeners() {
@@ -325,6 +330,11 @@
           A.setStrategyMode("ceiling");
           return;
         }
+        const compactBtn = e.target.closest(".gear-compact-toggle");
+        if (compactBtn && A.toggleCardExpanded) {
+          A.toggleCardExpanded(compactBtn.dataset.piece);
+          return;
+        }
         const syncBtn = e.target.closest(".btn-sync-rec-locks");
         if (syncBtn) {
           A.applyRecommendedLocks(syncBtn.dataset.piece);
@@ -392,9 +402,15 @@
       });
     }
 
+    const stepGuide = document.getElementById("step-guide");
+    if (stepGuide && A.onStepGuideClick) stepGuide.addEventListener("click", A.onStepGuideClick);
+    const dock = document.getElementById("next-step-dock");
+    if (dock && A.onDockClick) dock.addEventListener("click", A.onDockClick);
+
     const recPanel = document.getElementById("master-recommendation-panel");
     if (recPanel) {
       recPanel.addEventListener("click", (e) => {
+        if (A.onGuidancePanelClick && A.onGuidancePanelClick(e)) return;
         if (e.target.closest(".btn-simulate-roll")) {
           A.simulateRoll("auto");
         } else if (e.target.closest(".btn-simulate-alt")) {
@@ -430,6 +446,7 @@
       });
 
       recPanel.addEventListener("change", (e) => {
+        if (A.onGuidancePanelChange && A.onGuidancePanelChange(e)) return;
         if (e.target.classList.contains("calc-input-modules")) {
           A.onInventoryInputChange("modules", e.target.value);
         } else if (e.target.classList.contains("calc-input-keys")) {
