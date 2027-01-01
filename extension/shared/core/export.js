@@ -65,6 +65,8 @@
 
     compute_prob_hitting_any_target: S1.compute_prob_hitting_any_target,
     SingleGearDPSolver: EV.SingleGearDPSolver,
+    S2Policy: ns.s2_policy || {},
+    s2_decide_keep_or_apply: (ns.s2_policy || {}).decide_keep_or_apply,
     OverloadOptimizer: Opt.OverloadOptimizer,
 
     parse_nikke_option_id: BP.parse_nikke_option_id,

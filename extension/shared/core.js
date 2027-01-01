@@ -3571,6 +3571,379 @@
   }
 })(typeof window !== 'undefined' ? window : globalThis);;
 
+// === Module: shared/core/s2_policy.js ===
+/**
+ * Stage-2 (Reset Attributes) Keep-Old vs Apply-New policy model for UI guidance (v2.1).
+ * 1:1 mirror of core/s2_policy.py.
+ */
+(function (global) {
+  'use strict';
+
+  var ns = global.__NIKKE_CORE_NS = global.__NIKKE_CORE_NS || {};
+  var C = ns.constants || (typeof require === 'function' ? require('./constants.js') : {});
+  var Mech = ns.mechanics || (typeof require === 'function' ? require('./mechanics.js') : {});
+
+  var REROLL_MODULE_COST = C.REROLL_MODULE_COST;
+  var ATTRIBUTE_SHORT_CN = C.ATTRIBUTE_SHORT_CN || {};
+  var get_conditional_tier_probs = Mech.get_conditional_tier_probs;
+
+  var REP_TIER = [1, 6, 11];
+  var EPS = 1e-9;
+  var HIGH_REQ_TIER = 11;
+  var CLASS_NAMES = ['L', 'M', 'H', 'S'];
+
+  function tier_class(tier, req_t) {
+    if (tier >= req_t) return 3;
+    if (tier <= 5) return 0;
+    if (tier <= 10) return 1;
+    return 2;
+  }
+
+  function _class_probs(cur_tier, req_t) {
+    var cp = get_conditional_tier_probs(cur_tier);
+    var acc = [0.0, 0.0, 0.0, 0.0];
+    for (var t = 1; t <= 15; t++) {
+      var p = cp[t - 1];
+      if (p > 0.0) acc[tier_class(t, req_t)] += p;
+    }
+    return acc;
+  }
+
+  function _roll_cost(num_locks) {
+    var k = Math.min(2, Math.max(0, parseInt(num_locks, 10) || 0));
+    return Number(REROLL_MODULE_COST[k] || 1);
+  }
+
+  function _key(st) { return st.join(','); }
+  function _countMet(st) { var c = 0; for (var i = 0; i < st.length; i++) if (st[i] === 3) c++; return c; }
+
+  function S2PolicyModel(req_tiers, base_locks) {
+    this.req = req_tiers.map(function (r) { return Math.max(1, Math.min(15, parseInt(r, 10) || 11)); });
+    this.n = this.req.length;
+    this.base = Math.min(2, Math.max(0, parseInt(base_locks, 10) || 0));
+    this.valid = [];
+    this.rep_probs = [];
+    for (var i = 0; i < this.n; i++) {
+      var rt = this.req[i];
+      var vc = [];
+      var pm = {};
+      var los = [1, 6, 11];
+      for (var c = 0; c < 3; c++) {
+        if (rt > los[c]) {
+          vc.push(c);
+          pm[c] = _class_probs(REP_TIER[c], rt);
+        }
+      }
+      vc.push(3);
+      this.valid.push(vc);
+      this.rep_probs.push(pm);
+    }
+    this.v_opt = {};
+    this.v_greedy = {};
+    this._solve();
+  }
+
+  S2PolicyModel.prototype._states = function () {
+    var out = [[]];
+    for (var i = 0; i < this.n; i++) {
+      var nxt = [];
+      for (var s = 0; s < out.length; s++) {
+        for (var v = 0; v < this.valid[i].length; v++) nxt.push(out[s].concat([this.valid[i][v]]));
+      }
+      out = nxt;
+    }
+    return out;
+  };
+
+  S2PolicyModel.prototype.state_cost = function (st) {
+    return _roll_cost(this.base + _countMet(st));
+  };
+
+  S2PolicyModel.prototype._outcomes = function (st) {
+    var res = [{ v: [], p: 1.0 }];
+    for (var i = 0; i < st.length; i++) {
+      var c = st[i];
+      if (c === 3) {
+        res = res.map(function (o) { return { v: o.v.concat([3]), p: o.p }; });
+        continue;
+      }
+      var probs = this.rep_probs[i][c];
+      var nxt = [];
+      for (var r = 0; r < res.length; r++) {
+        for (var c2 = 0; c2 < 4; c2++) {
+          var q = probs[c2];
+          if (q > 1e-12) nxt.push({ v: res[r].v.concat([c2]), p: res[r].p * q });
+        }
+      }
+      res = nxt;
+    }
+    return res;
+  };
+
+  S2PolicyModel.prototype._solve = function () {
+    var self = this;
+    var states = this._states();
+    var byUnmet = {};
+    var outs = {};
+    states.forEach(function (st) {
+      var k = st.length - _countMet(st);
+      (byUnmet[k] = byUnmet[k] || []).push(st);
+      outs[_key(st)] = self._outcomes(st);
+    });
+    var ks = Object.keys(byUnmet).map(Number).sort(function (a, b) { return a - b; });
+    [[this.v_opt, false], [this.v_greedy, true]].forEach(function (pair) {
+      var table = pair[0];
+      var greedy = pair[1];
+      ks.forEach(function (k) {
+        var group = byUnmet[k];
+        group.forEach(function (st) { table[_key(st)] = k === 0 ? 0.0 : 1e6; });
+        if (k === 0) return;
+        for (var it = 0; it < 80; it++) {
+          var diff = 0.0;
+          for (var g = 0; g < group.length; g++) {
+            var st = group[g];
+            var sk = _key(st);
+            var v_cur = table[sk];
+            var met_cur = _countMet(st);
+            var p_keep = 0.0;
+            var acc = 0.0;
+            var os = outs[sk];
+            for (var oi = 0; oi < os.length; oi++) {
+              var nk = _key(os[oi].v);
+              var pr = os[oi].p;
+              if (nk === sk) { p_keep += pr; continue; }
+              var vn = table[nk];
+              var take = greedy ? (_countMet(os[oi].v) > met_cur) : (vn < v_cur - 1e-12);
+              if (take) acc += pr * vn;
+              else p_keep += pr;
+            }
+            var v_new = (self.state_cost(st) + acc) / Math.max(1e-9, 1.0 - p_keep);
+            diff = Math.max(diff, Math.abs(v_new - v_cur));
+            table[sk] = v_new;
+          }
+          if (diff < 1e-10) break;
+        }
+      });
+    });
+  };
+
+  S2PolicyModel.prototype.lock_form = function (tiers) {
+    var self = this;
+    return tiers.map(function (t, i) { return tier_class(parseInt(t, 10), self.req[i]); });
+  };
+
+  S2PolicyModel.prototype.evaluate = function (tiers) {
+    var st = this.lock_form(tiers);
+    var v_lock = this.v_opt[_key(st)] || 0.0;
+    var nMet = _countMet(st);
+    if (nMet === 0 || nMet === this.n) {
+      return { value: v_lock, lock_now: true, v_lock: v_lock, v_roll: v_lock };
+    }
+    var outs = [{ v: [], p: 1.0 }];
+    for (var i = 0; i < tiers.length; i++) {
+      var probs = _class_probs(parseInt(tiers[i], 10), this.req[i]);
+      var nxt = [];
+      for (var r = 0; r < outs.length; r++) {
+        for (var c2 = 0; c2 < 4; c2++) {
+          var q = probs[c2];
+          if (q > 1e-12) nxt.push({ v: outs[r].v.concat([c2]), p: outs[r].p * q });
+        }
+      }
+      outs = nxt;
+    }
+    var c0 = _roll_cost(this.base);
+    var r_val = v_lock;
+    for (var it = 0; it < 80; it++) {
+      var acc = 0.0;
+      var p_keep = 0.0;
+      for (var oi = 0; oi < outs.length; oi++) {
+        var vn = this.v_opt[_key(outs[oi].v)] || 0.0;
+        if (vn < r_val - 1e-12) acc += outs[oi].p * vn;
+        else p_keep += outs[oi].p;
+      }
+      var r_new = (c0 + acc) / Math.max(1e-9, 1.0 - p_keep);
+      if (Math.abs(r_new - r_val) < 1e-10) { r_val = r_new; break; }
+      r_val = r_new;
+    }
+    var lock_now = v_lock <= r_val + EPS;
+    return { value: Math.min(v_lock, r_val), lock_now: lock_now, v_lock: v_lock, v_roll: r_val };
+  };
+
+  S2PolicyModel.prototype.greedy_value = function (tiers) {
+    return this.v_greedy[_key(this.lock_form(tiers))] || 0.0;
+  };
+
+  var _MODEL_CACHE = new Map();
+
+  function get_model(req_tiers, base_locks) {
+    var req = req_tiers.map(function (r) { return parseInt(r, 10); });
+    var base = Math.min(2, Math.max(0, parseInt(base_locks, 10) || 0));
+    var key = req.join(',') + '|' + base;
+    var m = _MODEL_CACHE.get(key);
+    if (!m) {
+      m = new S2PolicyModel(req, base);
+      if (_MODEL_CACHE.size > 256) _MODEL_CACHE.clear();
+      _MODEL_CACHE.set(key, m);
+    }
+    return m;
+  }
+
+  function _r2(x) { return Math.round(x * 100) / 100; }
+  function _r1(x) { return Math.round(x * 10) / 10; }
+
+  function decide_keep_or_apply(req_tiers, base_locks, old_tiers, new_tiers) {
+    var model = get_model(req_tiers, base_locks);
+    var ev_old = model.evaluate(old_tiers);
+    var ev_new = model.evaluate(new_tiers);
+    var apply_new = ev_new.value < ev_old.value - 1e-6;
+    var new_cls = model.lock_form(new_tiers);
+    var old_cls = model.lock_form(old_tiers);
+    var lock_slots = [];
+    var hold_unlocked = [];
+    if (apply_new) {
+      var met_new = [];
+      new_cls.forEach(function (c, i) { if (c === 3) met_new.push(i); });
+      if (ev_new.lock_now) lock_slots = met_new;
+      else hold_unlocked = met_new;
+    }
+    var n_met_new = _countMet(new_cls);
+    var reason;
+    var i;
+    var anyHit = false;
+    var anyDown = false;
+    for (i = 0; i < model.n; i++) {
+      if (new_cls[i] === 3 && old_cls[i] < 3) anyHit = true;
+      if (new_cls[i] === 0 && (old_cls[i] === 1 || old_cls[i] === 2)) anyDown = true;
+    }
+    if (!apply_new) reason = 'keep';
+    else if (n_met_new === model.n) reason = 'done';
+    else if (anyHit) reason = 'hit';
+    else if (anyDown) reason = 'downgrade';
+    else reason = 'improve';
+    return {
+      apply: Boolean(apply_new),
+      reason: reason,
+      lock_slots: lock_slots,
+      hold_unlocked: hold_unlocked,
+      value_old: _r2(ev_old.value),
+      value_new: _r2(ev_new.value),
+      saving: _r2(Math.max(0.0, ev_old.value - ev_new.value))
+    };
+  }
+
+  function build_s2_policy_hints(slots, base_locks) {
+    var baseInt = parseInt(base_locks, 10) || 0;
+    if (!slots || slots.length === 0) {
+      return {
+        active: false, downgrade_active: false, delayed_lock_active: false,
+        estimated_saving_modules: 0.0, slots: [], banner_text: '',
+        model: { req_tiers: [], base_locks: baseInt, cur_tiers: [], slot_indices: [] }
+      };
+    }
+    var req = slots.map(function (s) { return parseInt(s.req_tier, 10); });
+    var cur = slots.map(function (s) { return parseInt(s.cur_tier, 10); });
+    var model = get_model(req, base_locks);
+    var ev = model.evaluate(cur);
+    var greedy = model.greedy_value(cur);
+    var saving = _r1(Math.max(0.0, greedy - ev.value));
+    var st = model.lock_form(cur);
+    var any_unmet = st.some(function (c) { return c < 3; });
+    var out_slots = slots.map(function (s, i) {
+      var c = st[i];
+      var status = 'normal';
+      var tip = '';
+      if (c === 3) {
+        if (any_unmet && !ev.lock_now) {
+          status = 'delayed_unlock';
+          tip = '暂不锁：维持低单抽成本，等同件难槽达标后再补洗';
+        }
+      } else if (req[i] >= HIGH_REQ_TIER) {
+        if (c === 0) {
+          status = 'hold_low';
+          tip = '已在 T1~T5 低档：没洗到目标时点【保留】，别升到中高档';
+        } else {
+          status = 'seek_downgrade';
+          tip = '洗出 T1~T5 时点【应用】降到低档，下一抽命中率更高';
+        }
+      }
+      return {
+        slot: parseInt(s.slot, 10), attr: s.attr, attr_short: s.attr_short || '',
+        current_tier: cur[i], req_tier: req[i], tier_class: CLASS_NAMES[c],
+        status: status, tip: tip
+      };
+    });
+    var downgrade_active = out_slots.some(function (o) { return o.status === 'hold_low' || o.status === 'seek_downgrade'; });
+    var delayed_active = out_slots.some(function (o) { return o.status === 'delayed_unlock'; });
+    var active = (downgrade_active && saving >= 1.0) || delayed_active;
+    var banner = '';
+    if (active) {
+      var parts = [];
+      var nm = function (arr) { return arr.map(function (o) { return '#' + (o.slot + 1); }).join('、'); };
+      if (delayed_active) {
+        parts.push('暂不锁 ' + nm(out_slots.filter(function (o) { return o.status === 'delayed_unlock'; })) + '，先一起洗难槽');
+      }
+      var seek = out_slots.filter(function (o) { return o.status === 'seek_downgrade'; });
+      var hold = out_slots.filter(function (o) { return o.status === 'hold_low'; });
+      if (seek.length) parts.push(nm(seek) + ' 洗出 T1~T5 点【应用】');
+      if (hold.length) parts.push(nm(hold) + ' 没中就点【保留】守住低档');
+      banner = '卡低档提率：' + parts.join('；');
+      if (saving >= 1.0) banner += '，预计省 ~' + saving.toFixed(1) + ' 石';
+    }
+    return {
+      active: Boolean(active),
+      downgrade_active: Boolean(downgrade_active),
+      delayed_lock_active: Boolean(delayed_active),
+      estimated_saving_modules: saving,
+      slots: out_slots,
+      banner_text: banner,
+      model: {
+        req_tiers: req, base_locks: model.base, cur_tiers: cur,
+        slot_indices: slots.map(function (s) { return parseInt(s.slot, 10); })
+      }
+    };
+  }
+
+  /** Mixin for SingleGearDPSolver (mirror of Stage2MarkovMixin.build_s2_policy_hints). */
+  function build_s2_policy_hints_for_gear(gear, fixed_locks) {
+    var slots = [];
+    for (var idx = 0; idx < gear.lines.length; idx++) {
+      var line = gear.lines[idx];
+      if (fixed_locks.has(idx) || !line || !line.attribute) continue;
+      var attr = line.attribute;
+      var min_t;
+      var eff_req_t;
+      if (attr in this.target_attrs) {
+        min_t = this.target_attrs[attr];
+        eff_req_t = Math.max(min_t, this.floor_required_tiers[attr] || 1);
+      } else if (this.secondary_needed > 0 && this.secondary_pool.includes(attr)) {
+        min_t = eff_req_t = this.secondary_min_tier;
+      } else {
+        continue;
+      }
+      var req_t = line.tier < min_t ? min_t : eff_req_t;
+      slots.push({
+        slot: idx, attr: attr, attr_short: ATTRIBUTE_SHORT_CN[attr] || attr,
+        cur_tier: parseInt(line.tier, 10), req_tier: parseInt(req_t, 10)
+      });
+    }
+    return build_s2_policy_hints(slots, Math.min(2, fixed_locks.size));
+  }
+
+  var s2Policy = {
+    tier_class: tier_class,
+    S2PolicyModel: S2PolicyModel,
+    get_model: get_model,
+    decide_keep_or_apply: decide_keep_or_apply,
+    build_s2_policy_hints: build_s2_policy_hints,
+    methods: { build_s2_policy_hints: build_s2_policy_hints_for_gear }
+  };
+  ns.s2_policy = s2Policy;
+
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = s2Policy;
+  }
+})(typeof window !== 'undefined' ? window : globalThis);;
+
 // === Module: shared/core/ev_locks.js ===
 /**
  * SingleGearDPSolver & EV-Based Smart Hybrid Lock Evaluation.
@@ -3584,6 +3957,7 @@
   var PMF = ns.pmf_math || (typeof require === 'function' ? require('./pmf_math.js') : {});
   var S1 = ns.stage1_dag || (typeof require === 'function' ? require('./stage1_dag.js') : {});
   var S2 = ns.stage2_markov || (typeof require === 'function' ? require('./stage2_markov.js') : {});
+  var S2P = ns.s2_policy || (typeof require === 'function' ? require('./s2_policy.js') : {});
 
   var REROLL_MODULE_COST = C.REROLL_MODULE_COST;
   var CUSTOM_LOCK_KEY_COST = C.CUSTOM_LOCK_KEY_COST;
@@ -3599,6 +3973,9 @@
 
   var _GEAR_ACTION_LRU = new Map();
   var _GEAR_ACTION_LRU_MAX = 128;
+  // Target lines at/above this tier trigger the "high-tier discard" notice (and optional protection)
+  var HIGH_TIER_PROTECT = 13;
+  var ATTRIBUTE_SHORT_CN = C.ATTRIBUTE_SHORT_CN || {};
 
   /** Evaluates optimal reroll actions, EV lock types, and exact PMF cost budgets for one gear piece. */
   class SingleGearDPSolver {
@@ -3613,7 +3990,8 @@
       inventory_keys = null,
       attr_urgencies = null,
       floor_safe_attrs = null,
-      floor_required_tiers = null
+      floor_required_tiers = null,
+      protect_high_tier = false
     ) {
       this.target_attrs = Object.assign({}, target_attrs || {});
       this.target_keys = Object.keys(this.target_attrs);
@@ -3628,6 +4006,7 @@
       this.attr_urgencies = Object.assign({}, attr_urgencies || {});
       this.floor_safe_attrs = new Set(floor_safe_attrs || []);
       this.floor_required_tiers = Object.assign({}, floor_required_tiers || {});
+      this.protect_high_tier = Boolean(protect_high_tier);
     }
 
     /** Determine lock_type ('key' vs 'module') per selected slot via EV break-even analysis. */
@@ -4157,7 +4536,8 @@
         safeSig,
         freqSig,
         this.inventory_modules === null || this.inventory_modules === undefined ? 'null' : String(this.inventory_modules),
-        this.inventory_keys === null || this.inventory_keys === undefined ? 'null' : String(this.inventory_keys)
+        this.inventory_keys === null || this.inventory_keys === undefined ? 'null' : String(this.inventory_keys),
+        this.protect_high_tier ? 'pht' : 'free'
       ].join('#');
     }
 
@@ -4194,6 +4574,7 @@
         };
       } else {
         var act = this.are_attributes_present(gear) ? 'reset_attributes' : 'change_effects';
+        var high_tier_discard = null;
         var ranked_locks = this._rank_keeper_lines(gear, act);
         var locks_set = new Set(ranked_locks);
         var allow_unlock_perm = [];
@@ -4257,7 +4638,18 @@
           }
 
           var lambda_eff = compute_effective_exchange_rate(this.inventory_modules, this.inventory_keys, 20.0);
+          var high_idx = candidate_slots.filter(function (idx) {
+            return _is_assigned_target(gear.lines[idx]) && gear.lines[idx].tier >= HIGH_TIER_PROTECT;
+          }).sort(function (a, b) { return a - b; });
+          var _keptHigh = function (set) {
+            var c = 0;
+            for (var hi = 0; hi < high_idx.length; hi++) if (set.has(high_idx[hi])) c += 1;
+            return c;
+          };
+          var max_kept_high = 0;
+          for (var mk = 0; mk < legal_subsets.length; mk++) max_kept_high = Math.max(max_kept_high, _keptHigh(legal_subsets[mk].set));
           var best_choice = null;
+          var best_keep_choice = null;
           for (var ci = 0; ci < legal_subsets.length; ci++) {
             var subObj = legal_subsets[ci];
             var cand_cost = this.evaluate_lock_candidate_cost(gear, subObj.set, 'change_effects', null, skip_pmf);
@@ -4277,8 +4669,32 @@
               subObj.arr.length
             ].concat(subObj.arr);
             if (best_choice === null || _cmpTuples(rank_key, best_choice.rank_key) < 0) {
-              best_choice = { rank_key: rank_key, set: subObj.set, cost: cand_cost };
+              best_choice = { rank_key: rank_key, set: subObj.set, arr: subObj.arr, cost: cand_cost };
             }
+            if (high_idx.length > 0 && _keptHigh(subObj.set) === max_kept_high) {
+              if (best_keep_choice === null || _cmpTuples(rank_key, best_keep_choice.rank_key) < 0) {
+                best_keep_choice = { rank_key: rank_key, set: subObj.set, arr: subObj.arr, cost: cand_cost };
+              }
+            }
+          }
+          var free_choice = best_choice;
+          var dropped_high = high_idx.filter(function (idx) { return !free_choice.set.has(idx); });
+          var protectedHT = Boolean(this.protect_high_tier && dropped_high.length > 0 && best_keep_choice !== null);
+          if (protectedHT) best_choice = best_keep_choice;
+          if (dropped_high.length > 0 && best_keep_choice !== null && best_keep_choice.arr.join(',') !== free_choice.arr.join(',')) {
+            high_tier_discard = {
+              active: true,
+              protected: protectedHT,
+              slots: dropped_high.map(function (idx) {
+                var at = gear.lines[idx].attribute;
+                return { slot: idx, attr: at, attr_short: ATTRIBUTE_SHORT_CN[at] || at, tier: parseInt(gear.lines[idx].tier, 10) };
+              }),
+              free_locks: free_choice.arr.slice(),
+              keep_locks: best_keep_choice.arr.slice(),
+              free_expected_modules: free_choice.cost.expected_modules,
+              keep_expected_modules: best_keep_choice.cost.expected_modules,
+              saving_modules: Math.round((best_keep_choice.cost.expected_modules - free_choice.cost.expected_modules) * 10) / 10
+            };
           }
           locks_set = best_choice.set;
           cost_data = best_choice.cost;
@@ -4379,8 +4795,12 @@
           cost_budget: cost_data.cost_budget,
           exact_cdf_prob: cost_data.exact_cdf_prob,
           _grad_pmf: cost_data._grad_pmf,
-          _grad_shift: cost_data._grad_shift || 0
+          _grad_shift: cost_data._grad_shift || 0,
+          high_tier_discard: high_tier_discard
         };
+        if (act === 'reset_attributes' && !skip_pmf) {
+          result.s2_policy_hints = this.build_s2_policy_hints(gear, new Set(locks_set));
+        }
       }
 
       if (!skip_pmf) {
@@ -4394,7 +4814,7 @@
     }
   }
 
-  Object.assign(SingleGearDPSolver.prototype, S1.methods || {}, S2.methods || {});
+  Object.assign(SingleGearDPSolver.prototype, S1.methods || {}, S2.methods || {}, S2P.methods || {});
 
   var evLocks = { SingleGearDPSolver: SingleGearDPSolver };
   ns.ev_locks = evLocks;
@@ -5670,8 +6090,10 @@
       secondary_attrs = null,
       secondary_min_tier = 11,
       inventory_modules = null,
-      inventory_keys = null
+      inventory_keys = null,
+      protect_high_tier = false
     ) {
+      var protectHT = protect_high_tier;
       var targets = target_counts;
       var minT = min_tiers;
       var lockM = lock_mode;
@@ -5695,6 +6117,7 @@
           if ('inventory_modules' in target_counts) invMods = target_counts.inventory_modules;
           if ('inventory_keys' in target_counts) invKeys = target_counts.inventory_keys;
         }
+        if ('protect_high_tier' in target_counts) protectHT = target_counts.protect_high_tier;
       }
 
       this.gear_set = {};
@@ -5755,6 +6178,7 @@
       this.strategy_mode = stratM || 'speed';
       this.inventory_modules = invMods;
       this.inventory_keys = invKeys;
+      this.protect_high_tier = Boolean(protectHT);
 
       var totalPrimary = Object.values(this.target_counts).reduce(function (a, b) { return a + b; }, 0);
       var self = this;
@@ -5955,7 +6379,8 @@
           this.inventory_keys,
           urgencies,
           floor_safe_map[p],
-          floor_req_map[p]
+          floor_req_map[p],
+          this.protect_high_tier
         );
         var plan = solver.get_best_action_for_gear(gear);
 
@@ -6216,7 +6641,8 @@
                   tmp_targets, this.lock_mode, this.strategy_mode,
                   sec_pool, sec_needed_map[pB], this.secondary_min_tier,
                   this.inventory_modules, this.inventory_keys,
-                  urgencies, floor_safe_map[pB], floor_req_map[pB]
+                  urgencies, floor_safe_map[pB], floor_req_map[pB],
+                  this.protect_high_tier
                 );
                 var plan = solver.get_best_action_for_gear(gearB, true);
                 var evVal = Number(plan.expected_modules);
@@ -6362,6 +6788,9 @@
           strategy_mode: this.strategy_mode,
           rationale: '请先在【洗练目标】区域选择一个或多个主词条与条数，系统将立即为您推演最优路径。',
           decision_tree: [],
+          s2_policy_hints: null,
+          high_tier_discard: null,
+          protect_high_tier: this.protect_high_tier,
           global_stats: global_stats,
           ceiling_analysis: ceiling_analysis,
           pieces_analysis: {}
@@ -6417,6 +6846,9 @@
           strategy_mode: this.strategy_mode,
           rationale: '恭喜！您设定的所有装备词条目标均已全部达成，无需继续消耗模块与钥匙。',
           decision_tree: [],
+          s2_policy_hints: null,
+          high_tier_discard: null,
+          protect_high_tier: this.protect_high_tier,
           global_stats: global_stats,
           ceiling_analysis: ceiling_analysis,
           pieces_analysis: {}
@@ -6865,7 +7297,9 @@
         );
       }
 
-      var decision_tree = this._build_decision_tree(best_p, chosen_gear, best_plan, best_analysis.target_details, recommended_locks);
+      var s2_hints = best_plan.recommended_action === 'reset_attributes' ? (best_plan.s2_policy_hints || null) : null;
+      var high_tier_discard = best_plan.recommended_action === 'change_effects' ? (best_plan.high_tier_discard || null) : null;
+      var decision_tree = this._build_decision_tree(best_p, chosen_gear, best_plan, best_analysis.target_details, recommended_locks, s2_hints);
 
       return {
         status: 'ready',
@@ -6911,28 +7345,48 @@
         strategy_mode: this.strategy_mode,
         rationale: rationale_lines.join('\n\n'),
         decision_tree: decision_tree,
+        s2_policy_hints: s2_hints,
+        high_tier_discard: high_tier_discard,
+        protect_high_tier: this.protect_high_tier,
         global_stats: global_stats,
         ceiling_analysis: ceiling_analysis,
         pieces_analysis: pieces_analysis
       };
     }
 
-    _build_decision_tree(piece, gear, plan, target_details, recommended_locks) {
+    _build_decision_tree(piece, gear, plan, target_details, recommended_locks, s2_hints) {
       var tree = [];
       if (plan.recommended_action === 'reset_attributes') {
         var unmet_td = target_details.filter(function (td) { return td.status !== 'satisfied'; });
-        var cond_hit = '若待提阶词条跃迁至达标线';
-        if (unmet_td.length > 0) {
+        var hints = s2_hints || {};
+        var h_slots = hints.slots || [];
+        var unmet_slots = h_slots.filter(function (hs) { return hs.tier_class !== 'S'; });
+        var cond_hit = '待提阶词条洗到达标线';
+        if (unmet_slots.length > 0) {
+          cond_hit = '洗出 ' + unmet_slots.slice(0, 2).map(function (hs) {
+            return '#' + (hs.slot + 1) + ' ' + hs.attr_short + ' T' + hs.req_tier + '+';
+          }).join(' / ');
+        } else if (unmet_td.length > 0) {
           var req_strs = unmet_td.slice(0, 2).map(function (td) {
             return td.is_reduced_by_sum
               ? (td.attr_short + ' ≥' + td.min_value.toFixed(1) + '% (T' + td.min_tier + '+)')
               : (td.attr_short + ' T' + td.min_tier + '+');
           });
-          cond_hit = '若洗出 ' + req_strs.join(' / ');
+          cond_hit = '洗出 ' + req_strs.join(' / ');
         }
-        tree.push({ tag: '达标', condition: cond_hit, action: '【应用新数值】，达标位转锁/毕业', type: 'success' });
-        tree.push({ tag: '小涨', condition: '若主力槽升阶但未满当前线', action: '应用保底不重阶阶位再续洗', type: 'pivot' });
-        tree.push({ tag: '未升', condition: '若总阶降低或无效持平', action: '【维持原数值】绝不覆盖', type: 'retry' });
+        if (hints.active) {
+          var nmj = function (arr) { return arr.map(function (hs) { return '#' + (hs.slot + 1); }).join('、'); };
+          var seek = h_slots.filter(function (hs) { return hs.status === 'seek_downgrade'; });
+          var hold = h_slots.filter(function (hs) { return hs.status === 'hold_low'; });
+          var delayed = h_slots.filter(function (hs) { return hs.status === 'delayed_unlock'; });
+          tree.push({ tag: '命中', condition: cond_hit, action: '点【应用】，达标槽按提示上锁', type: 'success' });
+          if (seek.length) tree.push({ tag: '降阶', condition: '没中，但 ' + nmj(seek) + ' 掉到 T1~T5', action: '点【应用】降到低档，下抽更易中', type: 'downgrade' });
+          if (hold.length || seek.length) tree.push({ tag: '维持', condition: '没中，且落在 T6 以上', action: '点【保留】守住低档', type: 'retry' });
+          if (delayed.length) tree.push({ tag: '缓锁', condition: nmj(delayed) + ' 已达标但先不锁', action: '只看难槽决定【应用】/【保留】', type: 'pivot' });
+          return tree.slice(0, 4);
+        }
+        tree.push({ tag: '命中', condition: cond_hit, action: '点【应用】，达标后上锁', type: 'success' });
+        tree.push({ tag: '未中', condition: '没洗到达标线', action: '一般点【保留】；拿不准就用判定器', type: 'retry' });
       } else {
         var missing_td = target_details.filter(function (td) { return td.status === 'missing'; });
         var pri_missing = missing_td.filter(function (td) { return !td.is_secondary; });
@@ -7286,6 +7740,8 @@
 
     compute_prob_hitting_any_target: S1.compute_prob_hitting_any_target,
     SingleGearDPSolver: EV.SingleGearDPSolver,
+    S2Policy: ns.s2_policy || {},
+    s2_decide_keep_or_apply: (ns.s2_policy || {}).decide_keep_or_apply,
     OverloadOptimizer: Opt.OverloadOptimizer,
 
     parse_nikke_option_id: BP.parse_nikke_option_id,

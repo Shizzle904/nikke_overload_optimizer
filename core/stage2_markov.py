@@ -6,6 +6,7 @@ import math
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from .constants import (
+    ATTRIBUTE_SHORT_CN,
     CUSTOM_LOCK_KEY_COST,
     CUSTOM_MODULE_PERM_LOCK_COST,
     PMF_CAP,
@@ -15,6 +16,7 @@ from .constants import (
     geometric_quantile_rolls,
 )
 from .mechanics import GearState, get_conditional_tier_probs
+from .s2_policy import build_s2_policy_hints
 
 
 def _build_stage2_tier_tables() -> Tuple[Tuple[float, ...], Tuple[float, ...]]:
@@ -822,6 +824,27 @@ class Stage2MarkovMixin:
         return self._solve_stage2_tier_mdp(
             slot_specs, base_locks, compute_pmf=compute_pmf, max_cost=max_cost
         )
+
+    def build_s2_policy_hints(self, gear: GearState, fixed_locks: Set[int]) -> Dict[str, Any]:
+        """UI-facing Keep/Apply policy hints for the unlocked target slots under `fixed_locks` (v2.1)."""
+        slots: List[Dict[str, Any]] = []
+        for idx, line in enumerate(gear.lines):
+            if idx in fixed_locks or not line.attribute:
+                continue
+            attr = line.attribute
+            if attr in self.target_attrs:
+                min_t = self.target_attrs[attr]
+                eff_req_t = max(min_t, self.floor_required_tiers.get(attr, 1))
+            elif self.secondary_needed > 0 and attr in self.secondary_pool:
+                min_t = eff_req_t = self.secondary_min_tier
+            else:
+                continue
+            req_t = min_t if line.tier < min_t else eff_req_t
+            slots.append({
+                "slot": idx, "attr": attr, "attr_short": ATTRIBUTE_SHORT_CN.get(attr, attr),
+                "cur_tier": int(line.tier), "req_tier": int(req_t),
+            })
+        return build_s2_policy_hints(slots, min(2, len(fixed_locks)))
 
     def _prepare_stage2_mixture(
         self,

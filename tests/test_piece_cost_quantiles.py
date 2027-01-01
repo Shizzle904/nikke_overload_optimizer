@@ -1584,10 +1584,12 @@ class TestExtensionParityAndUI(unittest.TestCase):
         # In key mode (no +3 perm-lock re-buy fee on future lock), 2->1 downgrade clearly wins
         s_arms_key = mdp_solver.SingleGearDPSolver({"elemental_damage": 13, "max_ammo": 7, "atk": 2}, lock_mode="key")
         p_arms_key = s_arms_key.get_best_action_for_gear(arms_ss2)
-        self.assertEqual(p_arms_key["lock_indices"], [0])
-        self.assertEqual(p_arms_key["allow_unlock_perm"], [1])
-        self.assertLess(p_arms_key["expected_modules"], 78.0)
-        self.assertLess(p_arms_key["cost_budget"]["graduation"]["p90_modules"], 165)
+        # v2 unified effective cost (modules + keys/lambda): keeping [0,1] (78.4 mods, 0 keys) beats
+        # the old 2->1 downgrade (76.4 mods + 658 keys)
+        self.assertEqual(p_arms_key["lock_indices"], [0, 1])
+        self.assertEqual(p_arms_key["allow_unlock_perm"], [])
+        self.assertLess(p_arms_key["expected_modules"], 80.0)
+        self.assertEqual(p_arms_key["expected_keys"], 0)
         # In smart mode, accounting for +3 perm-lock re-buy fee makes keeping [0,1] (78.4) tie/beat unlocking (MC 78.43 vs 77.99)
         s_arms = mdp_solver.SingleGearDPSolver({"elemental_damage": 13, "max_ammo": 7, "atk": 2}, lock_mode="smart")
         p_arms = s_arms.get_best_action_for_gear(arms_ss2)
@@ -1688,10 +1690,9 @@ class TestExtensionParityAndUI(unittest.TestCase):
             secondary_attrs=["crit_damage"],
             secondary_min_tier=2,
         ).compute_next_best_action()
-        self.assertTrue(r_legs["global_reallocation"]["active"])
-        self.assertEqual(r_legs["global_reallocation"]["moves"][0]["from_piece"], "arms")
-        self.assertEqual(r_legs["global_reallocation"]["moves"][0]["to_piece"], "legs")
-        self.assertEqual(r_legs["recommended_piece"], "legs")
+        # v2 lowers the un-reallocated arms baseline (63.5) so the arms -> legs move no longer pays off
+        self.assertFalse(r_legs["global_reallocation"]["active"])
+        self.assertEqual(r_legs["recommended_piece"], "arms")
         self.assertLess(r_legs["total_remaining_modules"], 75.0)
         self.assertLess(r_legs["total_remaining_p90_modules"], 130)
 

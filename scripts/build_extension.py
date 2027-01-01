@@ -37,6 +37,7 @@ CORE_MODULES = [
     os.path.join("shared", "core", "mechanics.js"),
     os.path.join("shared", "core", "stage1_dag.js"),
     os.path.join("shared", "core", "stage2_markov.js"),
+    os.path.join("shared", "core", "s2_policy.js"),
     os.path.join("shared", "core", "ev_locks.js"),
     os.path.join("shared", "core", "potential.js"),
     os.path.join("shared", "core", "allocator.js"),

@@ -7,6 +7,7 @@ import math
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from .constants import (
+    ATTRIBUTE_SHORT_CN,
     CUSTOM_LOCK_KEY_COST,
     CUSTOM_MODULE_PERM_LOCK_COST,
     PMF_BINS,
@@ -26,6 +27,8 @@ from .stage1_dag import compute_prob_hitting_any_target
 
 _GEAR_ACTION_LRU: "OrderedDict[Any, Dict[str, Any]]" = OrderedDict()
 _GEAR_ACTION_LRU_MAX = 128
+# Target lines at/above this tier trigger the "high-tier discard" notice (and optional protection)
+HIGH_TIER_PROTECT = 13
 
 
 def _lock_entry(
@@ -316,6 +319,7 @@ class EVLocksMixin:
             tuple(sorted(self.floor_required_tiers.items())),
             self.inventory_modules,
             self.inventory_keys,
+            bool(self.protect_high_tier),
         )
 
     def get_best_action_for_gear(self, gear: GearState, skip_pmf: bool = False) -> Dict[str, Any]:
@@ -340,6 +344,7 @@ class EVLocksMixin:
             }
         else:
             act = "reset_attributes" if self.are_attributes_present(gear) else "change_effects"
+            high_tier_discard: Optional[Dict[str, Any]] = None
             locks_set = set(self._rank_keeper_lines(gear, act))
             allow_unlock_perm: List[int] = []
             mandatory_unlock_perm: Set[int] = set()
@@ -385,7 +390,13 @@ class EVLocksMixin:
 
                 # Evaluate all legal subsets with unified effective cost (modules + keys/lambda_eff + perm-unlock hysteresis)
                 lambda_eff = compute_effective_exchange_rate(self.inventory_modules, self.inventory_keys, expected_rolls=20.0)
+                high_idx = sorted(
+                    idx for idx in candidate_slots
+                    if _is_assigned_target(gear.lines[idx]) and gear.lines[idx].tier >= HIGH_TIER_PROTECT
+                )
                 best_choice = None
+                best_keep_choice = None
+                max_kept_high = max((len(set(high_idx) & sub) for sub in legal_subsets), default=0)
                 for sub in legal_subsets:
                     cand_cost = self.evaluate_lock_candidate_cost(gear, sub, "change_effects", skip_pmf=skip_pmf)
                     dropped_perm_cnt = sum(1 for idx in all_perm_indices if idx not in sub)
@@ -401,6 +412,35 @@ class EVLocksMixin:
                     )
                     if best_choice is None or rank_key < best_choice[0]:
                         best_choice = (rank_key, sub, cand_cost)
+                    if high_idx and len(set(high_idx) & sub) == max_kept_high:
+                        if best_keep_choice is None or rank_key < best_keep_choice[0]:
+                            best_keep_choice = (rank_key, sub, cand_cost)
+
+                free_choice = best_choice
+                dropped_high = [idx for idx in high_idx if idx not in free_choice[1]]
+                protected = bool(self.protect_high_tier and dropped_high and best_keep_choice is not None)
+                if protected:
+                    best_choice = best_keep_choice
+                if dropped_high and best_keep_choice is not None and best_keep_choice[1] != free_choice[1]:
+                    keep_cost = best_keep_choice[2]
+                    free_cost = free_choice[2]
+                    high_tier_discard = {
+                        "active": True,
+                        "protected": protected,
+                        "slots": [
+                            {
+                                "slot": idx, "attr": gear.lines[idx].attribute,
+                                "attr_short": ATTRIBUTE_SHORT_CN.get(gear.lines[idx].attribute, gear.lines[idx].attribute),
+                                "tier": int(gear.lines[idx].tier),
+                            }
+                            for idx in dropped_high
+                        ],
+                        "free_locks": sorted(free_choice[1]),
+                        "keep_locks": sorted(best_keep_choice[1]),
+                        "free_expected_modules": free_cost["expected_modules"],
+                        "keep_expected_modules": keep_cost["expected_modules"],
+                        "saving_modules": round(keep_cost["expected_modules"] - free_cost["expected_modules"], 1),
+                    }
 
                 _, locks_set, cost_data = best_choice
                 allow_unlock_perm = sorted(idx for idx in all_perm_indices if idx not in locks_set)
@@ -461,7 +501,10 @@ class EVLocksMixin:
                 "exact_cdf_prob": cost_data["exact_cdf_prob"],
                 "_grad_pmf": cost_data.get("_grad_pmf"),
                 "_grad_shift": cost_data.get("_grad_shift", 0),
+                "high_tier_discard": high_tier_discard,
             }
+            if act == "reset_attributes" and not skip_pmf:
+                result["s2_policy_hints"] = self.build_s2_policy_hints(gear, set(locks_set))
 
         if not skip_pmf:
             _GEAR_ACTION_LRU[cache_key] = result
