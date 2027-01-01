@@ -6,7 +6,7 @@
 
 | 版本 | 发布日期 | 核心主题 | 详细更新文档 |
 | :--- | :--- | :--- | :--- |
-| **v1.5.0** | 2027-01-01 | v2 算法（Stage-1 Bellman、全子集枚举、Stage-2 64 状态 MDP）+ 重设数值「保留/应用」判定器、降阶推荐、高档词条丢弃提示 + 下一步指引与手机/电脑录入优化 | 见下方精简记录 |
+| **v1.5.0** | 2027-01-01 | v2 算法（Stage-1 Bellman、全子集枚举、Stage-2 64 状态 MDP）+ 重设数值「保留/应用」判定器、降阶推荐、高档词条丢弃提示 + 下一步指引与手机/电脑录入优化 | [RELEASE_NOTES_v1.5.0.md](docs/releases/RELEASE_NOTES_v1.5.0.md) |
 | **v1.4.1** | 2026-12-19 | v1.4.0 审计收尾（副词条任意槽保护 / `min_value` 按持有属性 / 子集 tiebreak 潜分）+ 卷积魔改（numpy dense 278× / FFT 3.5×）+ UI 输入 debounce（10×）与 tab 详情精简重绘（1.7×） | [RELEASE_NOTES_v1.4.1.md](docs/releases/RELEASE_NOTES_v1.4.1.md) |
 | **v1.4.0** | 2026-12-18 | 条件化 `smart_pinned`、四件套非对称配阶轻量 BnB、Stage-2 联合马尔可夫、`smart` 未来步永锁 PMF 同步与目标感知潜分分析 | [RELEASE_NOTES_v1.4.0.md](docs/releases/RELEASE_NOTES_v1.4.0.md) |
 | **v1.3.3** | 2026-11-27 | 副词条死锁、鸽巢永锁、跨件最小子集计费、Stage-1 副池扣减等 7 项双端算法修复与全量 63 项测试 | [RELEASE_NOTES_v1.3.3.md](docs/releases/RELEASE_NOTES_v1.3.3.md) |

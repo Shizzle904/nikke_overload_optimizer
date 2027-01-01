@@ -2,7 +2,7 @@
 
 针对《胜利女神：妮姬》（GODDESS OF VICTORY: NIKKE）打造的**超载装备（T10 / T11+）洗词条最优决策助手**。打开游戏官方工具 BlablaLink 角色页就能直接读取 4 件装备，用离散马尔可夫概率模型和动态规划帮你算清楚：**下一步先洗哪件装备、洗词条还是洗数值、该用钥匙锁还是石头永锁最划算、以及需要囤多少石头能稳妥毕业**。
 
-> **一句话总结 v1.4.0**：全面实装 6 项核心算法升级——**条件化 `smart_pinned` 与词条级跨件保护、四件套非对称配阶轻量分支定界（BnB）、Stage-2 联合马尔可夫、`smart` 模式未来步永锁切换与 PMF 精确平移、目标感知潜分上限分析及 Stage-1 1 槽高阶概率对齐**，同步升版 `schema_version 1.3.0` 与扩展 `v1.4.0`，Python ↔ JS 双端强一致。完整变更与版本导航见 [CHANGELOG.md](CHANGELOG.md)，最新更新详情见 [RELEASE_NOTES_v1.4.0.md](docs/releases/RELEASE_NOTES_v1.4.0.md)（历史归档见 [docs/releases/](docs/releases/README.md)）。
+> **一句话总结 v1.5.0**：上线 **v2 求解算法**（Stage-1 Bellman MDP、全锁子集枚举、Stage-2 64 状态 MDP），新增 **重设数值「保留 / 应用」判定器**、**降阶推荐 / 缓锁**、**高档词条丢弃提示与一键保留**，以及 **4 步进度条 + 「下一步」指引** 和手机 / 电脑录入优化。完整变更与版本导航见 [CHANGELOG.md](CHANGELOG.md)，最新更新详情见 [RELEASE_NOTES_v1.5.0.md](docs/releases/RELEASE_NOTES_v1.5.0.md)（历史归档见 [docs/releases/](docs/releases/README.md)）。
 
 ---
 
@@ -14,8 +14,9 @@
 
 ---
 
-## v1.4.0 核心升级与历史特性
+## v1.5.0 核心升级与历史特性
 
+0. **v2 算法 + 判定器 + 下一步指引（v1.5.0 新增）**：重设数值后在判定器里选上洗出的档位，就能知道该点【应用】还是【保留】、之后锁哪格；中档卡住时提示「降阶提率」，已达标槽可「缓锁」省石；速成模式丢弃 T13+ 目标词条时给出「会丢掉 X，能省 Y 石」提示和「保留它」按钮；顶部 4 步进度条、「下一步」卡片与窄屏吸底条；手机底部选档面板、电脑直接敲数字录档。
 1. **跨件调度、非对称 BnB 与两阶段概率全面升级（v1.4.0 新增）**：实装条件化 `smart_pinned` 与词条级 `(piece, attr)` 保护避免非目标永锁/低阶白字锁死跨件改派；新增带 6 重工程护栏的四件套非对称配阶轻量分支定界（`speed` 模式专属）；Stage-2 未锁已达标槽并入联合马尔可夫（MC 偏差 `0.16~0.38` 石）；`smart` 模式未来步支持 EV 切换永锁与 PMF 精确平移；升级目标感知 `compute_ceiling_analysis` 与 Stage-1 1 槽 T13~T15 概率对齐。
 2. **算法审计修复与蒙特卡洛校准（v1.3.3）**：修复主词条满后已有副词条时的补充死锁与 `none` 文案误报；在 `T12+` 非目标永锁占槽时启用 3 槽鸽巢强制解锁并严控 `change_effects` 2 锁上限；引入跨件最小充分子集计费消除共享缺口/超额部件重复卷积，并剔除 2 目标必洗掉的 1 槽白字幽灵总和；Stage-1 DAG 升级 12-bit 状态精确扣减已锁副词条无放回池（偏差收敛至 `+0.8%`），同步修正 Stage-2 降锁钥匙扣减、速成 `[1,2]` 锁位加分与稀缺汇率第二分支分母。
 3. **两阶段智能降锁与滞回全局跨件改派（v1.3.2）**：阶段一（变更效果）在 3 词条 3 槽瓶颈下自动评估 `2→1 / 2→0 / 1→0` 降锁并保护 `T12+` 蓝/黑字；阶段二（重设数值）利用 `floor_required_tiers` 与 PMF 卷积识别 `<T11` 低阶已达标槽，放开重随省石提阶；全局层消除 3 词条满槽部位的“幽灵总和”虚假折扣，配合封顶防抖门槛（`省石 ≥ min(10.0, max(5.0, 6%))` 或 `≥ 3.0 石且 P90 降 ≥ 20`）安全执行跨件改派并展示卡片提示。
@@ -47,7 +48,7 @@
 1. 下载或解压本项目压缩包（确认文件夹内包含 `manifest.json`）。
 2. 在浏览器地址栏输入 `chrome://extensions/`（Edge 为 `edge://extensions/`），打开右上角 **「开发者模式」**。
 3. 点击左上角 **「加载已解压的扩展程序」**，选择解压出来的 **`extension/`** 文件夹即可完成安装。
-4. **老用户无损升级**：覆盖文件后只需在扩展管理页点击插件卡片右下角的 **「刷新 ↻」** 按钮，版本即更新至 `v1.4.0`，原有角色数据与收藏配置不会丢失。
+4. **老用户无损升级**：覆盖文件后只需在扩展管理页点击插件卡片右下角的 **「刷新 ↻」** 按钮，版本即更新至 `v1.5.0`，原有角色数据与收藏配置不会丢失。
 
 ### 和 EXE 桌面版的区别
 * **EXE 桌面版说明**：[NIKKE 词条优化辅助小工具 (EXE 版)](https://www.bilibili.com/opus/1251619470881849366)
@@ -68,7 +69,7 @@ python scripts/build_extension.py --check
 # 单独运行 46 组全阶段配置矩阵与无头 Chrome Py↔JS 一致性测试
 python -m unittest tests.test_24_config_matrix -v
 
-# 运行全量 Python 算法 + 无头 Chrome 扩展端到端测试（共 72 项用例：63 项既有回归 + 9 项 v1.4.0 专项）
+# 运行全量 Python 算法 + 无头 Chrome 扩展端到端测试（pytest 共 87 项用例，含 v1.5.0 判定器与高档词条专项）
 python -m unittest discover -s tests -v
 ```
 
@@ -77,7 +78,7 @@ python -m unittest discover -s tests -v
 所有代码修改、Bug 修复与版本发布必须严格执行以下 4 项验证规矩：
 
 1. **双端同步与漂移零容忍**：凡涉及核心算法或配置规则（`config/game_rules.json`）的改动，必须同步更新 Python `core/` 与扩展前端 `extension/shared/core/`，并运行 `python scripts/build_extension.py` 及 `python scripts/build_extension.py --check` 确保零漂移通过。
-2. **静态语法与全量单测全绿**：提交前必须执行 `python -m py_compile` 及全量 `python -m unittest discover -s tests -v`（全部 72 项用例零跳过全通过）。
+2. **静态语法与全量单测全绿**：提交前必须执行 `python -m py_compile` 及全量 `python -m unittest discover -s tests -v`（全部用例零跳过全通过）。
 3. **46 组全阶段配置矩阵 Py↔JS 强一致回归**：任何调度、锁位、跨件改派或概率模型调整后，必须运行 `python -m unittest tests.test_24_config_matrix -v`，覆盖开荒期、阶段一锁位边界、阶段二混锁/低阶不锁、全局总和折算与跨件改派、副词条保护与背包 CDF 单调性等 46 组场景，验证推荐件、动作、推荐锁位、预警状态、期望消耗与分位数在 Python 与无头 Chrome JS 扩展端严格一致；每修复一类真实场景 Bug 须同步沉淀对应矩阵用例。
 4. **构建产物与敏感/压缩包隔离**：本地根目录下打包测试用的 `extension.zip`、`*.crx`、`*.pem` 与 `dist/` 构建产物仅限本地保留与测试，已写入 `.gitignore`，严禁纳入 Git 历史或推送到远端仓库。
 
