@@ -19,20 +19,7 @@
 
   var _POPCNT3 = [0, 1, 1, 2, 1, 2, 2, 3];
 
-  var _EVICT_3_MASK = (function () {
-    var out = [];
-    for (var lm = 0; lm < 8; lm++) {
-      var keep_bits = [0, 1, 2].sort(function (a, b) {
-        return (((lm & (1 << b)) ? 1 : 0) - ((lm & (1 << a)) ? 1 : 0)) || (b - a);
-      }).slice(0, 2);
-      var m = 0;
-      for (var i = 0; i < keep_bits.length; i++) m |= (1 << keep_bits[i]);
-      out.push(m);
-    }
-    return out;
-  })();
-
-  var _SLOT_CONFIGS = (function () {
+  var _SLOT_CONFIGS_FWD = (function () {
     var configs = [];
     for (var lm = 0; lm < 8; lm++) {
       var unlocked = [];
@@ -54,9 +41,7 @@
             cfg_p *= (1.0 - ps);
           }
         }
-        // IMPORTANT: Keep descending [2, 1, 0] so slot_id=0 is evaluated last and sees next_pri_m === 0
-        // when rear slots complete the final missing targets on the same roll (avoids +15%-21% false discard).
-        active.sort(function (a, b) { return b - a; });
+        // True forward draw order 0 -> 1 -> 2 (eliminates Wallenius order bias)
         rows.push({ active: active, cfg_p: cfg_p });
       }
       configs.push(rows);
@@ -350,12 +335,7 @@
       var init_lock_mask = 0;
       initLockSet.forEach(function (i) { init_lock_mask |= (1 << i); });
 
-      var prob_keep_s1 = missing_pri_list.map(function (attr) {
-        var req_t = Math.max(Number(self.target_attrs[attr]) || 12, 12);
-        var s = 0.0;
-        for (var t = req_t - 1; t < TIER_WEIGHTS.length; t++) s += TIER_WEIGHTS[t];
-        return s;
-      });
+
 
       var secSet = new Set(this.secondary_pool);
       var priSet = new Set(missing_pri_list);
@@ -420,7 +400,7 @@
         var key = (lock_mask << 9) | (pri_mask << 6) | (sec_left << 4) | (used_s10 << 2) | used_s12;
         if (memo.has(key)) return memo.get(key);
 
-        if (memo.size >= 128) {
+        if (memo.size >= 256) {
           var unlocked = [0, 1, 2].filter(function (s) { return !(lock_mask & (1 << s)); });
           var locked_excl = new Set();
           var need_set = new Set();
@@ -436,8 +416,9 @@
           return { rolls: r, roll_mods: r * c_mod, roll_keys: 0.0, hit_prob: p_h, hold_rolls: r };
         }
 
-        if (lock_mask === 7) {
-          return { rolls: 0.0, roll_mods: 0.0, roll_keys: 0.0, hit_prob: 1.0, hold_rolls: 0.0 };
+        var cur_lcnt = _POPCNT3[lock_mask];
+        if (cur_lcnt >= 3 || (cur_lcnt + _POPCNT3[pri_mask] + sec_left > 3)) {
+          return { rolls: 1e6, roll_mods: 1e6, roll_keys: 0.0, hit_prob: 1e-6, hold_rolls: 1e6 };
         }
 
         var rem_s10 = Math.max(0, pool_s10 - used_s10);
@@ -455,88 +436,146 @@
         var j10 = sec_left > 0 ? pool_j10 : (rem_s10 + pool_j10);
         var j12 = sec_left > 0 ? pool_j12 : (rem_s12 + pool_j12);
 
-        var transitions = new Map();
-        var _add_trans = function (t_key, pr) {
-          if (pr > 0.0) transitions.set(t_key, (transitions.get(t_key) || 0.0) + pr);
+        var best_child_probs = new Map();
+        var forced_stay_p = 0.0;
+        var child_cache_local = new Map();
+
+        var _get_child = function (nk) {
+          if (((nk >> 4) & 31) === 0) {
+            return { rolls: 0.0, roll_mods: 0.0, roll_keys: 0.0, hit_prob: 1.0, hold_rolls: 0.0 };
+          }
+          var c = child_cache_local.get(nk);
+          if (c === undefined) {
+            c = solve_state(nk >> 9, (nk >> 6) & 7, (nk >> 4) & 3, (nk >> 2) & 3, nk & 3);
+            child_cache_local.set(nk, c);
+          }
+          return c;
         };
 
-        var enum_draws = function (idx_slot, active_slots, n_active, cur_total_w, rem_pri_mask, rem_sec, cs10, cs12, cj10, cj12, cur_prob, cur_lock_mask, cur_us10, cur_us12) {
+        var enum_draws = function (idx_slot, active_slots, n_active, cur_total_w, rem_pri_mask, cs10, cs12, cj10, cj12, cur_prob, hits) {
           if (cur_prob <= 1e-12) return;
           if (idx_slot === n_active) {
-            if (rem_pri_mask === 0 && rem_sec === 0) {
-              _add_trans(cur_lock_mask << 9, cur_prob);
+            if (hits.length === 0) {
+              forced_stay_p += cur_prob;
               return;
             }
-            var final_l = cur_lock_mask === 7 ? _EVICT_3_MASK[lock_mask] : cur_lock_mask;
-            _add_trans((final_l << 9) | (rem_pri_mask << 6) | (rem_sec << 4) | (cur_us10 << 2) | cur_us12, cur_prob);
+            var hit_pri_m = 0;
+            var hit_sec_c = 0;
+            for (var hi = 0; hi < hits.length; hi++) {
+              if (hits[hi][1] === 0) hit_pri_m |= (1 << hits[hi][2]);
+              else hit_sec_c += 1;
+            }
+            if (hit_pri_m === pri_mask && hit_sec_c >= sec_left) {
+              var term_k = (lock_mask << 9);
+              best_child_probs.set(term_k, (best_child_probs.get(term_k) || 0.0) + cur_prob);
+              return;
+            }
+
+            var nh = hits.length;
+            var best_nk = -1;
+            var best_mods = 1e18;
+            var maxHm = (1 << nh);
+            for (var hm = 1; hm < maxHm; hm++) {
+              var add_l = hm < 8 ? _POPCNT3[hm] : 3;
+              if (cur_lcnt + add_l > 2) continue;
+              var nlm = lock_mask;
+              var npm = pri_mask;
+              var nsl = sec_left;
+              var nu10 = used_s10;
+              var nu12 = used_s12;
+              var valid = true;
+              for (var bi = 0; bi < nh; bi++) {
+                if (!((hm >> bi) & 1)) continue;
+                var h = hits[bi];
+                nlm |= (1 << h[0]);
+                if (h[1] === 0) {
+                  npm &= ~(1 << h[2]);
+                } else {
+                  if (nsl <= 0) {
+                    valid = false;
+                    break;
+                  }
+                  nsl -= 1;
+                  if (h[2] === 10) nu10 += 1;
+                  else nu12 += 1;
+                }
+              }
+              if (!valid) continue;
+              var nk = (nlm << 9) | (npm << 6) | (nsl << 4) | (nu10 << 2) | nu12;
+              var cm = _get_child(nk).roll_mods;
+              if (cm < best_mods - 1e-12) {
+                best_mods = cm;
+                best_nk = nk;
+              }
+            }
+            if (best_nk === -1) {
+              forced_stay_p += cur_prob;
+            } else {
+              best_child_probs.set(best_nk, (best_child_probs.get(best_nk) || 0.0) + cur_prob);
+            }
             return;
           }
 
           var slot_id = active_slots[idx_slot];
           var nxt_idx = idx_slot + 1;
           if (cur_total_w <= 0) {
-            enum_draws(nxt_idx, active_slots, n_active, cur_total_w, rem_pri_mask, rem_sec, cs10, cs12, cj10, cj12, cur_prob, cur_lock_mask, cur_us10, cur_us12);
+            enum_draws(nxt_idx, active_slots, n_active, cur_total_w, rem_pri_mask, cs10, cs12, cj10, cj12, cur_prob, hits);
             return;
           }
 
-          var next_lk_set = cur_lock_mask | (1 << slot_id);
           for (var pii = 0; pii < pri_items.length; pii++) {
             var b_idx = pri_items[pii].b;
-            if (!(rem_pri_mask & (1 << b_idx))) continue;
-            var w = pri_items[pii].w;
-            var p_draw = w / cur_total_w;
-            var next_pri_m = rem_pri_mask & ~(1 << b_idx);
-
-            if (slot_id > 0) {
-              enum_draws(nxt_idx, active_slots, n_active, cur_total_w - w, next_pri_m, rem_sec, cs10, cs12, cj10, cj12, cur_prob * p_draw, next_lk_set, cur_us10, cur_us12);
-            } else if (next_pri_m === 0 && rem_sec === 0) {
-              enum_draws(nxt_idx, active_slots, n_active, cur_total_w - w, 0, 0, cs10, cs12, cj10, cj12, cur_prob * p_draw, next_lk_set, cur_us10, cur_us12);
-            } else {
-              var p_s1_keep = prob_keep_s1[b_idx];
-              enum_draws(nxt_idx, active_slots, n_active, cur_total_w - w, next_pri_m, rem_sec, cs10, cs12, cj10, cj12, cur_prob * p_draw * p_s1_keep, next_lk_set, cur_us10, cur_us12);
-              enum_draws(nxt_idx, active_slots, n_active, cur_total_w - w, rem_pri_mask, rem_sec, cs10, cs12, cj10, cj12, cur_prob * p_draw * (1.0 - p_s1_keep), cur_lock_mask, cur_us10, cur_us12);
+            if (rem_pri_mask & (1 << b_idx)) {
+              var w = pri_items[pii].w;
+              enum_draws(
+                nxt_idx, active_slots, n_active, cur_total_w - w,
+                rem_pri_mask & ~(1 << b_idx), cs10, cs12, cj10, cj12,
+                cur_prob * (w / cur_total_w), hits.concat([[slot_id, 0, b_idx]])
+              );
             }
           }
-
-          if (rem_sec > 0) {
-            var can_keep_sec = (slot_id === 2) || (slot_id === 1 && rem_pri_mask === 0);
-            var keep_hit = can_keep_sec || (rem_pri_mask === 0 && rem_sec - 1 === 0);
-            var nxt_sec = keep_hit ? (rem_sec - 1) : rem_sec;
-            var nxt_lk_s = keep_hit ? next_lk_set : cur_lock_mask;
-            var nxt_us10 = keep_hit ? (cur_us10 + 1) : cur_us10;
-            var nxt_us12 = keep_hit ? (cur_us12 + 1) : cur_us12;
-            if (cs10 > 0) {
-              enum_draws(nxt_idx, active_slots, n_active, cur_total_w - 10, rem_pri_mask, nxt_sec, cs10 - 1, cs12, cj10, cj12, cur_prob * ((10 * cs10) / cur_total_w), nxt_lk_s, nxt_us10, cur_us12);
-            }
-            if (cs12 > 0) {
-              enum_draws(nxt_idx, active_slots, n_active, cur_total_w - 12, rem_pri_mask, nxt_sec, cs10, cs12 - 1, cj10, cj12, cur_prob * ((12 * cs12) / cur_total_w), nxt_lk_s, cur_us10, nxt_us12);
-            }
+          if (cs10 > 0) {
+            enum_draws(
+              nxt_idx, active_slots, n_active, cur_total_w - 10,
+              rem_pri_mask, cs10 - 1, cs12, cj10, cj12,
+              cur_prob * ((10 * cs10) / cur_total_w), hits.concat([[slot_id, 1, 10]])
+            );
           }
-
+          if (cs12 > 0) {
+            enum_draws(
+              nxt_idx, active_slots, n_active, cur_total_w - 12,
+              rem_pri_mask, cs10, cs12 - 1, cj10, cj12,
+              cur_prob * ((12 * cs12) / cur_total_w), hits.concat([[slot_id, 1, 12]])
+            );
+          }
           if (cj10 > 0) {
-            enum_draws(nxt_idx, active_slots, n_active, cur_total_w - 10, rem_pri_mask, rem_sec, cs10, cs12, cj10 - 1, cj12, cur_prob * ((10 * cj10) / cur_total_w), cur_lock_mask, cur_us10, cur_us12);
+            enum_draws(
+              nxt_idx, active_slots, n_active, cur_total_w - 10,
+              rem_pri_mask, cs10, cs12, cj10 - 1, cj12,
+              cur_prob * ((10 * cj10) / cur_total_w), hits
+            );
           }
           if (cj12 > 0) {
-            enum_draws(nxt_idx, active_slots, n_active, cur_total_w - 12, rem_pri_mask, rem_sec, cs10, cs12, cj10, cj12 - 1, cur_prob * ((12 * cj12) / cur_total_w), cur_lock_mask, cur_us10, cur_us12);
+            enum_draws(
+              nxt_idx, active_slots, n_active, cur_total_w - 12,
+              rem_pri_mask, cs10, cs12, cj10, cj12 - 1,
+              cur_prob * ((12 * cj12) / cur_total_w), hits
+            );
           }
         };
 
-        var slotConfigs = _SLOT_CONFIGS[lock_mask];
+        var slotConfigs = _SLOT_CONFIGS_FWD[lock_mask];
         for (var ci = 0; ci < slotConfigs.length; ci++) {
           var cfg = slotConfigs[ci];
           var n_act = cfg.active.length;
           if (n_act === 0) {
-            _add_trans(key, cfg.cfg_p);
+            forced_stay_p += cfg.cfg_p;
           } else {
-            enum_draws(0, cfg.active, n_act, avail_total_w, pri_mask, sec_left, s10, s12, j10, j12, cfg.cfg_p, lock_mask, used_s10, used_s12);
+            enum_draws(0, cfg.active, n_act, avail_total_w, pri_mask, s10, s12, j10, j12, cfg.cfg_p, []);
           }
         }
 
-        var p_stay = transitions.get(key) || 0.0;
-        var p_advance = Math.max(1e-6, 1.0 - p_stay);
-        var exp_stay_rolls = 1.0 / p_advance;
-
-        var cur_locks = Math.min(2, _POPCNT3[lock_mask]);
+        var cur_locks = Math.min(2, cur_lcnt);
         var roll_mod_cost = REROLL_MODULE_COST[cur_locks] || 1;
         var roll_key_cost = 0.0;
         if (self.lock_mode !== 'module' && cur_locks > init_lock_count) {
@@ -545,22 +584,55 @@
           }
         }
 
+        // Howard Policy Iteration to decide which child outcomes to accept (V(child) < V(self)) vs discard (stay)
+        var v_mods = 1e9;
+        for (var iter = 0; iter < 25; iter++) {
+          var p_stay_it = forced_stay_p;
+          var sum_c_mods = 0.0;
+          best_child_probs.forEach(function (pr, nk) {
+            var cm = _get_child(nk).roll_mods;
+            if (cm < v_mods - 1e-12) {
+              sum_c_mods += pr * cm;
+            } else {
+              p_stay_it += pr;
+            }
+          });
+          var p_adv_it = Math.max(1e-9, 1.0 - p_stay_it);
+          var v_new = (roll_mod_cost + sum_c_mods) / p_adv_it;
+          if (Math.abs(v_new - v_mods) < 1e-11) {
+            v_mods = v_new;
+            break;
+          }
+          v_mods = v_new;
+        }
+
+        var p_stay = forced_stay_p;
+        var non_stay_raw = [];
+        var sum_ns = 0.0;
+        best_child_probs.forEach(function (pr, nk) {
+          if (_get_child(nk).roll_mods < v_mods - 1e-12) {
+            non_stay_raw.push([nk, pr]);
+            sum_ns += pr;
+          } else {
+            p_stay += pr;
+          }
+        });
+
+        var p_advance = Math.max(1e-6, 1.0 - p_stay);
+        var exp_stay_rolls = 1.0 / p_advance;
         var total_rolls = exp_stay_rolls;
         var total_mods = exp_stay_rolls * roll_mod_cost;
         var total_keys = exp_stay_rolls * roll_key_cost;
-        var non_stay_raw = [];
-        var sum_ns = 0.0;
 
-        transitions.forEach(function (tr_prob, next_key) {
-          if (next_key === key) return;
-          sum_ns += tr_prob;
-          non_stay_raw.push([next_key, tr_prob]);
-          var cond_prob = tr_prob / p_advance;
-          var child = solve_state(next_key >> 9, (next_key >> 6) & 7, (next_key >> 4) & 3, (next_key >> 2) & 3, next_key & 3);
-          total_rolls += cond_prob * child.rolls;
-          total_mods += cond_prob * child.roll_mods;
-          total_keys += cond_prob * child.roll_keys;
-        });
+        for (var nsi = 0; nsi < non_stay_raw.length; nsi++) {
+          var nk_f = non_stay_raw[nsi][0];
+          var pr_f = non_stay_raw[nsi][1];
+          var cond_p = pr_f / p_advance;
+          var ch = _get_child(nk_f);
+          total_rolls += cond_p * ch.rolls;
+          total_mods += cond_p * ch.roll_mods;
+          total_keys += cond_p * ch.roll_keys;
+        }
 
         var non_stay_norm = sum_ns > 0.0
           ? non_stay_raw.map(function (it) { return [it[0], it[1] / sum_ns]; })

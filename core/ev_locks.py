@@ -1,5 +1,5 @@
 """
-EV Break-Even Smart Hybrid Lock Assignment and Single-Gear Cost Evaluation.
+EV Break-Even Smart Hybrid Lock Assignment and Single-Gear Cost Evaluation (v2: Full Legal Subset Search).
 """
 
 from collections import OrderedDict
@@ -40,7 +40,7 @@ def _lock_entry(
 
 
 class EVLocksMixin:
-    """EV Break-Even hybrid lock resolution, cost budget assembly, and action selection."""
+    """EV Break-Even hybrid lock resolution, cost budget assembly, and full-subset action selection."""
 
     def resolve_slot_lock_types(
         self,
@@ -189,7 +189,6 @@ class EVLocksMixin:
             perm_fee = sum(info["perm_module_fee"] for info in lock_map.values())
             key_per_roll_0 = sum(info["key_per_roll"] for info in lock_map.values())
 
-            # Unlocked satisfied target slots are solved jointly inside _compute_stage2_markov (exact concurrent Markov).
             x_mod, x_key = 0.0, 0
             y_mod = round(perm_fee + s2_data["expected_modules_rolls"], 1)
             y_key = int(round(s2_rolls * key_per_roll_0 + s2_data["extra_keys_rolls"]))
@@ -320,7 +319,7 @@ class EVLocksMixin:
         )
 
     def get_best_action_for_gear(self, gear: GearState, skip_pmf: bool = False) -> Dict[str, Any]:
-        """Evaluate legal actions and lock combinations for a single gear piece (LRU cached)."""
+        """Evaluate legal actions and full lock subsets for a single gear piece (LRU cached)."""
         cache_key = self._solver_cache_key(gear)
         cached = _GEAR_ACTION_LRU.get(cache_key)
         if cached is not None:
@@ -357,110 +356,91 @@ class EVLocksMixin:
 
             if act == "change_effects":
                 all_perm_indices = [idx for idx, l in enumerate(gear.lines) if l.lock_type == "module"]
-                mandatory_unlock_perm = {idx for idx in all_perm_indices if idx not in locks_set}
                 max_nontarget_locks = max(0, 3 - (len(self.target_keys) + self.secondary_needed))
-                nontarget_locked = sorted(
-                    [idx for idx in locks_set if not _is_assigned_target(gear.lines[idx])],
-                    key=lambda idx: (gear.lines[idx].tier, idx),
-                )
-                while len(nontarget_locked) > max_nontarget_locks:
-                    drop_idx = nontarget_locked.pop(0)
-                    locks_set.discard(drop_idx)
-                    if gear.lines[drop_idx].lock_type == "module":
-                        mandatory_unlock_perm.add(drop_idx)
-                allow_unlock_perm = sorted(mandatory_unlock_perm)
 
-            cost_data = self.evaluate_lock_candidate_cost(gear, locks_set, act, skip_pmf=skip_pmf)
+                # Full legal lock-subset enumeration over all target/secondary/perm-locked slots (at most 7 subsets)
+                candidate_slots = [
+                    idx for idx, l in enumerate(gear.lines)
+                    if l.attribute and (_is_assigned_target(l) or l.lock_type == "module")
+                ]
+                # In ceiling mode, protect against locking non-perm Slot-1 white (< T12)
+                if self.strategy_mode == "ceiling":
+                    candidate_slots = [
+                        idx for idx in candidate_slots
+                        if not (idx == 0 and gear.lines[idx].lock_type != "module" and gear.lines[idx].tier < 12)
+                    ]
 
-            if act == "change_effects" and len(locks_set) >= 1:
-                orig_locks = set(locks_set)
+                legal_subsets: List[Set[int]] = []
+                n_c = len(candidate_slots)
+                for m in range(1 << n_c):
+                    sub = {candidate_slots[b] for b in range(n_c) if (m >> b) & 1}
+                    if len(sub) > 2:
+                        continue
+                    nt_cnt = sum(1 for idx in sub if not _is_assigned_target(gear.lines[idx]))
+                    if nt_cnt > max_nontarget_locks:
+                        continue
+                    legal_subsets.append(sub)
+                if not legal_subsets:
+                    legal_subsets = [set()]
 
-                cand_by_key: Dict[Tuple[int, ...], Set[int]] = {}
-                non_target_droppable = {
-                    idx for idx in orig_locks
-                    if not _is_assigned_target(gear.lines[idx]) and gear.lines[idx].tier < 12
-                }
-                if non_target_droppable:
-                    sub_nt = orig_locks - non_target_droppable
-                    cand_by_key[tuple(sorted(sub_nt))] = sub_nt
-
-                s3_is_target = bool(len(gear.lines) > 2 and _is_assigned_target(gear.lines[2]))
-                if (
-                    (len(self.target_keys) + self.secondary_needed) >= 3
-                    and 2 not in orig_locks
-                    and not s3_is_target
-                ):
-                    orig_list = sorted(orig_locks)
-                    for mask in range((1 << len(orig_list)) - 1):
-                        sub = {orig_list[bit] for bit in range(len(orig_list)) if (mask >> bit) & 1}
-                        if all(gear.lines[d].tier < 12 for d in orig_locks if d not in sub):
-                            cand_by_key[tuple(sorted(sub))] = sub
-
+                # Evaluate all legal subsets with unified effective cost (modules + keys/lambda_eff + perm-unlock hysteresis)
+                lambda_eff = compute_effective_exchange_rate(self.inventory_modules, self.inventory_keys, expected_rolls=20.0)
                 best_choice = None
-                for key_tuple in sorted(cand_by_key.keys(), key=lambda t: (len(t), t)):
-                    cand_set = cand_by_key[key_tuple]
-                    cand_cost = self.evaluate_lock_candidate_cost(gear, cand_set, "change_effects", skip_pmf=skip_pmf)
-                    dropped = [idx for idx in orig_locks if idx not in cand_set]
-                    dropped_perm_cnt = sum(1 for idx in dropped if gear.lines[idx].lock_type == "module")
-                    margin = 1.5 * dropped_perm_cnt if dropped_perm_cnt > 0 else 0.5
-                    if (
-                        cand_cost["stage1_modules"] < cost_data["stage1_modules"]
-                        and cand_cost["expected_modules"] + margin < cost_data["expected_modules"]
-                    ):
-                        rank_key = (
-                            cand_cost["expected_modules"],
-                            cand_cost["cost_budget"]["graduation"]["p90_modules"],
-                            dropped_perm_cnt,
-                            len(cand_set),
-                            key_tuple,
-                        )
-                        if best_choice is None or rank_key < best_choice[0]:
-                            best_choice = (rank_key, cand_set, cand_cost)
-
-                if best_choice is not None:
-                    _, locks_set, cost_data = best_choice
-                    allow_unlock_perm = sorted(
-                        mandatory_unlock_perm
-                        | {
-                            idx for idx in orig_locks
-                            if idx not in locks_set and gear.lines[idx].lock_type == "module"
-                        }
+                for sub in legal_subsets:
+                    cand_cost = self.evaluate_lock_candidate_cost(gear, sub, "change_effects", skip_pmf=skip_pmf)
+                    dropped_perm_cnt = sum(1 for idx in all_perm_indices if idx not in sub)
+                    # Small hysteresis (1.5 mods per dropped perm-lock) to avoid churning existing module locks for negligible gains
+                    eff_score = cand_cost["expected_modules"] + (cand_cost["expected_keys"] / max(1.0, lambda_eff)) + 1.5 * dropped_perm_cnt
+                    rank_key = (
+                        round(eff_score, 4),
+                        cand_cost["expected_modules"],
+                        cand_cost["cost_budget"]["graduation"]["p90_modules"],
+                        dropped_perm_cnt,
+                        len(sub),
+                        tuple(sorted(sub)),
                     )
-            elif act == "reset_attributes" and len(locks_set) >= 1:
-                orig_locks_r = set(locks_set)
-                droppable = {
-                    idx for idx in orig_locks_r
-                    if gear.lines[idx].lock_type != "module" and gear.lines[idx].tier < 11
-                }
-                if droppable:
-                    orig_list_r = sorted(orig_locks_r)
-                    cand_by_key_r: Dict[Tuple[int, ...], Set[int]] = {}
-                    for mask in range((1 << len(orig_list_r)) - 1):
-                        sub = {orig_list_r[bit] for bit in range(len(orig_list_r)) if (mask >> bit) & 1}
-                        if all(d in droppable for d in orig_locks_r if d not in sub):
-                            cand_by_key_r[tuple(sorted(sub))] = sub
+                    if best_choice is None or rank_key < best_choice[0]:
+                        best_choice = (rank_key, sub, cand_cost)
 
-                    best_choice_r = None
-                    base_p90_r = cost_data["cost_budget"]["graduation"]["p90_modules"]
-                    for key_tuple in sorted(cand_by_key_r.keys(), key=lambda t: (len(t), t)):
-                        cand_set = cand_by_key_r[key_tuple]
-                        cand_cost = self.evaluate_lock_candidate_cost(gear, cand_set, "reset_attributes", skip_pmf=skip_pmf)
-                        cand_p90_r = cand_cost["cost_budget"]["graduation"]["p90_modules"]
-                        if (
-                            cand_cost["expected_modules"] + 1.5 < cost_data["expected_modules"]
-                            and cand_p90_r <= base_p90_r
-                        ):
-                            rank_key = (
-                                cand_cost["expected_modules"],
-                                cand_p90_r,
-                                len(cand_set),
-                                key_tuple,
-                            )
-                            if best_choice_r is None or rank_key < best_choice_r[0]:
-                                best_choice_r = (rank_key, cand_set, cand_cost)
+                _, locks_set, cost_data = best_choice
+                allow_unlock_perm = sorted(idx for idx in all_perm_indices if idx not in locks_set)
+            else:
+                cost_data = self.evaluate_lock_candidate_cost(gear, locks_set, act, skip_pmf=skip_pmf)
+                if len(locks_set) >= 1:
+                    orig_locks_r = set(locks_set)
+                    droppable = {
+                        idx for idx in orig_locks_r
+                        if gear.lines[idx].lock_type != "module" and gear.lines[idx].tier < 11
+                    }
+                    if droppable:
+                        orig_list_r = sorted(orig_locks_r)
+                        cand_by_key_r: Dict[Tuple[int, ...], Set[int]] = {}
+                        for mask in range((1 << len(orig_list_r)) - 1):
+                            sub = {orig_list_r[bit] for bit in range(len(orig_list_r)) if (mask >> bit) & 1}
+                            if all(d in droppable for d in orig_locks_r if d not in sub):
+                                cand_by_key_r[tuple(sorted(sub))] = sub
 
-                    if best_choice_r is not None:
-                        _, locks_set, cost_data = best_choice_r
+                        best_choice_r = None
+                        base_p90_r = cost_data["cost_budget"]["graduation"]["p90_modules"]
+                        for key_tuple in sorted(cand_by_key_r.keys(), key=lambda t: (len(t), t)):
+                            cand_set = cand_by_key_r[key_tuple]
+                            cand_cost = self.evaluate_lock_candidate_cost(gear, cand_set, "reset_attributes", skip_pmf=skip_pmf)
+                            cand_p90_r = cand_cost["cost_budget"]["graduation"]["p90_modules"]
+                            if (
+                                cand_cost["expected_modules"] + 1.5 < cost_data["expected_modules"]
+                                and cand_p90_r <= base_p90_r
+                            ):
+                                rank_key = (
+                                    cand_cost["expected_modules"],
+                                    cand_p90_r,
+                                    len(cand_set),
+                                    key_tuple,
+                                )
+                                if best_choice_r is None or rank_key < best_choice_r[0]:
+                                    best_choice_r = (rank_key, cand_set, cand_cost)
+
+                        if best_choice_r is not None:
+                            _, locks_set, cost_data = best_choice_r
 
             lock_details = cost_data.get("lock_details", {})
             result = {

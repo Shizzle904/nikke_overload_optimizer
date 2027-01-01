@@ -1,5 +1,5 @@
 """
-Stage-1 Change-Effects Exact Without-Replacement Hit Probability and DAG DP Solver.
+Stage-1 Change-Effects Exact Without-Replacement Hit Probability and Bellman Optimal DAG MDP Solver (v2).
 """
 
 from typing import Any, Dict, List, Set, Tuple
@@ -18,31 +18,16 @@ from .mechanics import GearState
 _POPCNT3: Tuple[int, ...] = (0, 1, 1, 2, 1, 2, 2, 3)
 
 
-def _build_evict3_table() -> Tuple[int, ...]:
-    out: List[int] = []
-    for lm in range(8):
-        keep_bits = sorted(
-            (0, 1, 2),
-            key=lambda b: (1 if (lm & (1 << b)) else 0, b),
-            reverse=True,
-        )[:2]
-        mask = 0
-        for b in keep_bits:
-            mask |= 1 << b
-        out.append(mask)
-    return tuple(out)
-
-
-def _build_slot_configs() -> Tuple[Tuple[Tuple[Tuple[int, ...], float], ...], ...]:
+def _build_slot_configs_forward() -> Tuple[Tuple[Tuple[Tuple[int, ...], float], ...], ...]:
+    """Build exact forward-order [0, 1, 2] slot activation configs for every lock_mask."""
     configs: List[Tuple[Tuple[Tuple[int, ...], float], ...]] = []
     for lm in range(8):
         unlocked = [s for s in range(3) if not (lm & (1 << s))]
         num_u = len(unlocked)
         rows: List[Tuple[Tuple[int, ...], float]] = []
         for s_mask in range(1 << num_u):
-            # IMPORTANT: Keep reverse=True ([2, 1, 0]) so slot_id=0 is evaluated last and sees next_pri_m == 0
-            # when rear slots complete the final missing targets on the same roll (avoids +15%-21% false discard).
-            active = tuple(sorted((unlocked[i] for i in range(num_u) if (s_mask & (1 << i))), reverse=True))
+            # True forward draw order 0 -> 1 -> 2 (eliminates Wallenius order bias)
+            active = tuple(unlocked[i] for i in range(num_u) if (s_mask & (1 << i)))
             cfg_p = 1.0
             for i in range(num_u):
                 ps = SLOT_CHANCES[unlocked[i]]
@@ -52,8 +37,7 @@ def _build_slot_configs() -> Tuple[Tuple[Tuple[Tuple[int, ...], float], ...], ..
     return tuple(configs)
 
 
-_EVICT_3_MASK: Tuple[int, ...] = _build_evict3_table()
-_SLOT_CONFIGS: Tuple[Tuple[Tuple[Tuple[int, ...], float], ...], ...] = _build_slot_configs()
+_SLOT_CONFIGS_FWD: Tuple[Tuple[Tuple[Tuple[int, ...], float], ...], ...] = _build_slot_configs_forward()
 
 
 def _advance_recurrence_sparse(
@@ -161,7 +145,7 @@ def compute_prob_hitting_any_target(
 
 
 class Stage1DAGMixin:
-    """Stage-1 Change Effects keeper ranking, DAG backward induction DP, and PMF evaluation."""
+    """Stage-1 Change Effects keeper ranking, Bellman Optimal DAG MDP, and PMF evaluation."""
 
     def _rank_keeper_lines(self, gear: GearState, action_type: str) -> List[int]:
         """
@@ -218,7 +202,6 @@ class Stage1DAGMixin:
                     elif idx == 0 and not missing_primary and line.tier >= 12:
                         keep = True
 
-                # Anti-crowding guard: never lock non-primary Slot 2 while primary is missing and Slot 3 isn't primary
                 if (
                     keep
                     and not is_perm
@@ -241,8 +224,10 @@ class Stage1DAGMixin:
         initial_locks: Set[int],
     ) -> Dict[str, Any]:
         """
-        Exact DAG Backward Induction DP (<= 64 reachable states) for Stage 1 (Change Effects).
-        Returns expectations plus the bitpacked transition graph for single-pass dual PMF evaluation.
+        Exact Forward-Order (0->1->2) Bellman Optimal DAG MDP for Stage 1 (Change Effects).
+        At every roll outcome, selects the optimal subset of newly hit target/secondary lines to lock
+        (or discard to stay in current state) minimizing expected Stage-1 module cost via Howard
+        policy iteration per DAG state.
         """
         present_attrs = {gear.lines[i].attribute for i in initial_locks if gear.lines[i].attribute}
         missing_pri_list = [k for k in self.target_keys if k not in present_attrs][:3]
@@ -260,7 +245,6 @@ class Stage1DAGMixin:
         for i in initial_locks:
             init_lock_mask |= 1 << i
 
-        prob_keep_s1 = [sum(TIER_WEIGHTS[max(int(self.target_attrs.get(attr, 12)), 12) - 1:]) for attr in missing_pri_list]
         sec_set = set(self.secondary_pool)
         pri_set = set(missing_pri_list)
         pri_items = [(b, ATTRIBUTE_WEIGHTS[attr]) for b, attr in enumerate(missing_pri_list)]
@@ -320,7 +304,7 @@ class Stage1DAGMixin:
             if key in memo:
                 return memo[key]
 
-            if len(memo) >= 128:
+            if len(memo) >= 256:
                 unlocked = [s for s in range(3) if not (lock_mask & (1 << s))]
                 locked_excl = {missing_pri_list[b] for b in range(len(missing_pri_list)) if not (pri_mask & (1 << b))}
                 need_set = {missing_pri_list[b] for b in range(len(missing_pri_list)) if (pri_mask & (1 << b))}
@@ -331,8 +315,9 @@ class Stage1DAGMixin:
                 c_mod = REROLL_MODULE_COST.get(min(2, _POPCNT3[lock_mask]), 1)
                 return {"rolls": r, "roll_mods": r * c_mod, "roll_keys": 0.0, "hit_prob": p_h, "hold_rolls": r}
 
-            if lock_mask == 7:
-                return {"rolls": 0.0, "roll_mods": 0.0, "roll_keys": 0.0, "hit_prob": 1.0, "hold_rolls": 0.0}
+            cur_lcnt = _POPCNT3[lock_mask]
+            if cur_lcnt >= 3 or (cur_lcnt + _POPCNT3[pri_mask] + sec_left > 3):
+                return {"rolls": 1e6, "roll_mods": 1e6, "roll_keys": 0.0, "hit_prob": 1e-6, "hold_rolls": 1e6}
 
             rem_s10 = max(0, pool_s10 - used_s10)
             rem_s12 = max(0, pool_s12 - used_s12)
@@ -348,11 +333,20 @@ class Stage1DAGMixin:
             else:
                 s10, s12, j10, j12 = 0, 0, rem_s10 + pool_j10, rem_s12 + pool_j12
 
-            transitions: Dict[int, float] = {}
+            # Group outcomes by best_child_key -> total probability
+            # None means no valid target/sec hit (forced stay)
+            best_child_probs: Dict[int, float] = {}
+            forced_stay_p = 0.0
+            child_cache_local: Dict[int, Dict[str, float]] = {}
 
-            def _add_trans(t_key: int, pr: float) -> None:
-                if pr > 0.0:
-                    transitions[t_key] = transitions.get(t_key, 0.0) + pr
+            def _get_child(nk: int) -> Dict[str, float]:
+                if ((nk >> 4) & 31) == 0:
+                    return {"rolls": 0.0, "roll_mods": 0.0, "roll_keys": 0.0, "hit_prob": 1.0, "hold_rolls": 0.0}
+                c = child_cache_local.get(nk)
+                if c is None:
+                    c = solve_state(nk >> 9, (nk >> 6) & 7, (nk >> 4) & 3, (nk >> 2) & 3, nk & 3)
+                    child_cache_local[nk] = c
+                return c
 
             def enum_draws(
                 idx_slot: int,
@@ -360,96 +354,169 @@ class Stage1DAGMixin:
                 n_active: int,
                 cur_total_w: int,
                 rem_pri_mask: int,
-                rem_sec: int,
                 cs10: int,
                 cs12: int,
                 cj10: int,
                 cj12: int,
                 cur_prob: float,
-                cur_lock_mask: int,
-                cur_us10: int,
-                cur_us12: int,
+                hits: Tuple[Tuple[int, int, int], ...],
             ) -> None:
+                nonlocal forced_stay_p
                 if cur_prob <= 1e-12:
                     return
                 if idx_slot == n_active:
-                    if rem_pri_mask == 0 and rem_sec == 0:
-                        _add_trans(cur_lock_mask << 9, cur_prob)
+                    if not hits:
+                        forced_stay_p += cur_prob
                         return
-                    final_l = _EVICT_3_MASK[lock_mask] if cur_lock_mask == 7 else cur_lock_mask
-                    _add_trans((final_l << 9) | (rem_pri_mask << 6) | (rem_sec << 4) | (cur_us10 << 2) | cur_us12, cur_prob)
+                    # Check if all remaining primary & secondary targets are present across the 3 slots
+                    hit_pri_m = 0
+                    hit_sec_c = 0
+                    for _, kind, val in hits:
+                        if kind == 0:
+                            hit_pri_m |= 1 << val
+                        else:
+                            hit_sec_c += 1
+                    if hit_pri_m == pri_mask and hit_sec_c >= sec_left:
+                        term_k = (lock_mask << 9)
+                        best_child_probs[term_k] = best_child_probs.get(term_k, 0.0) + cur_prob
+                        return
+
+                    # Choose the Bellman-optimal non-empty subset of newly hit slots to lock (total locks <= 2)
+                    nh = len(hits)
+                    best_nk = -1
+                    best_mods = 1e18
+                    for hm in range(1, 1 << nh):
+                        add_l = _POPCNT3[hm] if hm < 8 else bin(hm).count("1")
+                        if cur_lcnt + add_l > 2:
+                            continue
+                        nlm = lock_mask
+                        npm = pri_mask
+                        nsl = sec_left
+                        nu10 = used_s10
+                        nu12 = used_s12
+                        valid = True
+                        for bi in range(nh):
+                            if not ((hm >> bi) & 1):
+                                continue
+                            s_id, kind, val = hits[bi]
+                            nlm |= 1 << s_id
+                            if kind == 0:
+                                npm &= ~(1 << val)
+                            else:
+                                if nsl <= 0:
+                                    valid = False
+                                    break
+                                nsl -= 1
+                                if val == 10:
+                                    nu10 += 1
+                                else:
+                                    nu12 += 1
+                        if not valid:
+                            continue
+                        nk = (nlm << 9) | (npm << 6) | (nsl << 4) | (nu10 << 2) | nu12
+                        cm = _get_child(nk)["roll_mods"]
+                        if cm < best_mods - 1e-12:
+                            best_mods = cm
+                            best_nk = nk
+
+                    if best_nk == -1:
+                        forced_stay_p += cur_prob
+                    else:
+                        best_child_probs[best_nk] = best_child_probs.get(best_nk, 0.0) + cur_prob
                     return
 
                 slot_id = active_slots[idx_slot]
                 if cur_total_w <= 0:
-                    enum_draws(idx_slot + 1, active_slots, n_active, cur_total_w, rem_pri_mask, rem_sec, cs10, cs12, cj10, cj12, cur_prob, cur_lock_mask, cur_us10, cur_us12)
+                    enum_draws(idx_slot + 1, active_slots, n_active, cur_total_w, rem_pri_mask, cs10, cs12, cj10, cj12, cur_prob, hits)
                     return
 
                 nxt_idx = idx_slot + 1
-                next_lk_set = cur_lock_mask | (1 << slot_id)
                 for b_idx, w in pri_items:
-                    if not (rem_pri_mask & (1 << b_idx)):
-                        continue
-                    p_draw = w / cur_total_w
-                    next_pri_m = rem_pri_mask & ~(1 << b_idx)
-                    if slot_id > 0:
-                        enum_draws(nxt_idx, active_slots, n_active, cur_total_w - w, next_pri_m, rem_sec, cs10, cs12, cj10, cj12, cur_prob * p_draw, next_lk_set, cur_us10, cur_us12)
-                    elif next_pri_m == 0 and rem_sec == 0:
-                        enum_draws(nxt_idx, active_slots, n_active, cur_total_w - w, 0, 0, cs10, cs12, cj10, cj12, cur_prob * p_draw, next_lk_set, cur_us10, cur_us12)
-                    else:
-                        p_s1_keep = prob_keep_s1[b_idx]
-                        enum_draws(nxt_idx, active_slots, n_active, cur_total_w - w, next_pri_m, rem_sec, cs10, cs12, cj10, cj12, cur_prob * p_draw * p_s1_keep, next_lk_set, cur_us10, cur_us12)
-                        enum_draws(nxt_idx, active_slots, n_active, cur_total_w - w, rem_pri_mask, rem_sec, cs10, cs12, cj10, cj12, cur_prob * p_draw * (1.0 - p_s1_keep), cur_lock_mask, cur_us10, cur_us12)
-
-                if rem_sec > 0:
-                    can_keep_sec = (slot_id == 2) or (slot_id == 1 and rem_pri_mask == 0)
-                    keep_hit = can_keep_sec or (rem_pri_mask == 0 and rem_sec - 1 == 0)
-                    nxt_sec = (rem_sec - 1) if keep_hit else rem_sec
-                    nxt_lk_s = next_lk_set if keep_hit else cur_lock_mask
-                    nxt_us10 = (cur_us10 + 1) if keep_hit else cur_us10
-                    nxt_us12 = (cur_us12 + 1) if keep_hit else cur_us12
-                    if cs10 > 0:
-                        enum_draws(nxt_idx, active_slots, n_active, cur_total_w - 10, rem_pri_mask, nxt_sec, cs10 - 1, cs12, cj10, cj12, cur_prob * ((10 * cs10) / cur_total_w), nxt_lk_s, nxt_us10, cur_us12)
-                    if cs12 > 0:
-                        enum_draws(nxt_idx, active_slots, n_active, cur_total_w - 12, rem_pri_mask, nxt_sec, cs10, cs12 - 1, cj10, cj12, cur_prob * ((12 * cs12) / cur_total_w), nxt_lk_s, cur_us10, nxt_us12)
-
+                    if rem_pri_mask & (1 << b_idx):
+                        enum_draws(
+                            nxt_idx, active_slots, n_active, cur_total_w - w,
+                            rem_pri_mask & ~(1 << b_idx), cs10, cs12, cj10, cj12,
+                            cur_prob * (w / cur_total_w), hits + ((slot_id, 0, b_idx),),
+                        )
+                if cs10 > 0:
+                    enum_draws(
+                        nxt_idx, active_slots, n_active, cur_total_w - 10,
+                        rem_pri_mask, cs10 - 1, cs12, cj10, cj12,
+                        cur_prob * ((10 * cs10) / cur_total_w), hits + ((slot_id, 1, 10),),
+                    )
+                if cs12 > 0:
+                    enum_draws(
+                        nxt_idx, active_slots, n_active, cur_total_w - 12,
+                        rem_pri_mask, cs10, cs12 - 1, cj10, cj12,
+                        cur_prob * ((12 * cs12) / cur_total_w), hits + ((slot_id, 1, 12),),
+                    )
                 if cj10 > 0:
-                    enum_draws(nxt_idx, active_slots, n_active, cur_total_w - 10, rem_pri_mask, rem_sec, cs10, cs12, cj10 - 1, cj12, cur_prob * ((10 * cj10) / cur_total_w), cur_lock_mask, cur_us10, cur_us12)
+                    enum_draws(
+                        nxt_idx, active_slots, n_active, cur_total_w - 10,
+                        rem_pri_mask, cs10, cs12, cj10 - 1, cj12,
+                        cur_prob * ((10 * cj10) / cur_total_w), hits,
+                    )
                 if cj12 > 0:
-                    enum_draws(nxt_idx, active_slots, n_active, cur_total_w - 12, rem_pri_mask, rem_sec, cs10, cs12, cj10, cj12 - 1, cur_prob * ((12 * cj12) / cur_total_w), cur_lock_mask, cur_us10, cur_us12)
+                    enum_draws(
+                        nxt_idx, active_slots, n_active, cur_total_w - 12,
+                        rem_pri_mask, cs10, cs12, cj10, cj12 - 1,
+                        cur_prob * ((12 * cj12) / cur_total_w), hits,
+                    )
 
-            for active, cfg_p in _SLOT_CONFIGS[lock_mask]:
+            for active, cfg_p in _SLOT_CONFIGS_FWD[lock_mask]:
                 n_act = len(active)
                 if n_act == 0:
-                    _add_trans(key, cfg_p)
+                    forced_stay_p += cfg_p
                 else:
-                    enum_draws(0, active, n_act, avail_total_w, pri_mask, sec_left, s10, s12, j10, j12, cfg_p, lock_mask, used_s10, used_s12)
+                    enum_draws(0, active, n_act, avail_total_w, pri_mask, s10, s12, j10, j12, cfg_p, ())
 
-            p_stay = transitions.get(key, 0.0)
-            p_advance = max(1e-6, 1.0 - p_stay)
-            exp_stay_rolls = 1.0 / p_advance
-            cur_locks = min(2, _POPCNT3[lock_mask])
+            cur_locks = min(2, cur_lcnt)
             roll_mod_cost = float(REROLL_MODULE_COST.get(cur_locks, 1))
             roll_key_cost = 0.0
             if self.lock_mode != "module" and cur_locks > init_lock_count:
                 for lk_pos in range(init_lock_count + 1, cur_locks + 1):
                     roll_key_cost += float(CUSTOM_LOCK_KEY_COST[lk_pos])
 
+            # Howard Policy Iteration to decide which child outcomes to accept (V(child) < V(self)) vs discard (stay)
+            v_mods = 1e9
+            for _ in range(25):
+                p_stay = forced_stay_p
+                sum_c_mods = 0.0
+                for nk, pr in best_child_probs.items():
+                    cm = _get_child(nk)["roll_mods"]
+                    if cm < v_mods - 1e-12:
+                        sum_c_mods += pr * cm
+                    else:
+                        p_stay += pr
+                p_adv = max(1e-9, 1.0 - p_stay)
+                v_new = (roll_mod_cost + sum_c_mods) / p_adv
+                if abs(v_new - v_mods) < 1e-11:
+                    v_mods = v_new
+                    break
+                v_mods = v_new
+
+            # Finalize accepted transitions under optimal policy
+            p_stay = forced_stay_p
+            non_stay_raw: List[Tuple[int, float]] = []
+            sum_ns = 0.0
+            for nk, pr in best_child_probs.items():
+                if _get_child(nk)["roll_mods"] < v_mods - 1e-12:
+                    non_stay_raw.append((nk, pr))
+                    sum_ns += pr
+                else:
+                    p_stay += pr
+
+            p_advance = max(1e-6, 1.0 - p_stay)
+            exp_stay_rolls = 1.0 / p_advance
             total_rolls = exp_stay_rolls
             total_mods = exp_stay_rolls * roll_mod_cost
             total_keys = exp_stay_rolls * roll_key_cost
-            non_stay_raw: List[Tuple[int, float]] = []
-            sum_ns = 0.0
-            for next_key, tr_prob in transitions.items():
-                if next_key == key:
-                    continue
-                sum_ns += tr_prob
-                non_stay_raw.append((next_key, tr_prob))
-                cond_prob = tr_prob / p_advance
-                child = solve_state(next_key >> 9, (next_key >> 6) & 7, (next_key >> 4) & 3, (next_key >> 2) & 3, next_key & 3)
-                total_rolls += cond_prob * child["rolls"]
-                total_mods += cond_prob * child["roll_mods"]
-                total_keys += cond_prob * child["roll_keys"]
+            for nk, pr in non_stay_raw:
+                cond_p = pr / p_advance
+                ch = _get_child(nk)
+                total_rolls += cond_p * ch["rolls"]
+                total_mods += cond_p * ch["roll_mods"]
+                total_keys += cond_p * ch["roll_keys"]
 
             non_stay_norm = tuple((nk, tp / sum_ns) for nk, tp in non_stay_raw) if sum_ns > 0.0 else ()
             state_graph[key] = (non_stay_norm, p_stay, int(roll_mod_cost))
