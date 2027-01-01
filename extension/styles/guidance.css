@@ -469,3 +469,18 @@ html, body { overflow-x: clip; }
   .slot-row { grid-template-columns: 46px minmax(0, 0.92fr) minmax(0, 1.08fr) 28px; }
   .slot-row .slot-select { padding-left: 5px; padding-right: 2px; }
 }
+
+/* Narrow gear cards (two cards side by side in a narrow column): tighten the slot row */
+.gear-card { container-type: inline-size; container-name: gearcard; }
+@container gearcard (max-width: 340px) {
+  .slot-row { grid-template-columns: 36px minmax(0, 0.95fr) minmax(0, 1.05fr) 24px; gap: 3px; padding: 3px 4px; }
+  .slot-row .slot-select { font-size: 10.5px; padding-left: 3px; padding-right: 0; }
+  .slot-row .btn-lock { width: 24px; min-width: 24px; }
+  .slot-pos-col .slot-rec-badge { font-size: 8px; padding: 1px 1px; }
+}
+
+/* Two gear cards per row only when each card gets ~300px; otherwise stack them */
+.gear-section { container-type: inline-size; container-name: gearsec; }
+@container gearsec (max-width: 620px) {
+  .gear-section:not(.collapsed) .gear-cards-container:not(.single-tab-active) { grid-template-columns: minmax(0, 1fr); }
+}

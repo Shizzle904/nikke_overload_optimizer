@@ -538,7 +538,7 @@
             let valStr = "";
             if (vals) {
               const v = vals[tNum - 1];
-              if (v !== undefined) valStr = ` (${v}%)`;
+              if (v !== undefined) valStr = `(${v}%)`;
             }
             const nextTxt = baseTag + valStr;
             if (opt.textContent !== nextTxt) opt.textContent = nextTxt;
