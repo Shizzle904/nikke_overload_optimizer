@@ -446,6 +446,7 @@
       });
 
       recPanel.addEventListener("change", (e) => {
+        if (A.onGuidancePanelChange && A.onGuidancePanelChange(e)) return;
         if (e.target.classList.contains("calc-input-modules")) {
           A.onInventoryInputChange("modules", e.target.value);
         } else if (e.target.classList.contains("calc-input-keys")) {

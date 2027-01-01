@@ -148,7 +148,7 @@
       }
       return `
         <div class="high-tier-alert">
-          <span class="hta-text">${UI_SVGS.warn("ui-svg-xs")} 这个推荐会<strong>丢掉 ${names}</strong>，比保留它省 ~${saving} 石。1 号槽最容易重新洗出来，所以锁它不划算。</span>
+          <span class="hta-text">${UI_SVGS.warn("ui-svg-xs")} 这个推荐会<strong>丢掉 ${names}</strong>，比保留它省 ~${saving} 石。<span class="hta-why">锁住它会让每抽更贵，不如之后再洗回来。</span></span>
           <button type="button" class="btn-high-tier-toggle" data-protect="1">保留它</button>
         </div>
       `;
@@ -220,28 +220,27 @@
         const req = model.req_tiers[i];
         const cur = model.cur_tiers[i];
         const pick = state.judge.picks[i];
-        let btns = "";
-        for (let t = 1; t <= 15; t++) {
-          const cls = ["judge-tier-btn", `jt-${tierClassOf(t, req)}`];
-          if (t === cur) cls.push("is-current");
-          if (t === pick) cls.push("is-picked");
-          const disabled = t === cur ? " disabled" : "";
-          btns += `<button type="button" class="${cls.join(" ")}" data-judge-row="${i}" data-tier="${t}"${disabled} title="${t === cur ? "当前档位（重设后不会重复）" : `洗出 T${t}`}">${t}</button>`;
+        const vals = line.attribute ? state.tierValues[line.attribute] : null;
+        let opts = `<option value=""${pick == null ? " selected" : ""}>洗出几档？</option>`;
+        for (let t = 15; t >= 1; t--) {
+          const v = vals && vals[t - 1] !== undefined ? ` (${vals[t - 1]}%)` : "";
+          const mark = t === cur ? " · 当前" : (t >= req ? " ✓" : "");
+          const dis = t === cur ? " disabled" : "";
+          const sel = t === pick ? " selected" : "";
+          opts += `<option value="${t}" class="jt-${tierClassOf(t, req)}"${dis}${sel}>T${t}${v}${mark}</option>`;
         }
+        const pickCls = pick != null ? ` jt-${tierClassOf(pick, req)}` : "";
         return `
           <div class="judge-row${pick != null ? " has-pick" : ""}">
-            <div class="judge-row-head">
-              <span class="jr-slot">#${slotIdx + 1} ${esc(attrShort)}</span>
-              <span class="jr-meta">现 T${cur} → 目标 T${req}+</span>
-              ${pick != null ? `<span class="jr-pick">洗出 T${pick}</span>` : `<span class="jr-wait">洗出几档？</span>`}
-            </div>
-            <div class="judge-tier-grid">${btns}</div>
+            <span class="jr-slot">#${slotIdx + 1} ${esc(attrShort)}</span>
+            <span class="jr-meta">T${cur} → T${req}+</span>
+            <select class="judge-tier-select${pickCls}" data-judge-row="${i}" aria-label="#${slotIdx + 1} ${esc(attrShort)} 洗出的新档位">${opts}</select>
           </div>
         `;
       }).join("");
 
       const v = _verdict(model);
-      let verdictHtml = `<div class="judge-verdict is-empty">${model.slot_indices.length > 1 ? "把每个槽洗出的新档位都点上，" : "点一下游戏里洗出的新档位，"}这里会告诉你点哪个按钮。</div>`;
+      let verdictHtml = `<div class="judge-verdict is-empty">${model.slot_indices.length > 1 ? "每个槽都选上洗出的新档位，" : "选上游戏里洗出的新档位，"}这里会告诉你点哪个按钮。</div>`;
       if (v) {
         const lockTxt = v.lock_slots.length
           ? `，然后锁 ${v.lock_slots.map((i) => "#" + (model.slot_indices[i] + 1)).join(" ")}`
@@ -259,10 +258,9 @@
       }
       return `
         <div class="s2-judge-box" id="s2-judge-box">
-          <div class="judge-title">洗出结果判定器 <small>电脑上可直接敲数字，如 1 3 = T13</small></div>
+          <div class="judge-title">洗出结果判定器 <small>选游戏里洗出的新档位；电脑可直接敲数字，如 1 3 = T13</small></div>
           ${rows}
           ${verdictHtml}
-          <div class="judge-legend"><span class="jt-L">低档 T1~5</span><span class="jt-M">中档</span><span class="jt-H">高档未达标</span><span class="jt-S">达标</span></div>
         </div>
       `;
     }
@@ -531,12 +529,17 @@
       });
     }
 
+    function onPanelChange(e) {
+      const sel = e.target.closest && e.target.closest(".judge-tier-select");
+      if (!sel) return false;
+      const row = parseInt(sel.dataset.judgeRow, 10);
+      const t = parseInt(sel.value, 10);
+      if (Number.isFinite(t)) pickJudgeTier(row, t);
+      else { _syncJudgeState(state.optimizationResult); state.judge.picks[row] = null; actions.renderRecommendation(state.optimizationResult); }
+      return true;
+    }
+
     function onPanelClick(e) {
-      const tb = e.target.closest(".judge-tier-btn");
-      if (tb && !tb.disabled) {
-        pickJudgeTier(parseInt(tb.dataset.judgeRow, 10), parseInt(tb.dataset.tier, 10));
-        return true;
-      }
       if (e.target.closest(".btn-judge-commit")) { commitJudge(); return true; }
       if (e.target.closest(".btn-judge-clear")) { clearJudge(); return true; }
       const ht = e.target.closest(".btn-high-tier-toggle");
@@ -590,6 +593,7 @@
       onDockClick,
       toggleCardExpanded,
       onGuidancePanelClick: onPanelClick,
+      onGuidancePanelChange: onPanelChange,
       setupInputEnhancements,
       setProtectHighTier,
       closeSheet
