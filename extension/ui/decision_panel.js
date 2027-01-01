@@ -24,7 +24,8 @@
           strategy_mode: state.strategyMode,
           secondary_attrs: state.secondaryAttrs,
           secondary_min_tier: state.secondaryMinTier,
-          inventory: state.inventory
+          inventory: state.inventory,
+          protect_high_tier: Boolean(state.protectHighTier)
         });
 
         const res = optimizer.compute_next_best_action();
@@ -35,6 +36,7 @@
         actions.renderRouteSpeedWarning(res);
         actions.renderGearCards();
         renderRecommendation(res);
+        if (actions.renderGuidance) actions.renderGuidance(res);
       } catch (e) {
         console.error("Optimization failed:", e);
         actions.renderTargetSummary(null);
@@ -159,7 +161,8 @@
           : (td.is_reduced_by_sum
             ? `全局总和已由其他部位垫高，本件仅需 ${td.attr_short} ≥${td.min_value.toFixed(2)}% (T${td.min_tier}+) 即可达标`
             : `${td.attr_name}: 目标 T${td.min_tier}+ (${td.min_value.toFixed(2)}%)`);
-        return `<span class="rec-target-chip ${info.cls}" title="${tip}">${info.text}</span>`;
+        const s2Pill = actions.s2PillForAttr ? actions.s2PillForAttr(res, td.attr) : "";
+        return `<span class="rec-target-chip ${info.cls}" title="${tip}">${info.text}${s2Pill}</span>`;
       }).join("");
       const lockSynced = _areLocksSyncedWithRec(res);
 
@@ -167,6 +170,7 @@
         let typeClass = "tree-pivot";
         if (node.type === "success") typeClass = "tree-success";
         else if (node.type === "retry") typeClass = "tree-retry";
+        else if (node.type === "downgrade") typeClass = "tree-downgrade";
         const tag = node.tag || (node.type === "success" ? "命中" : (node.type === "retry" ? "未中" : "分支"));
 
         return `
@@ -280,6 +284,10 @@
             </div>
           </div>
 
+          ${actions.buildNextStepHtml ? actions.buildNextStepHtml(res) : ""}
+          ${actions.buildHighTierHtml ? actions.buildHighTierHtml(res) : ""}
+          ${actions.buildS2BannerHtml ? actions.buildS2BannerHtml(res) : ""}
+
           <div class="action-highlight-grid">
             <div class="highlight-card">
               <span class="highlight-label">推荐部位</span>
@@ -300,6 +308,8 @@
             <div class="dt-chips">${targetChipsHtml || '<span class="rec-target-chip chip-missing">暂无分配目标</span>'}</div>
             ${!lockSynced ? `<span class="dt-unsynced-warn" title="当前用户实际锁态与推荐方案不一致，可点击同步对齐">${UI_SVGS.warn("ui-svg-xs")} 锁未对齐</span>` : ""}
           </div>
+
+          ${actions.buildJudgeHtml ? actions.buildJudgeHtml(res) : ""}
 
           <div class="cost-card ${isSpeedWarn ? "speed-warn-highlight" : ""}">
             <div class="cost-row">

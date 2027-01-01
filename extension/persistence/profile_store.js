@@ -59,6 +59,7 @@
             lockMode: state.lockMode,
             calcScope: state.calcScope,
             rationaleOpen: state.rationaleOpen,
+            protectHighTier: Boolean(state.protectHighTier),
             inventory: state.inventory
           };
           localStorage.setItem(this.KEY, JSON.stringify(data));

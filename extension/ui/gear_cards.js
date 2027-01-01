@@ -36,7 +36,7 @@
       };
     }
 
-    function _renderTargetChipsHtml(targetsList, sumPrefix) {
+    function _renderTargetChipsHtml(targetsList, sumPrefix, pillRes) {
       return targetsList.map((td) => {
         const info = formatTargetChipText(td);
         const tip = td.is_unkept
@@ -44,7 +44,8 @@
           : (td.is_reduced_by_sum
             ? `${sumPrefix}，本件需 ${td.attr_short} ≥${Number(td.min_value).toFixed(2)}% (T${td.min_tier}+)`
             : `${td.attr_name}: 目标 T${td.min_tier}+`);
-        return `<span class="rec-target-chip ${info.cls}" title="${_escapeAttr(tip)}">${info.text}</span>`;
+        const s2Pill = (pillRes && actions.s2PillForAttr) ? actions.s2PillForAttr(pillRes, td.attr) : "";
+        return `<span class="rec-target-chip ${info.cls}" title="${_escapeAttr(tip)}">${info.text}${s2Pill}</span>`;
       }).join("");
     }
 
@@ -290,7 +291,7 @@
 
       if (isRec) {
         const recTargets = res.recommended_targets || [];
-        const chipsHtml = _renderTargetChipsHtml(recTargets, "全局总和垫高后");
+        const chipsHtml = _renderTargetChipsHtml(recTargets, "全局总和垫高后", res);
         const lockDetailsList = res.recommended_lock_details || [];
         const recUnlocks = res.unlocks || [];
         let lockSummaryHtml = "推荐 0 锁直接洗 (1石/抽)";

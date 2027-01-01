@@ -28,6 +28,7 @@ STYLE_MODULES = [
     os.path.join("styles", "charts.css"),
     os.path.join("styles", "targets.css"),
     os.path.join("styles", "decision_modals.css"),
+    os.path.join("styles", "guidance.css"),
 ]
 
 CORE_MODULES = [
@@ -55,6 +56,7 @@ UI_MODULES = [
     os.path.join("ui", "layout_shell.js"),
     os.path.join("ui", "targets_panel.js"),
     os.path.join("ui", "gear_cards.js"),
+    os.path.join("ui", "guidance.js"),
     os.path.join("ui", "decision_panel.js"),
     os.path.join("ui", "simulator.js"),
 ]

@@ -88,6 +88,7 @@
         }
       }
 
+      let verdict = null;
       if (rolledState) {
         const rolledDict = (typeof rolledState.to_dict === "function") ? rolledState.to_dict() : rolledState;
         rolledDict.lines.forEach((l) => {
@@ -96,13 +97,19 @@
             l.value = state.tierValues[l.attribute][l.tier - 1] || 0;
           }
         });
-        state.gearSet[piece] = rolledDict;
+        // v2.1: the in-game Keep/Apply choice covers the whole roll; follow the optimal verdict
+        if (targetAction === "reset_attributes" && actions.simulatorVerdict) {
+          verdict = actions.simulatorVerdict(piece, gear, rolledDict);
+        }
+        if (!verdict || verdict.apply) state.gearSet[piece] = rolledDict;
       }
 
       actions.triggerOptimize();
       actions.saveCurrentCharacterData();
 
-      if (targetAction === "reset_attributes") {
+      if (verdict) {
+        actions.showToast(`${verdict.message} (-${modSpent}石${keySpent > 0 ? ` -${keySpent}钥` : ""})`);
+      } else if (targetAction === "reset_attributes") {
         actions.showToast(`已模拟重设数值【${state.pieceNames[piece]}】(-${modSpent}石${keySpent > 0 ? ` -${keySpent}钥` : ""})`);
       } else {
         actions.showToast(`已模拟变更效果【${state.pieceNames[piece]}】(-${modSpent}石${keySpent > 0 ? ` -${keySpent}钥` : ""})`);
