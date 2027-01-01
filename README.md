@@ -6,10 +6,17 @@
 
 ---
 
-## 📸 界面预览（中等宽度 · 双栏模式）
+## 📸 界面预览（v1.5.0）
 
-| 全览双栏：四件套状态、目标配置与 EV 决策面板 | 单件详情：精确 P90/P95 预算与概率分布曲线 |
+| 电脑双栏：四件套、目标配置与「下一步」决策，判定器直接告诉你点【应用】还是【保留】 | 单件详情：精确 P90/P95 预算与概率分布曲线 |
 | :---: | :---: |
+| ![全览双栏界面](docs/preview_overview.png) | ![单件概率分布曲线](docs/preview_distribution.png) |
+
+| 手机首屏：4 步进度条与底部「下一步」吸底条 | 手机判定器：选上洗出的档位，马上得到结论 |
+| :---: | :---: |
+| <img src="docs/preview_mobile_home.png" width="360" alt="手机首屏"> | <img src="docs/preview_mobile_judge.png" width="360" alt="手机判定器"> |
+
+---: | :---: |
 | ![全览双栏界面](docs/preview_overview.png) | ![单件概率分布曲线](docs/preview_distribution.png) |
 
 ---
@@ -45,14 +52,13 @@
 ## 安装与无损升级方法
 
 ### 浏览器扩展安装（Chrome / Edge 通用）
-1. 下载或解压本项目压缩包（确认文件夹内包含 `manifest.json`）。
+1. 从 [GitHub Releases](https://github.com/Shizzle904/nikke_overload_optimizer/releases/latest) 下载最新的 `zip` 并解压（确认文件夹内包含 `manifest.json`）；也可以直接把 `crx` 拖进扩展管理页安装。
 2. 在浏览器地址栏输入 `chrome://extensions/`（Edge 为 `edge://extensions/`），打开右上角 **「开发者模式」**。
-3. 点击左上角 **「加载已解压的扩展程序」**，选择解压出来的 **`extension/`** 文件夹即可完成安装。
+3. 点击左上角 **「加载已解压的扩展程序」**，选择解压出来的文件夹（从源码安装时选 **`extension/`** 文件夹）即可完成安装。
 4. **老用户无损升级**：覆盖文件后只需在扩展管理页点击插件卡片右下角的 **「刷新 ↻」** 按钮，版本即更新至 `v1.5.0`，原有角色数据与收藏配置不会丢失。
 
-### 和 EXE 桌面版的区别
-* **EXE 桌面版说明**：[NIKKE 词条优化辅助小工具 (EXE 版)](https://www.bilibili.com/opus/1251619470881849366)
-* 桌面 EXE 版需要手动填 Cookie 和角色地址抓取数据；**Chrome 插件版**可以直接在开启 BlablaLink 角色词条页时一键读取并自动同步角色，也支持纯手动编辑与全离线使用，并针对侧边栏、宽屏与移动端自适应优化。
+### 隐私与安全
+* 可以在打开 BlablaLink 角色词条页时一键读取并自动同步角色，也支持纯手动编辑和全离线使用，并针对侧边栏、宽屏与手机抽屉做了自适应。
 * **安全边界**：源码与 `manifest.json` 零硬编码凭据、零外传账号数据，全部提取与推演均在本地浏览器沙箱内完成。
 
 ---
@@ -85,6 +91,7 @@ python -m unittest discover -s tests -v
 ---
 
 ## 📦 下载地址
+* **GitHub Releases**：https://github.com/Shizzle904/nikke_overload_optimizer/releases/latest
 * **网盘下载**：https://pan.baidu.com/s/1aI9QeBbCK0OWJmd-Vldb2Q?pwd=a7ih （提取码：`a7ih`）
 
 ---
