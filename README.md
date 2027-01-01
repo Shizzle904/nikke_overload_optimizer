@@ -8,16 +8,20 @@
 
 ## 📸 界面预览（v1.5.0）
 
-| 电脑双栏：四件套、目标配置与「下一步」决策，判定器直接告诉你点【应用】还是【保留】 | 单件详情：精确 P90/P95 预算与概率分布曲线 |
-| :---: | :---: |
-| ![全览双栏界面](docs/preview_overview.png) | ![单件概率分布曲线](docs/preview_distribution.png) |
+**电脑双栏**：四件套、目标配置与「下一步」决策；判定器直接告诉你点【应用】还是【保留】。
 
-| 手机首屏：4 步进度条与底部「下一步」吸底条 | 手机判定器：选上洗出的档位，马上得到结论 |
-| :---: | :---: |
-| <img src="docs/preview_mobile_home.png" width="360" alt="手机首屏"> | <img src="docs/preview_mobile_judge.png" width="360" alt="手机判定器"> |
+<img src="docs/preview_overview.png" width="100%" alt="电脑双栏全览">
 
----: | :---: |
-| ![全览双栏界面](docs/preview_overview.png) | ![单件概率分布曲线](docs/preview_distribution.png) |
+**单件详情**：精确 P90/P95 预算与概率分布曲线。
+
+<img src="docs/preview_distribution.png" width="100%" alt="单件概率分布曲线">
+
+**手机（BlablaLink 抽屉）**：左边是 4 步进度条与底部「下一步」吸底条，右边是判定器，选上洗出的档位马上得到结论。
+
+<p>
+  <img src="docs/preview_mobile_home.png" width="48%" alt="手机首屏">
+  <img src="docs/preview_mobile_judge.png" width="48%" alt="手机判定器">
+</p>
 
 ---
 
