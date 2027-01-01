@@ -411,10 +411,10 @@
           opt.value = String(t);
           let tag = `T${t}`;
           if (t === 15) {
-            tag = "T15 极值";
+            tag = "T15";
             opt.className = "opt-tier-15";
           } else if (t >= 12) {
-            tag = `T${t} 蓝字`;
+            tag = `T${t}`;
             opt.className = "opt-tier-blue";
           }
           opt.dataset.baseTag = tag;

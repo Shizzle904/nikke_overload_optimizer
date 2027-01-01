@@ -6,6 +6,8 @@
 /* Step guide ---------------------------------------------------------------- */
 .step-guide {
   padding: 8px 10px 0 10px;
+  box-sizing: border-box;
+  width: 100%;
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -428,3 +430,42 @@
 .decision-section.collapsed .judge-verdict { padding: 5px 8px; flex-direction: row; flex-wrap: wrap; align-items: center; gap: 6px; }
 .decision-section.collapsed .jv-main { font-size: 14px; }
 .decision-section.collapsed .jv-actions { margin: 0 0 0 auto; }
+
+/* Step guide lines up with the main column edges at every breakpoint ------------- */
+@media (max-width: 600px) {
+  .step-guide { padding-left: 8px; padding-right: 8px; }
+  .sidepanel-header { padding-left: 8px; padding-right: 8px; }
+}
+/* Header, step guide and main column share one 16px gutter from 601px up */
+@media (min-width: 601px) {
+  .step-guide { padding-left: 16px; padding-right: 16px; }
+  .sidepanel-main { padding-left: 16px; padding-right: 16px; }
+}
+@media (min-width: 1400px) {
+  .step-guide { max-width: 1720px; margin-left: auto; margin-right: auto; }
+}
+/* Judge select: don't stretch across the whole desktop column */
+@media (min-width: 601px) {
+  .judge-row { grid-template-columns: max-content max-content minmax(0, 300px); justify-content: start; column-gap: 10px; }
+  .decision-section.collapsed .judge-row { grid-template-columns: max-content minmax(0, 300px); }
+}
+/* Guard against horizontal overflow from wide fonts */
+html, body { overflow-x: clip; }
+.sidepanel-main > * { min-width: 0; }
+
+/* Version tag next to the app title */
+.app-version {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  letter-spacing: 0.2px;
+  align-self: flex-end;
+  margin-bottom: 2px;
+}
+
+/* Two-column gear cards: give the tier select enough room for "T13 (13.22%)" */
+@media (min-width: 601px) {
+  .slot-row { grid-template-columns: 46px minmax(0, 0.92fr) minmax(0, 1.08fr) 28px; }
+  .slot-row .slot-select { padding-left: 5px; padding-right: 2px; }
+}

@@ -189,6 +189,11 @@
     A.setupExtensionListeners();
     A.setupKeyboardShortcuts();
     if (A.setupInputEnhancements) A.setupInputEnhancements();
+    try {
+      const verEl = document.getElementById("app-version");
+      const mf = (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.getManifest) ? chrome.runtime.getManifest() : null;
+      if (verEl && mf && mf.version) verEl.textContent = `v${mf.version}`;
+    } catch (e) { /* keep the static fallback */ }
   }
 
   function bindStaticEventListeners() {
