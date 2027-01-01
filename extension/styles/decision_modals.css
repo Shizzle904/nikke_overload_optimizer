@@ -646,7 +646,8 @@
   .sidepanel-main {
     display: grid;
     grid-template-columns: minmax(500px, 1.25fr) minmax(380px, 1fr);
-    grid-template-rows: auto auto;
+    /* Extra height from a tall decision column goes below the targets, not between cards */
+    grid-template-rows: auto 1fr;
     gap: 16px;
     align-items: start;
     padding: 12px 16px 40px 16px;
